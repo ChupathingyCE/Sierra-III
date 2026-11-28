@@ -50,6 +50,12 @@ VRAM (16-bit color, 512 pixels a row); the on-screen log lives above them
 #include "psp_me.h" /* build 118: psp_on_me, PSP_ME_WORK, the submit/finish jobs */
 #include "psp_lanetrace.h"
 #include "psp_sleep.h" /* B41: the quiet points and the waits the stall reporter watches */
+#if defined(PSP_DRAWTOUCH)
+/* the drawing's touchers census (lab task d0-c1; psp_build.py passes it here alone, never shipped): the engine's
+globals poisoned after this unit's own includes; psp_bench.h and psp_seethrough.h, included further down, and this
+unit's externs are declaration rows when the log is read, not uses */
+#include "psp_drawtouch_poison.h"
+#endif
 
 void platform_log(const char *format, ...);
 /* build 112: the GE layer logs through ge_log (defined with the deferral's

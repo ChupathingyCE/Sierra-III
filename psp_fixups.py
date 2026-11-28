@@ -59015,6 +59015,13 @@ def drawtouch_names():
     names = sorted(set(line.split("\t")[0] for line in open(path) if line.strip()))
     if len(names) < 700:
         check_fail("psp_fixups: DRAWTOUCH: %s has %d names, expected the 745 of d0-c1 step 1" % (path, len(names)))
+    # psp_ge.c's half (step 3): psp/include/psp_drawtouch_poison.h carries the same names, made from the tsv
+    header = os.path.join(os.path.dirname(os.path.abspath(__file__)), "psp", "include", "psp_drawtouch_poison.h")
+    poisoned = sorted(set(word for line in open(header) if line.startswith("#pragma GCC poison ")
+                          for word in line.split()[3:]))
+    if poisoned != names:
+        check_fail("psp_fixups: DRAWTOUCH: %s poisons %d names, the tsv has %d (%d differ): remake it from the tsv"
+                   % (header, len(poisoned), len(names), len(set(poisoned) ^ set(names))))
     return names
 
 
