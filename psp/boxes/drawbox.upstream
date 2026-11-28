@@ -3,9 +3,9 @@
 # roots: game_tick
 # stops: bink_playback_stop defer_hand_over defer_replay defer_take error exit_game halt_and_catch_fire inflight_room_lost inflight_room_park main_menu_load psp_ge_window_begin run_job window_begin_main
 # kept (the game_tick walk reaches it too): not listed; --units render.c,render_objects.c,structure_render.c,models.c,rasterizer.c,psp_ge.c
-# 261 functions, 342628 B listed (d0-c2's 224 / 294320 B less the 33 / 16816 B kept at the end, d0-c2b part 1, plus part 3's 70 / 65124 B drain-only section); name<TAB>bytes<TAB>defining unit
+# 246 functions, 324880 B listed (d0-c2d: d0-c2b's 261 / 342628 B less the 15 / 17748 B kept by the lead's 2026-11-28 12:4x ruling, 13 / 17664 B above the drain-only section and 2 / 84 B in it; d0-c2b's: d0-c2's 224 / 294320 B less the 33 / 16816 B kept at the end, d0-c2b part 1, plus part 3's 70 / 65124 B drain-only section); name<TAB>bytes<TAB>defining unit
 # spec docs/rewrite/draw_box_spec_v0.md section 5 (lab); from sierra-build 46171928448 (Sierra-III 9b73a794, engine 2e5eac00, tock6 PGO build), mewalk.py; units by a definition scan of engine 2e5eac00 and psp/src; 81 functions (68892 B) in these units game_tick reaches too (sample_lightmap -> psp_ge_level_vertex_texcoords -> defer_drain_for -> defer_drain): 70 / 65124 B only through the drain, listed in the drain-only section (d0-c2b part 3), 11 / 3768 B without it, not listed; d0-c2, builder2 2026-11-28
-# 4th column: the spec's section 5 item (all 261: replay 181 / 235384 B, render_model path 25 / 39076 B, structure_render build 5 / 11972 B, old-path retained 2 / 368 B, none 48 / 55828 B; part 2's 191 were replay 124 / 173756, old-path 1 / 160, none 36 / 52540), by toolbox/drawitem.py (lab): the nearest section-5 piece on the line's drawreach chain; none = section 5 names no piece that reaches it
+# 4th column: the spec's section 5 item (all 246 after d0-c2d: replay 174 / 228036 B, render_model path 25 / 39076 B, structure_render build 5 / 11972 B, old-path retained 2 / 368 B, none 40 / 45428 B; d0-c2d took replay 7 / 7348, none 8 / 10400; d0-c2b's 261 were replay 181 / 235384, none 48 / 55828; part 2's 191 were replay 124 / 173756, old-path 1 / 160, none 36 / 52540), by toolbox/drawitem.py (lab): the nearest section-5 piece on the line's drawreach chain; none = section 5 names no piece that reaches it
 __wrap_sceGuGetMemory	200	psp_ge.c	none
 abgr_from_rgb	172	psp_ge.c	replay
 bake_find	284	psp_ge.c	replay
@@ -62,7 +62,6 @@ light_spot_base	68	psp_ge.c	replay
 list_cached_frame_start	224	psp_ge.c	none
 lit_forget	152	psp_ge.c	none
 me_memo_run_start	160	psp_ge.c	old-path retained
-menu_glyph_zoom_get	148	psp_ge.c	replay
 meter_palette.constprop.0	1404	psp_ge.c	replay
 model_geometry	12108	psp_ge.c	replay
 model_lighting	2076	port/linux/src/nv2a_psh.c,psp_ge.c	replay
@@ -97,9 +96,6 @@ psp_ge_draw_model_body	14364	psp_ge.c	replay
 psp_ge_fog	944	psp_ge.c	replay
 psp_ge_fog_planar	436	psp_ge.c	replay
 psp_ge_fog_submerged	1016	psp_ge.c	replay
-psp_ge_glyph_next	24	psp_ge.c	none
-psp_ge_glyph_next_labelled	28	psp_ge.c	none
-psp_ge_hud_zoom	140	psp_ge.c	replay
 psp_ge_level_carve_suspend	36	psp_ge.c	none
 psp_ge_level_detail	888	psp_ge.c	replay
 psp_ge_level_vertex_lighting	596	psp_ge.c	render_model path
@@ -109,8 +105,6 @@ psp_ge_light_draw_body	12688	psp_ge.c	replay
 psp_ge_light_gel	392	psp_ge.c	replay
 psp_ge_list_callback	20	psp_ge.c	none
 psp_ge_me_replay	488	psp_ge.c	replay
-psp_ge_menu_glyph_zoom	24	psp_ge.c	none
-psp_ge_menu_glyph_zoom.part.0	92	psp_ge.c	replay
 psp_ge_model_begin	1992	psp_ge.c	replay
 psp_ge_model_detail	356	psp_ge.c	replay
 psp_ge_model_effect	424	psp_ge.c	replay
@@ -125,7 +119,6 @@ psp_ge_queue_level_transparent_body	8620	psp_ge.c	replay
 psp_ge_queue_transparent	9720	psp_ge.c	replay
 psp_ge_reads_texture	152	psp_ge.c	replay
 psp_ge_screen_flash	1688	psp_ge.c	replay
-psp_ge_screen_quad	5376	psp_ge.c	replay
 psp_ge_seethrough_map_clamp	32	psp_ge.c	render_model path
 psp_ge_seethrough_meter	292	psp_ge.c	replay
 psp_ge_seethrough_shader	892	psp_ge.c	render_model path
@@ -139,10 +132,8 @@ psp_ge_sprites	1400	psp_ge.c	replay
 psp_ge_triangle_ring	12	psp_ge.c	none
 psp_ge_triangles_wait	44	psp_ge.c	none
 psp_ge_ui_centered	108	psp_ge.c	replay
-psp_ge_ui_space	488	psp_ge.c	replay
 psp_ge_window_begin	1360	psp_ge.c	none
 psp_ge_window_target	148	psp_ge.c	replay
-psp_ge_zoom_mask	1052	psp_ge.c	replay
 psp_rso_capture_end	1760	psp_ge.c	render_model path
 psp_rso_fade	180	psp_ge.c	render_model path
 psp_rso_far_key	328	psp_ge.c	render_model path
@@ -156,11 +147,7 @@ rasterizer_model_draw	10156	source/rasterizer/rasterizer.c	render_model path
 rasterizer_model_end	144	source/rasterizer/rasterizer.c	render_model path
 rasterizer_model_transparent_geometry_submit	1292	source/rasterizer/rasterizer.c	render_model path
 rasterizer_models_begin	248	source/rasterizer/rasterizer.c	render_model path
-rasterizer_psuedo_dynamic_screen_quad_draw	4192	source/rasterizer/rasterizer.c	none
-rasterizer_screen_effect	6052	source/rasterizer/rasterizer.c	none
 render_frame.constprop.0	536	source/render/render.c	none
-render_interface_begin	24	source/render/render.c	none
-render_interface_end	24	source/render/render.c	none
 render_model	3796	source/models/models.c	render_model path
 render_model_parts	3764	source/models/models.c	render_model path
 render_nonplayer_frame	360	source/render/render.c	none
@@ -197,7 +184,7 @@ vm_redirect	304	psp_ge.c	replay
 window_begin_list.part.0	2744	psp_ge.c	none
 window_begin_main	7744	psp_ge.c	none
 world_model	100	psp_ge.c	none
-# drain-only (d0-c2b part 3; spec section 5: the deferred queue goes, the tick's lightmap read gets a read-only accessor): 70 of the 81 tick-reached functions, 65124 B, that game_tick reaches only through psp_ge_level_vertex_texcoords -> defer_drain_for (toolbox/drainsplit.py, lab: build chains plus source calls, the cut not entered); 4th column by drawitem.py on the draw walk's chain (replay 57 / 61628 B, old-path retained 1 / 208, none 12 / 3288). The other 11 (3768 B) stay: the tick reaches them without the drain
+# drain-only (d0-c2b part 3; spec section 5: the deferred queue goes, the tick's lightmap read gets a read-only accessor): 70 of the 81 tick-reached functions, 65124 B, that game_tick reaches only through psp_ge_level_vertex_texcoords -> defer_drain_for (toolbox/drainsplit.py, lab: build chains plus source calls, the cut not entered); 4th column by drawitem.py on the draw walk's chain (replay 57 / 61628 B, old-path retained 1 / 208, none 12 / 3288). d0-c2d: 68 / 65040 B left (replay 56 / 61576, old-path retained 1 / 208, none 11 / 3256), ge_clock and ge_clock.part.0 (84 B) kept with psp_ge_screen_quad. The other 11 (3768 B) stay: the tick reaches them without the drain
 __wrap_sceGeListUpdateStallAddr	1100	psp_ge.c	none
 arena_size	72	psp_ge.c	replay
 arena_take	448	psp_ge.c	replay
@@ -215,8 +202,6 @@ defer_drain	704	psp_ge.c	replay
 defer_drain_for	96	psp_ge.c	none
 defer_wait_me	400	psp_ge.c	replay
 frame_end_show	23112	psp_ge.c	replay
-ge_clock	32	psp_ge.c	none
-ge_clock.part.0	52	psp_ge.c	replay
 ge_log	224	psp_ge.c	none
 ge_stall_pass	104	psp_ge.c	replay
 ge_sync_bounded	416	psp_ge.c	none
@@ -268,7 +253,7 @@ vm_level_move	128	psp_ge.c	replay
 vm_level_note	208	psp_ge.c	replay
 vm_note	424	psp_ge.c	none
 vm_release	68	psp_ge.c	none
-# kept (the lead 2026-11-28 12:0x, v0 leaves the HUD): the HUD, text, widget and blip draws and the listed helpers they call; 33 functions, 16816 B; name<TAB>bytes<TAB>unit<TAB>listed functions it calls
+# kept (the lead 2026-11-28 12:0x, v0 leaves the HUD; 12:4x adds the UI draws): 48 functions, 34564 B in all: the 33 / 16816 B below (the HUD, text, widget and blip draws and the listed helpers they call; d0-c2b part 1) and d0-c2d's 15 / 17748 B at the end; name<TAB>bytes<TAB>unit<TAB>listed functions it calls
 # kept route (the lead 2026-11-28 12:2x): under PSP_DRAWBOX=1 these write straight to the frame's GE list at step 6, after the FX and see-through pass, never defer_words; psp_ge_text_begin's, psp_ge_blips_begin's and list_hud_phase's transparent_flush go on that list. Engine call sites (engine 2e5eac00 + psp_fixups.py): text from rasterizer_text_begin/end (rasterizer_xbox_text.c, fixups 5298) via rasterizer_draw_string/_unicode_string (rasterizer_text.c:444, :573), blips from rasterizer_hud_motion_sensor_blip_* (motion_sensor.c:743, :1028, :1140; fixups 5248): at the HUD stage (render.c:571 interface_draw_screen), after it (render.c:583-585 render_debug, rasterizer_debug_draw) or in render_nonplayer_frame's overlay window (render.c:317); whether any of draw_string's callers runs before step 6 is unwalked [U]. Before step 6, the widgets (fixups 6606, rasterizer_xbox_widgets.c): rasterizer_lens_flares_submit_occlusion_tests (render.c:466, mid-world), rasterizer_lens_flares_draw (render.c:550, after the fog, before the HUD at :566), light_volume_render (light_volumes.c:276, :311; submitted at :365, drawn inside rasterizer_transparent_geometry_draw, render.c:531, :545). These are world draws, not HUD: a HUD-owned list flushed at step 6 moves them out of the see-through order and after the FX pass, so their route is [U] for the lead
 #	blip_draw	384	psp_ge.c	list_full,blip_texture,blip_quad
 #	blip_frame_back	88	psp_ge.c	-
@@ -294,12 +279,28 @@ vm_release	68	psp_ge.c	none
 #	psp_ge_text_begin	704	psp_ge.c	defer_words,ge_kind,list_hud_phase,list_full,transparent_flush,hud_blend
 #	psp_ge_text_character	904	psp_ge.c	ge_kind
 #	psp_ge_text_end	192	psp_ge.c	defer_words,ge_blend
-#	psp_ge_widget_begin	144	psp_ge.c	defer_words
-#	psp_ge_widget_occlusion	144	psp_ge.c	defer_words
-#	psp_ge_widget_sprite	1552	psp_ge.c	ge_kind,list_full,list_take,relative
-#	psp_ge_widget_texture	248	psp_ge.c	defer_words
+#	psp_ge_widget_begin	144	psp_ge.c	defer_words	world draw, not HUD (12:4x (2))
+#	psp_ge_widget_occlusion	144	psp_ge.c	defer_words	world draw, not HUD (12:4x (2))
+#	psp_ge_widget_sprite	1552	psp_ge.c	ge_kind,list_full,list_take,relative	world draw, not HUD (12:4x (2))
+#	psp_ge_widget_texture	248	psp_ge.c	defer_words	world draw, not HUD (12:4x (2))
 #	rasterizer_hud_motion_sensor_blip_begin	652	source/rasterizer/rasterizer.c	-
 #	rasterizer_hud_motion_sensor_blip_draw	728	source/rasterizer/rasterizer.c	-
 #	rasterizer_hud_motion_sensor_blip_end	2240	source/rasterizer/rasterizer.c	-
 #	relative	64	psp_ge.c	-
 #	show3_room	668	psp_ge.c	-
+# kept, d0-c2d (the lead 2026-11-28 12:4x (1): the UI draws are kept with the HUD): 15 functions, 17748 B. Seeds, 12: the ruling's 9 (psp_ge_glyph_next, _labelled, psp_ge_menu_glyph_zoom + .part.0, psp_ge_hud_zoom, rasterizer_psuedo_dynamic_screen_quad_draw, rasterizer_screen_effect, render_interface_begin/end), psp_ge_screen_quad (the quad draw's body under HALO_PSP, psp_fixups.py:785-811, and psp_hud_multiply's, :16316), and the two other listed calls the fixups add to kept bodies: psp_ge_ui_space (:803-810) and psp_ge_zoom_mask (rasterizer_screen_effect, :15268-15285). Helpers by toolbox/drawkept.py (lab), walk stopped as part 1 (defer_words/take/hand_over/replay, transparent_flush, taa_resolve): menu_glyph_zoom_get, ge_clock, ge_clock.part.0 (the last two from the drain-only section). psp_hud_multiply's psp_tex_resident/_texel and psp_ge_active aren't listed. Still-listed callers of the newly kept: defer_replay (hud_zoom, screen_quad, ui_space, zoom_mask), render_frame.constprop.0 and render_nonplayer_frame (render_interface_begin/end), ge_clock(.part.0) by frame_end_list, psp_ge_contrail, psp_ge_draw_level(_body), psp_ge_draw_model, psp_ge_light_draw, psp_ge_queue_level_transparent, psp_ge_queue_transparent, psp_ge_shadow_draw, psp_ge_sprites, transparent_flush, __wrap_sceGeListUpdateStallAddr, overlay_on_a_wall
+#	menu_glyph_zoom_get	148	psp_ge.c	-
+#	psp_ge_glyph_next	24	psp_ge.c	-
+#	psp_ge_glyph_next_labelled	28	psp_ge.c	-
+#	psp_ge_hud_zoom	140	psp_ge.c	defer_words
+#	psp_ge_menu_glyph_zoom	24	psp_ge.c	menu_glyph_zoom_get
+#	psp_ge_menu_glyph_zoom.part.0	92	psp_ge.c	menu_glyph_zoom_get
+#	psp_ge_screen_quad	5376	psp_ge.c	ge_clock
+#	psp_ge_ui_space	488	psp_ge.c	defer_words
+#	psp_ge_zoom_mask	1052	psp_ge.c	defer_words,transparent_flush
+#	rasterizer_psuedo_dynamic_screen_quad_draw	4192	source/rasterizer/rasterizer.c	-
+#	rasterizer_screen_effect	6052	source/rasterizer/rasterizer.c	-
+#	render_interface_begin	24	source/render/render.c	-
+#	render_interface_end	24	source/render/render.c	-
+#	ge_clock	32	psp_ge.c	-
+#	ge_clock.part.0	52	psp_ge.c	-
