@@ -3446,6 +3446,155 @@ static void model_size_floor_update(unsigned int total)
 		model_size_floor_peak = model_size_floor;
 }
 
+#ifdef PSP_DRAWSAME
+/* ---------- "drawsame" (PSP_DRAWSAME builds only; the lab's briefs/d0_census.md
+C3): the share of what render_model draws a frame that it was given unchanged
+the frame before. models.c (psp_fixups.py, FIXES_DRAWSAME) hands each drawn
+instance's key (object, model, permutations, level of detail, pass flags) and a
+hash of its inputs (node matrices as given, the root's position among them;
+the light set; change colours; function values) to psp_drawsame_begin, and
+psp_drawsame_end closes it: the display list's bytes between the two are the
+instance's. A key drawn the frame before with the same hash is unchanged,
+with another hash changed; a key not drawn the frame before is new; one drawn
+already this frame, again. Bytes are read from the list as written, so the
+batch runs with gedeferoff and rsooff (a deferred or reused draw writes
+elsewhere or later; 'wrote nothing' counts those). Every 300 frames one line,
+with the list's bytes a frame by kind. Main CPU only. Memory: 4096 keys x
+12 B, 48 KB static, in PSP_DRAWSAME builds only */
+#define DRAWSAME_KEYS 4096
+#define DRAWSAME_PROBE 32
+#define DRAWSAME_WINDOW 300
+enum { DRAWSAME_SAME, DRAWSAME_CHANGED, DRAWSAME_NEW, DRAWSAME_AGAIN, DRAWSAME_CLASSES };
+static struct { unsigned int key, value, frame; } drawsame_table[DRAWSAME_KEYS];
+static int drawsame_on = -1, drawsame_class = -1, drawsame_depth = 0;
+static unsigned int drawsame_frame_number = 2, drawsame_mark = 0;
+static unsigned long drawsame_count[DRAWSAME_CLASSES], drawsame_bytes[DRAWSAME_CLASSES];
+static unsigned long drawsame_nothing = 0, drawsame_past = 0, drawsame_frames = 0, drawsame_nested = 0;
+static unsigned long long drawsame_kind_bytes[KINDS];
+static long drawsame_tick_first = -1;
+static const char *const drawsame_kind_names[KINDS] = { "other", "sky", "level", "lights", "level-seethrough", "models",
+	"seethrough-queued", "decals", "particles", "flares", "shadows", "seethrough-drawn", "screen", "HUD" };
+
+void psp_drawsame_begin(unsigned int key, unsigned int value)
+{
+	unsigned int slot, probe, free_slot = DRAWSAME_KEYS;
+
+	if (drawsame_on < 0)
+		drawsame_on = psp_keep("drawsame") != 0;
+	if (!drawsame_on || PSP_ME_WORK())
+		return;
+	if (drawsame_class >= 0)
+	{
+		/* render_model inside render_model: counted, its bytes left in the outer's */
+		drawsame_depth++;
+		drawsame_nested++;
+		return;
+	}
+	if (!key)
+		key = 1; /* 0 marks an empty slot */
+	for (probe = 0, slot = key % DRAWSAME_KEYS; probe < DRAWSAME_PROBE; probe++, slot = (slot + 1) % DRAWSAME_KEYS)
+	{
+		if (drawsame_table[slot].key == key)
+			break;
+		if (free_slot == DRAWSAME_KEYS && drawsame_table[slot].frame + 1 < drawsame_frame_number)
+			free_slot = slot; /* empty, or drawn neither last frame nor this one */
+	}
+	if (probe < DRAWSAME_PROBE)
+	{
+		if (drawsame_table[slot].frame == drawsame_frame_number)
+			drawsame_class = DRAWSAME_AGAIN;
+		else if (drawsame_table[slot].frame + 1 == drawsame_frame_number)
+			drawsame_class = drawsame_table[slot].value == value ? DRAWSAME_SAME : DRAWSAME_CHANGED;
+		else
+			drawsame_class = DRAWSAME_NEW;
+	}
+	else
+	{
+		drawsame_class = DRAWSAME_NEW;
+		slot = free_slot;
+		if (slot == DRAWSAME_KEYS)
+			drawsame_past++;
+	}
+	if (slot < DRAWSAME_KEYS && drawsame_class != DRAWSAME_AGAIN)
+	{
+		drawsame_table[slot].key = key;
+		drawsame_table[slot].value = value;
+		drawsame_table[slot].frame = drawsame_frame_number;
+	}
+	drawsame_mark = (unsigned int)sceGuCheckList();
+}
+
+void psp_drawsame_end(void)
+{
+	unsigned int now;
+
+	if (drawsame_class < 0)
+		return;
+	if (drawsame_depth > 0)
+	{
+		drawsame_depth--;
+		return;
+	}
+	now = (unsigned int)sceGuCheckList();
+	drawsame_count[drawsame_class]++;
+	if (now > drawsame_mark)
+		drawsame_bytes[drawsame_class] += now - drawsame_mark;
+	else
+		drawsame_nothing++;
+	drawsame_class = -1;
+}
+
+static void __attribute__((noinline, cold)) drawsame_report(long tick)
+{
+	char line[900];
+	double frames = (double)drawsame_frames, instances = 0.0, bytes = 0.0;
+	int length, k;
+
+	for (k = 0; k < DRAWSAME_CLASSES; k++)
+	{
+		instances += drawsame_count[k];
+		bytes += drawsame_bytes[k];
+	}
+	length = snprintf(line, sizeof(line), "drawsame: %lu frames, gt %ld-%ld (%.2f ticks a frame); instances a frame %.1f: "
+		"unchanged %.1f (%.1f%%), changed %.1f, new %.1f, again %.1f; their list KB a frame %.2f: unchanged %.2f (%.1f%%), "
+		"changed %.2f, new %.2f, again %.2f; wrote nothing %lu, past the table %lu, nested %lu; list KB a frame by kind:",
+		drawsame_frames, drawsame_tick_first, tick, (tick - drawsame_tick_first) / frames, instances / frames,
+		drawsame_count[DRAWSAME_SAME] / frames, instances > 0.0 ? 100.0 * drawsame_count[DRAWSAME_SAME] / instances : 0.0,
+		drawsame_count[DRAWSAME_CHANGED] / frames, drawsame_count[DRAWSAME_NEW] / frames, drawsame_count[DRAWSAME_AGAIN] / frames,
+		bytes / 1024.0 / frames, drawsame_bytes[DRAWSAME_SAME] / 1024.0 / frames,
+		bytes > 0.0 ? 100.0 * drawsame_bytes[DRAWSAME_SAME] / bytes : 0.0, drawsame_bytes[DRAWSAME_CHANGED] / 1024.0 / frames,
+		drawsame_bytes[DRAWSAME_NEW] / 1024.0 / frames, drawsame_bytes[DRAWSAME_AGAIN] / 1024.0 / frames,
+		drawsame_nothing, drawsame_past, drawsame_nested);
+	for (k = 0; k < KINDS && length < (int)sizeof(line) - 40; k++)
+		if (drawsame_kind_bytes[k])
+			length += snprintf(line + length, sizeof(line) - length, " %s %.2f", drawsame_kind_names[k],
+				drawsame_kind_bytes[k] / 1024.0 / frames);
+	platform_log("%s", line);
+	memset(drawsame_count, 0, sizeof(drawsame_count));
+	memset(drawsame_bytes, 0, sizeof(drawsame_bytes));
+	memset(drawsame_kind_bytes, 0, sizeof(drawsame_kind_bytes));
+	drawsame_nothing = drawsame_past = drawsame_nested = drawsame_frames = 0;
+	drawsame_tick_first = tick;
+}
+
+/* at each frame's end, after the kinds' bytes are in */
+static void drawsame_frame(void)
+{
+	extern long game_time_get(void);
+	int k;
+
+	if (drawsame_on <= 0)
+		return; /* off, or no model drawn yet */
+	if (drawsame_tick_first < 0)
+		drawsame_tick_first = game_time_get();
+	for (k = 0; k < KINDS; k++)
+		drawsame_kind_bytes[k] += kind_frame_bytes[k];
+	drawsame_frame_number++;
+	if (++drawsame_frames >= DRAWSAME_WINDOW)
+		drawsame_report(game_time_get());
+}
+#endif
+
 static void ge_kinds_frame_end(void)
 {
 	unsigned int total = 0;
@@ -3468,6 +3617,9 @@ static void ge_kinds_frame_end(void)
 		memcpy(kind_peak_order, kind_order, kind_order_length);
 		kind_peak_order[kind_order_length] = 0;
 	}
+#ifdef PSP_DRAWSAME
+	drawsame_frame();
+#endif
 }
 
 /* ---------- the draw census ("drawcensus" in keep.txt; recon only)

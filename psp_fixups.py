@@ -57833,6 +57833,95 @@ if os.environ.get("PSP_FRAMEPIC", "") == "1":
     ])
 
 
+# ---------- FIXES_DRAWSAME: D0's C3 census (the unchanged share), log only.
+# Built only with PSP_DRAWSAME=1 (psp_build.py defines it for the engine's units
+# and psp_ge.c); its text is all under #ifdef PSP_DRAWSAME, so every other build
+# compiles as before. render_model hands psp_ge.c's psp_drawsame_begin each
+# drawn instance's key (the object, the model, its permutations, the level of
+# detail, the pass flags) and a hash of its inputs (the node matrices as given,
+# the root's position among them; the light set, its pads left out; the change
+# colours; the function values) just before the model's begin, and
+# psp_drawsame_end after its end; psp_ge.c counts the list bytes between them
+# and compares with the key's last frame. Runs after FIXES_RSO, whose text it
+# anchors on
+FIXES_DRAWSAME = {}
+FIXES_DRAWSAME["source/models/models.c#drawsame"] = [
+("""static struct profile_section render_model_section = { "render_model", NONE, TRUE };
+""", """static struct profile_section render_model_section = { "render_model", NONE, TRUE };
+
+#ifdef PSP_DRAWSAME
+/* psp_fixups.py (FIXES_DRAWSAME): D0 C3's count of what render_model is given
+again unchanged (psp_ge.c, drawsame); an FNV-1a hash of a span's bytes */
+static unsigned int psp_drawsame_hash(unsigned int hash, void const *data, unsigned int bytes)
+{
+	unsigned char const *p = (unsigned char const *)data;
+
+	while (bytes--)
+		hash = (hash ^ *p++) * 16777619u;
+	return hash;
+}
+void psp_drawsame_begin(unsigned int key, unsigned int value);
+void psp_drawsame_end(void);
+#endif
+"""),
+("""		if (TEST_FLAG(flags, _render_model_shadow_bit))
+		{
+			rasterizer_environment_shadow_model_begin(&model_parameters);
+""", """#ifdef PSP_DRAWSAME
+		{
+			/* psp_fixups.py (FIXES_DRAWSAME): the instance's key and inputs */
+			unsigned int psp_key = 2166136261u, psp_value = 2166136261u;
+			short psp_lights;
+
+			psp_key = psp_drawsame_hash(psp_key, &unique_identifier, sizeof(unique_identifier));
+			psp_key = psp_drawsame_hash(psp_key, &model_index, sizeof(model_index));
+			psp_key = psp_drawsame_hash(psp_key, region_permutation_indices,
+				(unsigned int)MAX(0, MIN(model->regions.count, region_permutation_count)));
+			psp_key = psp_drawsame_hash(psp_key, &geometry_detail_level_index, sizeof(geometry_detail_level_index));
+			psp_key = psp_drawsame_hash(psp_key, &forced_shader_permutation_index, sizeof(forced_shader_permutation_index));
+			psp_key = psp_drawsame_hash(psp_key, &flags, sizeof(flags));
+			if (node_matrices)
+				psp_value = psp_drawsame_hash(psp_value, node_matrices, (unsigned int)node_count * sizeof(real_matrix4x3));
+			else
+				psp_value = psp_drawsame_hash(psp_value, &render.frustum.world_to_view, sizeof(real_matrix4x3));
+			psp_value = psp_drawsame_hash(psp_value, &lighting->ambient_color, sizeof(lighting->ambient_color));
+			psp_lights = (short)PIN(lighting->distant_light_count, 0, MAXIMUM_RENDERED_DISTANT_LIGHTS);
+			psp_value = psp_drawsame_hash(psp_value, &psp_lights, sizeof(psp_lights));
+			psp_value = psp_drawsame_hash(psp_value, lighting->distant_lights,
+				(unsigned int)psp_lights * sizeof(lighting->distant_lights[0]));
+			psp_lights = (short)PIN(lighting->point_light_count, 0, MAXIMUM_RENDERED_POINT_LIGHTS);
+			psp_value = psp_drawsame_hash(psp_value, &psp_lights, sizeof(psp_lights));
+			psp_value = psp_drawsame_hash(psp_value, lighting->point_light_indices,
+				(unsigned int)psp_lights * sizeof(lighting->point_light_indices[0]));
+			psp_value = psp_drawsame_hash(psp_value, &lighting->reflection_tint_color, sizeof(lighting->reflection_tint_color));
+			psp_value = psp_drawsame_hash(psp_value, &lighting->shadow_vector, sizeof(lighting->shadow_vector));
+			psp_value = psp_drawsame_hash(psp_value, &lighting->shadow_color, sizeof(lighting->shadow_color));
+			psp_value = psp_drawsame_hash(psp_value, change_colors, MAXIMUM_CHANGE_COLORS_PER_MODEL * sizeof(real_rgb_color));
+			psp_value = psp_drawsame_hash(psp_value, function_values, MAXIMUM_FUNCTION_VALUES_PER_MODEL * sizeof(real));
+			psp_drawsame_begin(psp_key, psp_value);
+		}
+#endif
+		if (TEST_FLAG(flags, _render_model_shadow_bit))
+		{
+			rasterizer_environment_shadow_model_begin(&model_parameters);
+"""),
+("""			rasterizer_model_end();
+		}
+#ifdef HALO_PSP
+		if (psp_rso_walk)
+""", """			rasterizer_model_end();
+		}
+#ifdef PSP_DRAWSAME
+		psp_drawsame_end(); /* psp_fixups.py (FIXES_DRAWSAME) */
+#endif
+#ifdef HALO_PSP
+		if (psp_rso_walk)
+"""),
+]
+for rel, pairs in FIXES_DRAWSAME.items():
+    FIXES.setdefault(rel.split('#')[0], []).extend(pairs)
+
+
 # ---------- "mevis" (option C's second step): the frame's visibility made a
 # second time, on the Media Engine,
 # from the same camera, timed there and checked against the main CPU's
