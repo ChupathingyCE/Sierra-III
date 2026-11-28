@@ -69024,8 +69024,9 @@ if os.environ.get("PSP_DRAWSTAMP", "") == "1":
 
 # "surfstay" (the lab's briefs/draw_main.md task sr-3, price:SURFRUN; psp_drawstamp.c's psp_surfstay_frame, a keep
 # word; a log only): a second pass of the level's triangle build, appended after structure_render.c's last function so
-# no function's line or text moves and the counted ones keep their counts. full re-runs the engine's own
-# from_bitvector on preprocess's arguments (:585-589) into the buffer the frame drew from (same values, same
+# no function's line or text moves and the counted ones keep their counts. full re-runs a word-for-word copy of the
+# engine's from_bitvector (calling the engine's own took it out of line at :382, sr3-dis) on preprocess's
+# arguments (:585-589) into the buffer the frame drew from (same values, same
 # addresses); copy is :276-323 again, its two writes (:305, :306-311) kept or replaced by a sum into a sink; scan is the
 # flag-word walk alone (:280/:318/:321). Each returns 0 (skipped) when the frame built no level triangles
 SURFSTAY_TAIL = r"""
@@ -69042,14 +69043,80 @@ static short *psp_surfstay_lock(void)
 	return rasterizer_dynamic_triangles_lock(index);
 }
 
-/* the engine's build, re-run: :373 lock, :382 from_bitvector, :396 unlock */
+/* :266-324 word for word, only its name changed: a call to the engine's own from_bitvector gave it a second
+   caller, and the build took it out of line (.isra.0) and called it from :382 too (sr3-dis, jal at 10ea8),
+   so the recipe's build_dynamic_triangles was no longer the recipe's. This copy leaves :382's inlining alone */
+static void psp_surfstay_from_bitvector(
+	short surface_count,
+	long *surface_indices,
+	unsigned long *surface_flags,
+	short *triangles)
+{
+	struct structure_bsp *structure_bsp = global_structure_bsp_get();
+	short surface_index_index = 0;
+	long surface_index = 0;
+
+	if (structure_bsp->surfaces.count > 0)
+	{
+		do
+		{
+			if (*surface_flags)
+			{
+				short bit_index;
+
+				for (bit_index = 0;
+					bit_index < LONG_BITS;
+					bit_index++, surface_index++)
+				{
+					if (surface_index >= structure_bsp->surfaces.count)
+					{
+						break;
+					}
+
+					if (TEST_FLAG(*surface_flags, bit_index))
+					{
+						struct structure_surface *surface = TAG_BLOCK_GET_ELEMENT(
+							&structure_bsp->surfaces,
+							surface_index,
+							struct structure_surface);
+
+						match_assert(
+							"c:\\halo\\SOURCE\\structures\\structure_render.c",
+							421,
+							surface_index_index>=0 && surface_index_index<surface_count);
+
+						*surface_indices++ = surface_index;
+						triangles[surface_index_index * NUMBER_OF_VERTICES_PER_TRIANGLE + 0] =
+							surface->vertex_indices[0];
+						triangles[surface_index_index * NUMBER_OF_VERTICES_PER_TRIANGLE + 1] =
+							surface->vertex_indices[1];
+						triangles[surface_index_index * NUMBER_OF_VERTICES_PER_TRIANGLE + 2] =
+							surface->vertex_indices[2];
+						surface_index_index++;
+					}
+				}
+			}
+			else
+			{
+				surface_index += LONG_BITS;
+			}
+
+			surface_flags++;
+		}
+		while (surface_index < structure_bsp->surfaces.count);
+	}
+
+	return;
+}
+
+/* the engine's build, re-run: :373 lock, :382 from_bitvector (as the copy above), :396 unlock */
 int psp_surfstay_full(void)
 {
 	short *triangles = psp_surfstay_lock();
 
 	if (!triangles)
 		return 0;
-	structure_render_dynamic_triangles_from_bitvector(
+	psp_surfstay_from_bitvector(
 		render.environment_surface_count,
 		render.environment_surface_indices,
 		render.environment_surface_flags,
@@ -69168,7 +69235,7 @@ def surfstay_cut(tree):
         return 0
     if not CHECK_ONLY:
         open(path, "w", errors="surrogateescape").write(text + SURFSTAY_TAIL)
-    print("psp_fixups: surfstay: three functions appended to structure_render.c (full, copy, scan; no line moved)")
+    print("psp_fixups: surfstay: four functions appended to structure_render.c (from_bitvector's copy, full, copy, scan; no line moved)")
     return 1
 surfstay_cut(TREE)
 
