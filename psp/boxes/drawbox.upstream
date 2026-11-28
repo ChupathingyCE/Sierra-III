@@ -3,18 +3,12 @@
 # roots: game_tick
 # stops: bink_playback_stop defer_hand_over defer_replay defer_take error exit_game halt_and_catch_fire inflight_room_lost inflight_room_park main_menu_load psp_ge_window_begin run_job window_begin_main
 # kept (the game_tick walk reaches it too): not listed; --units render.c,render_objects.c,structure_render.c,models.c,rasterizer.c,psp_ge.c
-# 224 functions, 294320 B; name<TAB>bytes<TAB>defining unit
+# 191 functions, 277504 B listed (d0-c2's 224 / 294320 B less the 33 / 16816 B kept at the end, d0-c2b part 1); name<TAB>bytes<TAB>defining unit
 # spec docs/rewrite/draw_box_spec_v0.md section 5 (lab); from sierra-build 46171928448 (Sierra-III 9b73a794, engine 2e5eac00, tock6 PGO build), mewalk.py; units by a definition scan of engine 2e5eac00 and psp/src; 81 functions (68892 B) in these units stay because game_tick reaches them (sample_lightmap -> psp_ge_level_vertex_texcoords -> defer_drain_for -> defer_drain); d0-c2, builder2 2026-11-28
 __wrap_sceGuGetMemory	200	psp_ge.c
 abgr_from_rgb	172	psp_ge.c
 bake_find	284	psp_ge.c
 bake_substitute.isra.0	804	psp_ge.c
-blip_draw	384	psp_ge.c
-blip_frame_back	88	psp_ge.c
-blip_quad	328	psp_ge.c
-blip_target_close	284	psp_ge.c
-blip_target_open	196	psp_ge.c
-blip_texture	172	psp_ge.c
 buffer_pass	384	psp_ge.c
 buffer_state.part.0	180	psp_ge.c
 camera_corner_out	156	psp_ge.c
@@ -38,23 +32,14 @@ draw_pass	980	psp_ge.c
 draw_pass_angled.constprop.0	864	psp_ge.c
 foliage_soft_pass	232	psp_ge.c
 frame_end_list	1048	psp_ge.c
-ge_blend	196	psp_ge.c
-ge_dither	560	psp_ge.c
 ge_draw_skipped	68	psp_ge.c
-ge_kind	616	psp_ge.c
 ge_reads_note	1288	psp_ge.c
-gk_note	596	psp_ge.c
 glyph_sheet	172	psp_ge.c
-gr_place	340	psp_ge.c
 halo_matrix	552	psp_ge.c
-hud_blend	460	psp_ge.c
-hud_draw	1100	psp_ge.c
-hud_pixel	40	psp_ge.c
 inflight_room_check	328	psp_ge.c
 inflight_sync	152	psp_ge.c
 interpolate_normal	320	source/render/render_objects.c
 interpolate_real_rgb_color.constprop.0	196	source/render/render_objects.c,source/scenario/scenario.c
-kind_limit	172	psp_ge.c
 level_glow_pass	900	psp_ge.c
 level_matrix	104	psp_ge.c
 level_model	128	psp_ge.c
@@ -74,9 +59,6 @@ light_split_carry.constprop.0	2100	psp_ge.c
 light_split_carry_root.constprop.0	212	psp_ge.c
 light_spot_base	68	psp_ge.c
 list_cached_frame_start	224	psp_ge.c
-list_full	264	psp_ge.c
-list_hud_phase	96	psp_ge.c
-list_take	400	port/linux/src/workshop_browser.c,psp_ge.c
 lit_forget	152	psp_ge.c
 me_memo_run_start	160	psp_ge.c
 menu_glyph_zoom_get	148	psp_ge.c
@@ -101,9 +83,6 @@ pretouch_me_busy	76	psp_ge.c
 process_rendered_objects	3948	source/render/render_objects.c
 psp_draw_distance	268	psp_ge.c
 psp_far_draw	1924	psp_ge.c
-psp_ge_blip	820	psp_ge.c
-psp_ge_blips_begin	256	psp_ge.c
-psp_ge_blips_end	1208	psp_ge.c
 psp_ge_contrail	2380	psp_ge.c
 psp_ge_decal	1900	psp_ge.c
 psp_ge_decal_body	9636	psp_ge.c
@@ -156,17 +135,10 @@ psp_ge_shadow_end	128	psp_ge.c
 psp_ge_sky	280	psp_ge.c
 psp_ge_sleep_quiet	536	psp_ge.c
 psp_ge_sprites	1400	psp_ge.c
-psp_ge_text_begin	704	psp_ge.c
-psp_ge_text_character	904	psp_ge.c
-psp_ge_text_end	192	psp_ge.c
 psp_ge_triangle_ring	12	psp_ge.c
 psp_ge_triangles_wait	44	psp_ge.c
 psp_ge_ui_centered	108	psp_ge.c
 psp_ge_ui_space	488	psp_ge.c
-psp_ge_widget_begin	144	psp_ge.c
-psp_ge_widget_occlusion	144	psp_ge.c
-psp_ge_widget_sprite	1552	psp_ge.c
-psp_ge_widget_texture	248	psp_ge.c
 psp_ge_window_begin	1360	psp_ge.c
 psp_ge_window_target	148	psp_ge.c
 psp_ge_zoom_mask	1052	psp_ge.c
@@ -178,9 +150,6 @@ psp_rso_geometry	92	psp_ge.c
 psp_rso_reuse	1920	psp_ge.c
 psp_vsh_constants_skip	88	psp_ge.c
 rasterizer_frame_begin	2412	source/rasterizer/rasterizer.c
-rasterizer_hud_motion_sensor_blip_begin	652	source/rasterizer/rasterizer.c
-rasterizer_hud_motion_sensor_blip_draw	728	source/rasterizer/rasterizer.c
-rasterizer_hud_motion_sensor_blip_end	2240	source/rasterizer/rasterizer.c
 rasterizer_model_begin	2340	source/rasterizer/rasterizer.c
 rasterizer_model_draw	10156	source/rasterizer/rasterizer.c
 rasterizer_model_end	144	source/rasterizer/rasterizer.c
@@ -188,7 +157,6 @@ rasterizer_model_transparent_geometry_submit	1292	source/rasterizer/rasterizer.c
 rasterizer_models_begin	248	source/rasterizer/rasterizer.c
 rasterizer_psuedo_dynamic_screen_quad_draw	4192	source/rasterizer/rasterizer.c
 rasterizer_screen_effect	6052	source/rasterizer/rasterizer.c
-relative	64	psp_ge.c
 render_frame.constprop.0	536	source/render/render.c
 render_interface_begin	24	source/render/render.c
 render_interface_end	24	source/render/render.c
@@ -206,7 +174,6 @@ seethrough_tinted	104	psp_ge.c
 shadow_corner	612	psp_ge.c
 show2_list_drop.part.0	112	psp_ge.c
 show2_list_start	68	psp_ge.c
-show3_room	668	psp_ge.c
 slope_units	652	psp_ge.c
 slope_units_capped	944	psp_ge.c
 split_corner_set	464	psp_ge.c
@@ -229,3 +196,37 @@ vm_redirect	304	psp_ge.c
 window_begin_list.part.0	2744	psp_ge.c
 window_begin_main	7744	psp_ge.c
 world_model	100	psp_ge.c
+# kept (the lead 2026-11-28 12:0x, v0 leaves the HUD): the HUD, text, widget and blip draws and the listed helpers they call; 33 functions, 16816 B; name<TAB>bytes<TAB>unit<TAB>listed functions it calls
+#	blip_draw	384	psp_ge.c	list_full,blip_texture,blip_quad
+#	blip_frame_back	88	psp_ge.c	-
+#	blip_quad	328	psp_ge.c	list_take
+#	blip_target_close	284	psp_ge.c	list_full,blip_texture,blip_quad
+#	blip_target_open	196	psp_ge.c	ge_blend,blip_quad
+#	blip_texture	172	psp_ge.c	-
+#	ge_blend	196	psp_ge.c	-
+#	ge_dither	560	psp_ge.c	-
+#	ge_kind	616	psp_ge.c	gk_note
+#	gk_note	596	psp_ge.c	gr_place
+#	gr_place	340	psp_ge.c	-
+#	hud_blend	460	psp_ge.c	ge_blend
+#	hud_draw	1100	psp_ge.c	ge_kind,list_take,hud_pixel
+#	hud_pixel	40	psp_ge.c	-
+#	kind_limit	172	psp_ge.c	-
+#	list_full	264	psp_ge.c	kind_limit,show3_room
+#	list_hud_phase	96	psp_ge.c	transparent_flush,taa_resolve,ge_dither
+#	list_take	400	port/linux/src/workshop_browser.c,psp_ge.c	kind_limit,show3_room
+#	psp_ge_blip	820	psp_ge.c	defer_words,ge_kind,blip_draw
+#	psp_ge_blips_begin	256	psp_ge.c	defer_words,ge_kind,list_hud_phase,list_full,transparent_flush,blip_target_open
+#	psp_ge_blips_end	1208	psp_ge.c	defer_words,ge_kind,blip_target_close,blip_frame_back,list_full,list_take,ge_blend
+#	psp_ge_text_begin	704	psp_ge.c	defer_words,ge_kind,list_hud_phase,list_full,transparent_flush,hud_blend
+#	psp_ge_text_character	904	psp_ge.c	ge_kind
+#	psp_ge_text_end	192	psp_ge.c	defer_words,ge_blend
+#	psp_ge_widget_begin	144	psp_ge.c	defer_words
+#	psp_ge_widget_occlusion	144	psp_ge.c	defer_words
+#	psp_ge_widget_sprite	1552	psp_ge.c	ge_kind,list_full,list_take,relative
+#	psp_ge_widget_texture	248	psp_ge.c	defer_words
+#	rasterizer_hud_motion_sensor_blip_begin	652	source/rasterizer/rasterizer.c	-
+#	rasterizer_hud_motion_sensor_blip_draw	728	source/rasterizer/rasterizer.c	-
+#	rasterizer_hud_motion_sensor_blip_end	2240	source/rasterizer/rasterizer.c	-
+#	relative	64	psp_ge.c	-
+#	show3_room	668	psp_ge.c	-
