@@ -585,6 +585,7 @@ between records (geinflight) */
 static int replay_inflight = 0;
 static PSP_MAIN_SIDE int replay_kinds_on = 0; /* "mekinds" (see defer_replay) */
 static PSP_MAIN_SIDE int level_split2_on = 0; /* "levelsplit2", with mekinds (mc-4d; psp_ge_draw_level_body) */
+static PSP_MAIN_SIDE int level_runs_on = 0; /* "levelruns", with mekinds (mc-5a; level_runs_count) */
 static PSP_MAIN_SIDE int light_ring_look = 0; /* "lightringlook" (psp_ge_light_draw_body; psp_me.c) */
 static PSP_MAIN_SIDE int light_view_cull = 0; /* "lviewcull" (light_split_draws_nothing) */
 /* The flashlight's piece size as keep-word numbers (LSPLITCOARSE, the lab's
@@ -914,6 +915,7 @@ static void defer_frame_begin(void)
 						pretouch_all ? " (txptall: every texture a record names)" : "");
 				replay_kinds_on = psp_keep("mekinds") != 0;
 				level_split2_on = replay_kinds_on && psp_keep("levelsplit2");
+				level_runs_on = replay_kinds_on && psp_keep("levelruns");
 				light_ring_look = psp_keep("lightringlook") != 0;
 				light_view_cull = psp_keep("lviewcull") != 0;
 				light_piece_factor = psp_keep_number("lightpiece", 60) / 100.0f;
@@ -1999,6 +2001,34 @@ static void level_split2_report(unsigned int frames, float rate)
 	memset(&level_split2, 0, sizeof(level_split2));
 }
 
+/* mc-5a (price:LVRUNS), log only: under "levelruns" (with mekinds), the C3
+loop's triangles in runs of 16 in draw order (level_runs_count), each run's
+vertex box tested at its 8 corners: runs inside (every triangle kept as it
+is), outside (all 8 past one plane), the triangles and the loop's transforms
+in inside runs. The streams (base pointers, up to 1024) and their triangles
+count since start, for the room: they aren't zeroed by the report */
+#define LEVEL_RUNS_STREAMS 1024
+static struct level_runs_counts
+{
+	unsigned int runs, inside, outside, triangles, inside_triangles, xf, inside_xf;
+	unsigned int streams, stream_triangles;
+	const void *stream[LEVEL_RUNS_STREAMS];
+} __attribute__((aligned(64))) level_runs; /* the ME writes it */
+
+static void level_runs_report(unsigned int frames)
+{
+	float f = (float)frames;
+
+	if (!level_runs.runs)
+		return;
+	platform_log("levelruns: runs %.1f inside %.1f outside %.1f a frame, triangles %.1f of %.1f in inside runs, xf %.1f of %.1f in inside runs, streams %u triangles %u",
+		(float)level_runs.runs / f, (float)level_runs.inside / f, (float)level_runs.outside / f,
+		(float)level_runs.inside_triangles / f, (float)level_runs.triangles / f, (float)level_runs.inside_xf / f,
+		(float)level_runs.xf / f, level_runs.streams, level_runs.stream_triangles);
+	level_runs.runs = level_runs.inside = level_runs.outside = level_runs.triangles = 0;
+	level_runs.inside_triangles = level_runs.xf = level_runs.inside_xf = 0;
+}
+
 /* mekinds: the frames since the last report by kind, the largest first, each
 CPU apart, on as many lines as the log's limit needs. Only while no frame is
 out with the ME, which writes the counts */
@@ -2066,6 +2096,7 @@ static void replay_kinds_report(unsigned int frames)
 	}
 	level_split_report(frames, psp_me_cycles_per_us());
 	level_split2_report(frames, psp_me_cycles_per_us()); /* mc-4d */
+	level_runs_report(frames); /* mc-5a */
 	memset(&replay_kinds, 0, sizeof(replay_kinds));
 }
 
@@ -11290,6 +11321,85 @@ static void level_glow_pass(const struct level_stream *stream, const unsigned sh
 		sceGuDisable(GU_TEXTURE_2D);
 }
 
+/* mc-5a (levelruns), log only: called before the C3 loop when it runs. Each
+run of 16 triangles (the last short) in draw order: its vertices' box, its 8
+corners coded as the loop codes a vertex. Inside: no corner past a plane and
+not across the far cut (so the loop keeps each triangle as it is); outside:
+all 8 past one plane. The loop's transforms (each vertex its first time in
+draw order, as vertex_codes' CODE_UNKNOWN gives) simulated on a bitmap of its
+own: nothing the loop reads is written */
+static unsigned char level_runs_seen[65536 / 8];
+
+static void level_runs_count(const struct level_stream *stream, const unsigned short *indices, long triangle_count,
+	unsigned int lowest, unsigned int highest)
+{
+	long first, index;
+	unsigned int k;
+
+	for (k = 0; k < level_runs.streams && level_runs.stream[k] != stream->base; k++)
+		;
+	if (k == level_runs.streams && k < LEVEL_RUNS_STREAMS)
+	{
+		level_runs.stream[k] = stream->base;
+		level_runs.streams++;
+		level_runs.stream_triangles += (unsigned int)triangle_count;
+	}
+	memset(level_runs_seen + (lowest >> 3), 0, (highest >> 3) - (lowest >> 3) + 1);
+	for (first = 0; first < triangle_count; first += 16)
+	{
+		long end = first + 16 < triangle_count ? first + 16 : triangle_count;
+		float low[3] = { 1e30f, 1e30f, 1e30f }, high[3] = { -1e30f, -1e30f, -1e30f };
+		int any = 0, all = 0xFF, corner, inside;
+		unsigned int xf = 0;
+
+		for (index = 3 * first; index < 3 * end; index++)
+		{
+			const struct ge_vertex *v = &stream->base[indices[index]];
+			const float p[3] = { v->x, v->y, v->z };
+
+			for (corner = 0; corner < 3; corner++)
+			{
+				if (p[corner] < low[corner])
+					low[corner] = p[corner];
+				if (p[corner] > high[corner])
+					high[corner] = p[corner];
+			}
+		}
+		for (corner = 0; corner < 8; corner++)
+		{
+			float p[3] = { corner & 1 ? high[0] : low[0], corner & 2 ? high[1] : low[1], corner & 4 ? high[2] : low[2] }, c[3];
+			int code;
+
+			level_to_camera(p, c);
+			code = outside(c) | far_cut_code(c[2]);
+			any |= code;
+			all &= code;
+		}
+		inside = !(any & CODE_PLANES) && (any & CODE_FAR) != CODE_FAR;
+		for (index = 3 * first; index < 3 * end; index++)
+		{
+			unsigned int vertex = indices[index];
+
+			if (!(level_runs_seen[vertex >> 3] & (1u << (vertex & 7))))
+			{
+				level_runs_seen[vertex >> 3] |= (unsigned char)(1u << (vertex & 7));
+				xf++;
+			}
+		}
+		level_runs.runs++;
+		level_runs.xf += xf;
+		if (inside)
+		{
+			level_runs.inside++;
+			level_runs.inside_triangles += (unsigned int)(end - first);
+			level_runs.inside_xf += xf;
+		}
+		else if (all & CODE_PLANES)
+			level_runs.outside++;
+	}
+	level_runs.triangles += (unsigned int)triangle_count;
+}
+
 static void psp_ge_draw_level_body(const void *vertices, const void *lightmap_vertices, int vertex_count,
 	const unsigned short *indices, long triangle_count, unsigned int color,
 	unsigned int base_key, unsigned int lightmap_key, int alpha_tested)
@@ -11400,6 +11510,10 @@ static void psp_ge_draw_level_body(const void *vertices, const void *lightmap_ve
 	{
 		memset(vertex_codes + lowest, CODE_UNKNOWN, highest - lowest + 1);
 		level_draws_classified++;
+		/* mc-5a: on whichever CPU runs the loop (the counts don't depend on
+		it; the emulator has no ME side, so an ME-only count never prints) */
+		if (level_runs_on)
+			level_runs_count(stream, indices, triangle_count, lowest, highest);
 	}
 	LEVEL_SPLIT2(split2, 7, split2_mark); /* mc-4d: C2 ends, C3 (shared) */
 	/* each triangle against the camera: skipped, kept, or cut up */
