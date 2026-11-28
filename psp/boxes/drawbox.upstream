@@ -3,9 +3,9 @@
 # roots: game_tick
 # stops: bink_playback_stop defer_hand_over defer_replay defer_take error exit_game halt_and_catch_fire inflight_room_lost inflight_room_park main_menu_load psp_ge_window_begin run_job window_begin_main
 # kept (the game_tick walk reaches it too): not listed; --units render.c,render_objects.c,structure_render.c,models.c,rasterizer.c,psp_ge.c
-# 246 functions, 324880 B listed (d0-c2d: d0-c2b's 261 / 342628 B less the 15 / 17748 B kept by the lead's 2026-11-28 12:4x ruling, 13 / 17664 B above the drain-only section and 2 / 84 B in it; d0-c2b's: d0-c2's 224 / 294320 B less the 33 / 16816 B kept at the end, d0-c2b part 1, plus part 3's 70 / 65124 B drain-only section); name<TAB>bytes<TAB>defining unit
+# 245 functions, 324772 B listed (d0-c2e: d0-c2d's 246 / 324880 B less psp_ge_ui_centered, 108 B, kept by the lead 2026-11-28 13:0x; d0-c2d:d0-c2b's 261 / 342628 B less the 15 / 17748 B kept by the lead's 2026-11-28 12:4x ruling, 13 / 17664 B above the drain-only section and 2 / 84 B in it; d0-c2b's: d0-c2's 224 / 294320 B less the 33 / 16816 B kept at the end, d0-c2b part 1, plus part 3's 70 / 65124 B drain-only section); name<TAB>bytes<TAB>defining unit
 # spec docs/rewrite/draw_box_spec_v0.md section 5 (lab); from sierra-build 46171928448 (Sierra-III 9b73a794, engine 2e5eac00, tock6 PGO build), mewalk.py; units by a definition scan of engine 2e5eac00 and psp/src; 81 functions (68892 B) in these units game_tick reaches too (sample_lightmap -> psp_ge_level_vertex_texcoords -> defer_drain_for -> defer_drain): 70 / 65124 B only through the drain, listed in the drain-only section (d0-c2b part 3), 11 / 3768 B without it, not listed; d0-c2, builder2 2026-11-28
-# 4th column: the spec's section 5 item (all 246 after d0-c2d: replay 174 / 228036 B, render_model path 25 / 39076 B, structure_render build 5 / 11972 B, old-path retained 2 / 368 B, none 40 / 45428 B; d0-c2d took replay 7 / 7348, none 8 / 10400; d0-c2b's 261 were replay 181 / 235384, none 48 / 55828; part 2's 191 were replay 124 / 173756, old-path 1 / 160, none 36 / 52540), by toolbox/drawitem.py (lab): the nearest section-5 piece on the line's drawreach chain; none = section 5 names no piece that reaches it
+# 4th column: the spec's section 5 item (all 245 after d0-c2e: replay 173 / 227928 B,render_model path 25 / 39076 B, structure_render build 5 / 11972 B, old-path retained 2 / 368 B, none 40 / 45428 B; d0-c2e took replay 1 / 108; d0-c2d took replay 7 / 7348, none 8 / 10400; d0-c2b's 261 were replay 181 / 235384, none 48 / 55828; part 2's 191 were replay 124 / 173756, old-path 1 / 160, none 36 / 52540), by toolbox/drawitem.py (lab): the nearest section-5 piece on the line's drawreach chain; none = section 5 names no piece that reaches it
 __wrap_sceGuGetMemory	200	psp_ge.c	none
 abgr_from_rgb	172	psp_ge.c	replay
 bake_find	284	psp_ge.c	replay
@@ -131,7 +131,6 @@ psp_ge_sleep_quiet	536	psp_ge.c	none
 psp_ge_sprites	1400	psp_ge.c	replay
 psp_ge_triangle_ring	12	psp_ge.c	none
 psp_ge_triangles_wait	44	psp_ge.c	none
-psp_ge_ui_centered	108	psp_ge.c	replay
 psp_ge_window_begin	1360	psp_ge.c	none
 psp_ge_window_target	148	psp_ge.c	replay
 psp_rso_capture_end	1760	psp_ge.c	render_model path
@@ -253,7 +252,7 @@ vm_level_move	128	psp_ge.c	replay
 vm_level_note	208	psp_ge.c	replay
 vm_note	424	psp_ge.c	none
 vm_release	68	psp_ge.c	none
-# kept (the lead 2026-11-28 12:0x, v0 leaves the HUD; 12:4x adds the UI draws): 48 functions, 34564 B in all: the 33 / 16816 B below (the HUD, text, widget and blip draws and the listed helpers they call; d0-c2b part 1) and d0-c2d's 15 / 17748 B at the end; name<TAB>bytes<TAB>unit<TAB>listed functions it calls
+# kept (the lead 2026-11-28 12:0x, v0 leaves the HUD; 12:4x adds the UI draws; 13:0x adds psp_ge_ui_centered): 49 functions, 34672 B in all: the 33 / 16816 B below (the HUD, text, widget and blip draws and the listed helpers they call; d0-c2b part 1), d0-c2d's 15 / 17748 B and d0-c2e's 1 / 108 B at the end; name<TAB>bytes<TAB>unit<TAB>listed functions it calls
 # kept route (the lead 2026-11-28 12:2x): under PSP_DRAWBOX=1 these write straight to the frame's GE list at step 6, after the FX and see-through pass, never defer_words; psp_ge_text_begin's, psp_ge_blips_begin's and list_hud_phase's transparent_flush go on that list. Engine call sites (engine 2e5eac00 + psp_fixups.py): text from rasterizer_text_begin/end (rasterizer_xbox_text.c, fixups 5298) via rasterizer_draw_string/_unicode_string (rasterizer_text.c:444, :573), blips from rasterizer_hud_motion_sensor_blip_* (motion_sensor.c:743, :1028, :1140; fixups 5248): at the HUD stage (render.c:571 interface_draw_screen), after it (render.c:583-585 render_debug, rasterizer_debug_draw) or in render_nonplayer_frame's overlay window (render.c:317); whether any of draw_string's callers runs before step 6 is unwalked [U]. Before step 6, the widgets (fixups 6606, rasterizer_xbox_widgets.c): rasterizer_lens_flares_submit_occlusion_tests (render.c:466, mid-world), rasterizer_lens_flares_draw (render.c:550, after the fog, before the HUD at :566), light_volume_render (light_volumes.c:276, :311; submitted at :365, drawn inside rasterizer_transparent_geometry_draw, render.c:531, :545). These are world draws, not HUD: a HUD-owned list flushed at step 6 moves them out of the see-through order and after the FX pass, so their route is [U] for the lead
 #	blip_draw	384	psp_ge.c	list_full,blip_texture,blip_quad
 #	blip_frame_back	88	psp_ge.c	-
@@ -304,3 +303,5 @@ vm_release	68	psp_ge.c	none
 #	render_interface_end	24	source/render/render.c	-
 #	ge_clock	32	psp_ge.c	-
 #	ge_clock.part.0	52	psp_ge.c	-
+# kept, d0-c2e (the lead 2026-11-28 13:0x: psp_ge_ui_centered kept; kept psp_ge_ui_space reads the ui_centered it sets, psp_ge.c:21239, :21247, :21256): 1 function, 108 B. Still-listed callers: defer_replay (DEFER_UI_CENTERED, psp_ge.c:1808); its other caller, d3d8_gl.c's halo_screen_ui_offset (psp_fixups.py:6447-6458), isn't in the list's units
+#	psp_ge_ui_centered	108	psp_ge.c	defer_words
