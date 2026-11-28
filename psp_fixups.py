@@ -54100,6 +54100,155 @@ for rel, pairs in shelved(list(FIXES_19.items()) + list(FIXES_19_SKY.items()) + 
     FIXES.setdefault(rel.split('#')[0], []).extend(pairs)
 
 
+# ---------- FIXES_DRAWBYTES: D0's C4 census (the drawing box's bytes), log only.
+# Keep word "drawbytes" (off): as each BSP is made current, one line of what a
+# baked LEVEL section would hold: its clusters, materials, vertices (base and
+# lightmap), surfaces (triangles), the surfaces each cluster's leaves reach
+# counted once a cluster (a per-cluster index list's length) and the
+# (cluster, material) chunks. Reads tag data only; its scratch (two longs a
+# material, a bit a surface and a material) comes from the heap and goes back
+# before the line is written. Off, the only cost is one keep test a BSP load
+FIXES_DRAWBYTES = {}
+FIXES_DRAWBYTES["source/structures/structures.c#drawbytes"] = [
+("""	sizeof(struct structure_surface_reference) == 0x8 ? 1 : -1];
+""", """	sizeof(struct structure_surface_reference) == 0x8 ? 1 : -1];
+
+#ifdef HALO_PSP
+/* psp_fixups.py (FIXES_DRAWBYTES): D0 C4's count of a BSP's level geometry */
+void psp_drawbytes_count(struct structure_bsp *bsp, short bsp_index)
+{
+	extern void platform_log(const char *format, ...);
+	int psp_keep(const char *name);
+	static int on = -1;
+	long materials = 0, vertices = 0, lightmap_vertices = 0, lit_materials = 0, surfaces = 0;
+	long reached = 0, chunks = 0, most_chunks = 0, most_reached = 0, sorted = 1, last_first = -1;
+	long lightmap_index, k, cluster, leaf_index;
+	long *first = NULL, *count = NULL;
+	unsigned char *surface_bits = NULL, *material_bits = NULL;
+	struct structure_leaf *leaves;
+	struct structure_surface_reference *references;
+
+	if (on < 0)
+		on = psp_keep("drawbytes") != 0;
+	if (!on || !bsp)
+		return;
+	for (lightmap_index = 0; lightmap_index < bsp->lightmaps.count; lightmap_index++)
+		materials += TAG_BLOCK_GET_ELEMENT(&bsp->lightmaps, lightmap_index, struct structure_lightmap)->materials.count;
+	surfaces = bsp->surfaces.count;
+	if (materials > 0)
+	{
+		first = (long *)__builtin_malloc(materials * sizeof(long));
+		count = (long *)__builtin_malloc(materials * sizeof(long));
+		material_bits = (unsigned char *)__builtin_malloc(materials / 8 + 1);
+	}
+	surface_bits = (unsigned char *)__builtin_malloc(surfaces / 8 + 1);
+	k = 0;
+	for (lightmap_index = 0; lightmap_index < bsp->lightmaps.count; lightmap_index++)
+	{
+		struct structure_lightmap *lightmap = TAG_BLOCK_GET_ELEMENT(&bsp->lightmaps, lightmap_index, struct structure_lightmap);
+		short material_index;
+
+		for (material_index = 0; material_index < lightmap->materials.count; material_index++, k++)
+		{
+			struct structure_material *material = TAG_BLOCK_GET_ELEMENT(&lightmap->materials, material_index, struct structure_material);
+
+			vertices += material->vertices.count;
+			lightmap_vertices += material->lightmap_vertices.count;
+			lit_materials += material->lightmap_vertices.count > 0;
+			if (first)
+			{
+				first[k] = material->first_surface_index;
+				count[k] = material->surface_count;
+			}
+			if (material->first_surface_index < last_first)
+				sorted = 0;
+			last_first = material->first_surface_index;
+		}
+	}
+	if (first && count && material_bits && surface_bits && sorted && bsp->leaves.count > 0 && bsp->surface_references.count > 0)
+	{
+		leaves = TAG_BLOCK_GET_ELEMENT(&bsp->leaves, 0, struct structure_leaf);
+		references = TAG_BLOCK_GET_ELEMENT(&bsp->surface_references, 0, struct structure_surface_reference);
+		for (cluster = 0; cluster < bsp->clusters.count; cluster++)
+		{
+			long cluster_reached = 0, cluster_chunks = 0;
+
+			__builtin_memset(surface_bits, 0, surfaces / 8 + 1);
+			__builtin_memset(material_bits, 0, materials / 8 + 1);
+			for (leaf_index = 0; leaf_index < bsp->leaves.count; leaf_index++)
+			{
+				struct structure_leaf *leaf = &leaves[leaf_index];
+				long r;
+
+				if (leaf->cluster_index != cluster)
+					continue;
+				for (r = 0; r < leaf->surface_reference_count; r++)
+				{
+					long reference = leaf->first_surface_reference_index + r;
+					long s, low = 0, high = materials - 1;
+
+					if (reference < 0 || reference >= bsp->surface_references.count)
+						continue;
+					s = references[reference].surface_index;
+					if (s < 0 || s >= surfaces || (surface_bits[s >> 3] & (1 << (s & 7))))
+						continue;
+					surface_bits[s >> 3] |= (unsigned char)(1 << (s & 7));
+					cluster_reached++;
+					while (low < high) /* the last material starting at or before s */
+					{
+						long middle = (low + high + 1) / 2;
+
+						if (first[middle] <= s)
+							low = middle;
+						else
+							high = middle - 1;
+					}
+					if (first[low] <= s && s < first[low] + count[low] && !(material_bits[low >> 3] & (1 << (low & 7))))
+					{
+						material_bits[low >> 3] |= (unsigned char)(1 << (low & 7));
+						cluster_chunks++;
+					}
+				}
+			}
+			reached += cluster_reached;
+			chunks += cluster_chunks;
+			if (cluster_chunks > most_chunks)
+				most_chunks = cluster_chunks;
+			if (cluster_reached > most_reached)
+				most_reached = cluster_reached;
+		}
+	}
+	else
+		chunks = reached = -1;
+	__builtin_free(first);
+	__builtin_free(count);
+	__builtin_free(material_bits);
+	__builtin_free(surface_bits);
+	platform_log("drawbytes: bsp %d: %ld clusters, %ld lightmaps, %ld materials (%ld lit), %ld vertices, %ld lightmap vertices, "
+		"%ld surfaces, %ld leaves, %ld surface refs; per cluster: %ld surfaces reached (most %ld), %ld chunks (most %ld); sorted %ld",
+		(int)bsp_index, (long)bsp->clusters.count, (long)bsp->lightmaps.count, materials, lit_materials, vertices, lightmap_vertices,
+		surfaces, (long)bsp->leaves.count, (long)bsp->surface_references.count, reached, most_reached, chunks, most_chunks, sorted);
+}
+#endif
+"""),
+]
+FIXES_DRAWBYTES["source/scenario/scenario.c#drawbytes"] = [
+("""			structure_culling_structure_bsp_loaded();
+""", """			structure_culling_structure_bsp_loaded();
+#ifdef HALO_PSP
+			{
+				/* psp_fixups.py (FIXES_DRAWBYTES): D0 C4's count, "drawbytes" only */
+				void psp_drawbytes_count(struct structure_bsp *bsp, short bsp_index);
+
+				psp_drawbytes_count(global_structure_bsp, structure_bsp_index);
+			}
+#endif
+"""),
+]
+for rel, pairs in FIXES_DRAWBYTES.items():
+    FIXES.setdefault(rel.split('#')[0], []).extend(pairs)
+
+
 # ---------- "mevis" (option C's second step): the frame's visibility made a
 # second time, on the Media Engine,
 # from the same camera, timed there and checked against the main CPU's
