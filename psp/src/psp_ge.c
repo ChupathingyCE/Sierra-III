@@ -586,6 +586,7 @@ static int replay_inflight = 0;
 static PSP_MAIN_SIDE int replay_kinds_on = 0; /* "mekinds" (see defer_replay) */
 static PSP_MAIN_SIDE int level_split2_on = 0; /* "levelsplit2", with mekinds (mc-4d; psp_ge_draw_level_body) */
 static PSP_MAIN_SIDE int level_runs_on = 0; /* "levelruns", with mekinds (mc-5a; level_runs_count) */
+static PSP_MAIN_SIDE int level_xf3a_on = 0; /* "levelxf3a", with mekinds levelsplit2 (mc-6b: 3a alone) */
 static PSP_MAIN_SIDE int light_ring_look = 0; /* "lightringlook" (psp_ge_light_draw_body; psp_me.c) */
 static PSP_MAIN_SIDE int light_view_cull = 0; /* "lviewcull" (light_split_draws_nothing) */
 /* The flashlight's piece size as keep-word numbers (LSPLITCOARSE, the lab's
@@ -916,6 +917,7 @@ static void defer_frame_begin(void)
 				replay_kinds_on = psp_keep("mekinds") != 0;
 				level_split2_on = replay_kinds_on && psp_keep("levelsplit2");
 				level_runs_on = replay_kinds_on && psp_keep("levelruns");
+				level_xf3a_on = level_split2_on && psp_keep("levelxf3a");
 				light_ring_look = psp_keep("lightringlook") != 0;
 				light_view_cull = psp_keep("lviewcull") != 0;
 				light_piece_factor = psp_keep_number("lightpiece", 60) / 100.0f;
@@ -1675,10 +1677,12 @@ static __attribute__((noinline)) void level_split(unsigned int next)
 pairs of findings/case_mc4c_2026-11-28.md round psp_ge_draw_level_body's
 blocks (R1..R6, C1..C6 as ticks[0..11]), each at most once a call, and the
 C3 loop's counts: vertices transformed, triangles kept, dropped and cut, and
-the calls that reach C4. calls: the calls that passed R1's first read */
+the calls that reach C4. calls: the calls that passed R1's first read.
+ticks[12] (mc-6b, "levelxf3a"): 3a alone, a pair round each transform of the
+C3 loop, inside C3's own span */
 static struct level_split2_times
 {
-	unsigned long long ticks[12];
+	unsigned long long ticks[13];
 	unsigned int calls, transformed, kept, dropped, cut, c4;
 } __attribute__((aligned(64))) level_split2; /* the ME writes it */
 
@@ -1994,10 +1998,11 @@ static void level_split2_report(unsigned int frames, float rate)
 		return;
 	for (k = 0; k < 12; k++)
 		t[k] = (float)level_split2.ticks[k] / rate / f;
-	platform_log("levelsplit2: R1..R6 %.1f %.1f %.1f %.1f %.1f %.1f C1..C6 %.1f %.1f %.1f %.1f %.1f %.1f us a frame, calls %.1f, xf %.1f kept %.1f drop %.1f cut %.1f c4 %.1f",
+	platform_log("levelsplit2: R1..R6 %.1f %.1f %.1f %.1f %.1f %.1f C1..C6 %.1f %.1f %.1f %.1f %.1f %.1f us a frame, calls %.1f, xf %.1f kept %.1f drop %.1f cut %.1f c4 %.1f C3a %.1f us a frame (xf %.1f)",
 		t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7], t[8], t[9], t[10], t[11], (float)level_split2.calls / f,
 		(float)level_split2.transformed / f, (float)level_split2.kept / f, (float)level_split2.dropped / f,
-		(float)level_split2.cut / f, (float)level_split2.c4 / f);
+		(float)level_split2.cut / f, (float)level_split2.c4 / f,
+		(float)level_split2.ticks[12] / rate / f, (float)level_split2.transformed / f);
 	memset(&level_split2, 0, sizeof(level_split2));
 }
 
@@ -11462,6 +11467,7 @@ static void psp_ge_draw_level_body(const void *vertices, const void *lightmap_ve
 	/* mc-4d (levelsplit2): the pairs' mark and the C3 loop's counts */
 	const int split2 = level_split2_on && psp_on_me();
 	unsigned int split2_mark = 0, split2_xf = 0, split2_kept = 0, split2_drop = 0, split2_cut = 0, split2_c4 = 0;
+	const int xf3a = split2 && level_xf3a_on; /* mc-6b */
 
 	if (split2)
 	{
@@ -11572,10 +11578,19 @@ static void psp_ge_draw_level_body(const void *vertices, const void *lightmap_ve
 			if (code & CODE_UNKNOWN)
 			{
 				float point[3];
+				/* mc-6b: 3a alone, its own mark; C3's is left as it is */
+				unsigned int xf3a_mark = 0;
 
+				LEVEL_SPLIT2_MARK(xf3a, xf3a_mark);
 				level_to_camera(&stream->base[triangle[corner]].x, point);
 				code = outside(point) | far_cut_code(point[2]);
 				vertex_codes[triangle[corner]] = (unsigned char)code;
+				if (xf3a)
+				{
+					unsigned int spent = replay_clock(1) - xf3a_mark;
+
+					level_split2.ticks[12] += spent;
+				}
 				split2_xf++; /* mc-4d: 3a */
 			}
 			bits[corner] = code;
