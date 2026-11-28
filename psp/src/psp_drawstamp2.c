@@ -8,7 +8,8 @@ sceKernelGetSystemTimeLow as drawsplit's are, in whole microseconds. Times
 are inclusive: a part's remainder is a subtraction. Each pair holds about one
 clock read of its own, so each id's pairs are logged to take it off. A7 is in
 every render_model call (lit, shadow and any other caller's); A5 counts the
-lit pass's loop only (S2 holds the shadow pass's).
+lit pass's loop only (S2 holds the shadow pass's). A7L (dm-j) is A7 inside
+A6's lit calls only, its pair nested in A7's; it ends the A line.
 
 Every 300 frames, a frame's means, a line each of A, S and C:
   drawstamp2: A1 U us N calls; A2 U us N calls; ...
@@ -20,12 +21,13 @@ int psp_keep(const char *name);
 void platform_log(const char *format, ...);
 
 #define WINDOW 300
-#define IDS 24 /* psp_fixups.py's DS2_IDS: A1-A8, S1-S9, C1-C7 */
+#define IDS 25 /* psp_fixups.py's DS2_IDS: A1-A8, S1-S9, C1-C7, A7L */
+#define A7L 24 /* A7 under a lit render_model only (dm-j): A6 sets psp_ds2_lit round its call */
 
-int psp_ds2_on = 0;
+int psp_ds2_on = 0, psp_ds2_lit = 0;
 unsigned int psp_ds2_us[IDS], psp_ds2_n[IDS];
 
-/* the ids from first, parts of one letter, on one line */
+/* the ids from first, parts of one letter, on one line; the A line ends with A7L */
 static void line(char letter, int first, int parts)
 {
 	char text[480];
@@ -34,6 +36,9 @@ static void line(char letter, int first, int parts)
 	for (k = 0; k < parts && used < (int)sizeof(text); k++)
 		used += snprintf(text + used, sizeof(text) - used, "%s%c%d %.1f us %.1f calls", k ? "; " : "", letter, k + 1,
 			psp_ds2_us[first + k] / (double)WINDOW, psp_ds2_n[first + k] / (double)WINDOW);
+	if (letter == 'A' && used < (int)sizeof(text))
+		snprintf(text + used, sizeof(text) - used, "; A7L %.1f us %.1f calls",
+			psp_ds2_us[A7L] / (double)WINDOW, psp_ds2_n[A7L] / (double)WINDOW);
 	platform_log("drawstamp2: %s", text);
 }
 

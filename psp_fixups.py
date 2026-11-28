@@ -68936,21 +68936,27 @@ calltrace_store_move_cut(TREE)
 # keep word; a log only): clock pairs round the objects' walk (A1-A8), the shadow pass (S1-S9) and the level's
 # per-material walk (C1-C7), on the text the passes above leave. At most one pair a call of each part's parent, none a
 # triangle, vertex or surface. Last, so no later pass anchors on or splits them
-DS2_IDS = (["A%d" % k for k in range(1, 9)] + ["S%d" % k for k in range(1, 10)] + ["C%d" % k for k in range(1, 8)])
+# A7L (dm-j, findings/dme_b30_2026-11-28.md): A7's part under a lit render_model only, last so the others keep their
+# index. psp_ds2_lit is set inside A6's two pairs, round the lit call, with drawstamp2 on
+DS2_IDS = (["A%d" % k for k in range(1, 9)] + ["S%d" % k for k in range(1, 10)] + ["C%d" % k for k in range(1, 8)] +
+           ["A7L"])
+DS2_LIT_SET = "\textern int psp_ds2_lit;\n\tif (psp_ds2_on) /* drawstamp2 A7L: a lit render_model */\n\t\tpsp_ds2_lit = 1;\n"
+DS2_LIT_CLEAR = "\t\tpsp_ds2_lit = 0;\n"
 
 def ds2_open(ident, cond="psp_ds2_on"):
-    return ("\textern int psp_ds2_on; /* drawstamp2 %s: opens */\n"
+    return ("\textern int psp_ds2_on; /* drawstamp2 %s: opens */\n" % ident +
+            ("\textern int psp_ds2_lit;\n" if "psp_ds2_lit" in cond else "") +
             "\textern unsigned int sceKernelGetSystemTimeLow(void);\n"
-            "\tunsigned int psp_ds2_t_%s = %s ? sceKernelGetSystemTimeLow() : 0;\n" % (ident, ident, cond))
+            "\tunsigned int psp_ds2_t_%s = %s ? sceKernelGetSystemTimeLow() : 0;\n" % (ident, cond))
 
-def ds2_close(ident, cond="psp_ds2_on"):
+def ds2_close(ident, cond="psp_ds2_on", first=""):
     return ("\tif (%s) /* drawstamp2 %s: closes */\n"
             "\t{\n"
             "\t\textern unsigned int psp_ds2_us[], psp_ds2_n[];\n"
-            "\n"
+            "\n%s"
             "\t\tpsp_ds2_us[%d] += sceKernelGetSystemTimeLow() - psp_ds2_t_%s;\n"
             "\t\tpsp_ds2_n[%d]++;\n"
-            "\t}\n" % (cond, ident, DS2_IDS.index(ident), ident, DS2_IDS.index(ident)))
+            "\t}\n" % (cond, ident, first, DS2_IDS.index(ident), ident, DS2_IDS.index(ident)))
 
 # ("stmt", id, text before, the statement's start): the statement (to its first ";\n") and its pair in one block, so an
 # if above it governs the pair and the call together. ("open"/"close", id, anchor, cond): before the anchor.
@@ -68976,8 +68982,8 @@ DRAWSTAMP2 = [
     ("open", "A5", "\tfor (rendered_object_index = 0;\n\t\trendered_object_index < render_object_globals.rendered_object_count;\n"
      "\t\trendered_object_index++)\n\t{\n\t\tdata->object_index =", "psp_ds2_on && !data->shadow"),
     ("close", "A5", "#ifdef HALO_PSP\n\tpsp_walk_root = -1;", "psp_ds2_on && !data->shadow"),
-    ("stmt", "A6", 'PSP_STEP("render_model (the object\'s model)");', "render_model("),
-    ("stmt", "A6", "psp_rso_object = record->rso_object;", "render_model("),
+    ("stmt", "A6", 'PSP_STEP("render_model (the object\'s model)");', "render_model(", True),
+    ("stmt", "A6", "psp_rso_object = record->rso_object;", "render_model(", True),
     ("stmt", "S5", 'PSP_STEP("render_model (the object\'s shadow)");', "render_model("),
     ("swap", "S3", "if (%s)" % DS2_FP,
      "if (({\n\tboolean psp_ds2_begun;\n" + ds2_open("S3") + "\tpsp_ds2_begun = " + DS2_FP + ";\n" + ds2_close("S3") +
@@ -68988,7 +68994,10 @@ DRAWSTAMP2 = [
     ("stmt", "S7", "data->shadow_matrix.position.z;", "structure_render_shadow("),
 ]),
 ("source/models/models.c", [
+    # each inserts before its anchor, so A7L's open lands after A7's and A7L's close before A7's: A7L's pair inside A7's
     ("open", "A7", "#ifdef HALO_PSP\n\t\t/* psp_fixups.py (FIXES_FARLEVEL) */", "psp_ds2_on"),
+    ("open", "A7L", "#ifdef HALO_PSP\n\t\t/* psp_fixups.py (FIXES_FARLEVEL) */", "psp_ds2_on && psp_ds2_lit"),
+    ("close", "A7L", '\t\tPSP_STEP("render_model: model end");', "psp_ds2_on && psp_ds2_lit"),
     ("close", "A7", '\t\tPSP_STEP("render_model: model end");', "psp_ds2_on"),
 ]),
 ("source/structures/structure_render.c", [
@@ -69036,7 +69045,9 @@ def ds2_edit(text, edit):
         return None, "%r after %r matches %d times" % (start[:60], before[:40], len(found))
     k = found[0].start(1)
     end = text.index(";\n", k) + 2
-    return (text[:k] + "{\n" + ds2_open(ident) + "\t" + text[k:end] + ds2_close(ident) + "\t}\n" + text[end:]), None
+    lit = len(edit) > 4 and edit[4]
+    return (text[:k] + "{\n" + ds2_open(ident) + (DS2_LIT_SET if lit else "") + "\t" + text[k:end] +
+            ds2_close(ident, first=DS2_LIT_CLEAR if lit else "") + "\t}\n" + text[end:]), None
 
 def drawstamp2_cut(tree):
     placed = 0
