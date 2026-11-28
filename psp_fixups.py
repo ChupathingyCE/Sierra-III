@@ -59025,10 +59025,33 @@ def drawtouch_names():
     return names
 
 
-def drawtouch_spot(text, rel):
+def drawtouch_one_sided(lines, at):
+    """True when every #if group still open at character 'at' has no #else or #elif of its own: the unit's code past
+    'at' up to each group's #endif is compiled exactly when the poison is (a feature switch wrapping the whole unit)"""
+    position, depth, open_at = 0, 0, None
+    for line in lines:
+        directive = line.strip()
+        if position >= at and open_at is None:
+            open_at = depth
+        position += len(line)
+        if directive.startswith("#if"):
+            depth += 1
+        elif directive.startswith("#endif"):
+            depth -= 1
+            if open_at is not None and depth < open_at:
+                open_at = depth
+                if depth == 0:
+                    return True
+        elif directive.startswith(("#else", "#elif")) and open_at is not None and depth <= open_at:
+            return False
+    return open_at is not None
+
+
+def drawtouch_spot(text, rel, check_fail=check_fail, guards=False):
     """where the poison goes: after the last #include before the unit's first function definition (a line opening
     with '{' whose last non-blank line ends with ')'); an include inside an #if group goes past the group's #endif when
-    that comes first, else it must sit under HALO_PSP alone, which the PSP compiles"""
+    that comes first, else it must sit under HALO_PSP alone, which the PSP compiles, or (guards, step 4's units) under
+    groups with no #else or #elif of their own, which compile the code after it exactly when they compile the poison"""
     lines = text.splitlines(True)
     first = None
     for i, line in enumerate(lines):
@@ -59060,6 +59083,8 @@ def drawtouch_spot(text, rel):
             spot = (position, list(opened), len(opened))
     if spot is None:
         return check_fail("psp_fixups: DRAWTOUCH: %s: no #include before its first function" % rel)
+    if guards and spot[1] and drawtouch_one_sided(lines, spot[0]):
+        return spot[0]
     if any(o not in ("#ifdef HALO_PSP", "#if defined(HALO_PSP)") for o in spot[1]):
         return check_fail("psp_fixups: DRAWTOUCH: %s: its last include before its first function sits under %s, "
                           "which isn't HALO_PSP alone" % (rel, " / ".join(spot[1])))
@@ -59088,9 +59113,53 @@ def drawtouch_poison(tree):
     return changed, len(names)
 
 
+# Step 4, the other way round: the drawing's own two big globals, 'render' (render.c's struct render_globals) and
+# cached_object_render_states (render_objects.c's data array), poisoned in every engine unit outside the five, so
+# the log names every other unit that reads or writes them. Step 1's scope (source/ and port/linux/ less libtiff and
+# zlib); a unit whose text never names either word is skipped (it can only reach them through a macro, which the
+# pragma doesn't see anyway). Same spot as step 2's.
+DRAWTOUCH_OWN = ("render", "cached_object_render_states")
+
+
+def drawtouch_own_poison(tree):
+    named = re.compile(r"\b(?:%s)\b" % "|".join(DRAWTOUCH_OWN))
+    units = []
+    for top in ("source", "port/linux"):
+        for root, dirs, files in os.walk(os.path.join(tree, top)):
+            dirs[:] = sorted(d for d in dirs if d not in ("libtiff", "zlib"))
+            units += [os.path.relpath(os.path.join(root, f), tree).replace(os.sep, "/")
+                      for f in sorted(files) if f.endswith(".c")]
+    changed = skipped = 0
+    refused = []
+    for rel in units:
+        if rel in DRAWTOUCH_UNITS:
+            continue
+        path = os.path.join(tree, rel)
+        text = open(path, errors="surrogateescape").read()
+        if not named.search(text):
+            skipped += 1
+            continue
+        if "PSP_DRAWTOUCH" in text:
+            check_fail("psp_fixups: DRAWTOUCH: %s already poisoned" % rel)
+            continue
+        at = drawtouch_spot(text, rel, lambda message: refused.append(message.split(": ", 2)[2]) or 0, guards=True)
+        if not at:
+            continue
+        eol = "\r\n" if "\r\n" in text[:at] else "\n"
+        block = ("/* PSP_DRAWTOUCH (psp_fixups.py): the drawing's own globals, poisoned outside its units: "
+                 "a census build, never shipped */" + eol + "#pragma GCC poison %s%s" % (" ".join(DRAWTOUCH_OWN), eol))
+        open(path, "w", errors="surrogateescape").write(text[:at] + block + text[at:])
+        changed += 1
+    if refused:
+        check_fail("psp_fixups: DRAWTOUCH: %d units refused: %s" % (len(refused), "; ".join(refused)))
+    return changed, skipped
+
+
 if DRAWTOUCH:
     print("psp_fixups: the drawing's touchers: %d units, %d names poisoned (DRAWTOUCH, a census build)"
           % drawtouch_poison(TREE))
+    print("psp_fixups: the drawing's own globals poisoned in %d other units, %d naming neither skipped (DRAWTOUCH)"
+          % drawtouch_own_poison(TREE))
 
 if CHECK_ONLY:
     for message in count_failures:
