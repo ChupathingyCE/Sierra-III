@@ -58996,6 +58996,95 @@ print("psp_fixups: the AI's meters and ballistic record the main CPU's alone in 
 print("psp_fixups: biped motion's window (intent to tail) through the store, %d datum accesses (BIPEDMOVE)" % biped_move_store(TREE))
 print("psp_fixups: the typed getters' words forgotten at %d settings of the tag instance table (TAGMEMO)" % tag_memo_forgets(TREE))
 
+# ---------- PSP_DRAWTOUCH=1: the drawing's touchers of engine state, a census build that never ships (lab task d0-c1,
+# briefs/d0_census.md C1; the foreman 2026-11-28 11:28). Every name in tools/drawtouch_globals.tsv (the engine's
+# non-static file-scope globals at 2e5eac00 defined outside the drawing's units) is poisoned, eight a #pragma GCC poison
+# line, in each drawing unit after its own include block and before its first function, so the build fails at every
+# use and the compile log is the census. Last of all, on the fully fixed text. Only what the pragma sees counts: a use
+# inside a macro defined before it isn't refused, and a struct field or local named like a global is refused falsely
+# (sorted out when reading the log); an extern in the unit or a header it includes after its first function is a
+# declaration row, not a use. Sierra's psp_ge.c (plain C, outside the engine tree) is the cut's second half.
+DRAWTOUCH = os.environ.get("PSP_DRAWTOUCH", "0") != "0"
+DRAWTOUCH_UNITS = ("source/render/render.c", "source/render/render_objects.c", "source/structures/structure_render.c",
+                   "source/models/models.c", "source/rasterizer/rasterizer.c")
+
+
+def drawtouch_names():
+    """tools/drawtouch_globals.tsv's names (name, defining unit, line a row; a name defined in two units has two), once each"""
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tools", "drawtouch_globals.tsv")
+    names = sorted(set(line.split("\t")[0] for line in open(path) if line.strip()))
+    if len(names) < 700:
+        check_fail("psp_fixups: DRAWTOUCH: %s has %d names, expected the 745 of d0-c1 step 1" % (path, len(names)))
+    return names
+
+
+def drawtouch_spot(text, rel):
+    """where the poison goes: after the last #include before the unit's first function definition (a line opening
+    with '{' whose last non-blank line ends with ')'); an include inside an #if group goes past the group's #endif when
+    that comes first, else it must sit under HALO_PSP alone, which the PSP compiles"""
+    lines = text.splitlines(True)
+    first = None
+    for i, line in enumerate(lines):
+        code = line.rstrip()
+        if code.startswith("{"):
+            before = next((l.rstrip() for l in reversed(lines[:i]) if l.strip()), "")
+        elif code.endswith("{") and code[:1].isalpha() and "=" not in code:
+            before = code[:-1].rstrip()
+        else:
+            continue
+        if before.endswith(")"):
+            first = i
+            break
+    if first is None:
+        return check_fail("psp_fixups: DRAWTOUCH: %s: no function definition found" % rel)
+    opened, spot, position = [], None, 0
+    for i, line in enumerate(lines[:first]):
+        position += len(line)
+        directive = line.strip()
+        if directive.startswith("#if"):
+            opened.append(directive)
+        elif directive.startswith(("#else", "#elif")):
+            opened[-1] = directive  # the other side: never HALO_PSP alone
+        elif directive.startswith("#endif"):
+            opened.pop()
+            if spot is not None and len(opened) < spot[2]:
+                spot = (position, list(opened), len(opened))
+        elif directive.startswith("#include"):
+            spot = (position, list(opened), len(opened))
+    if spot is None:
+        return check_fail("psp_fixups: DRAWTOUCH: %s: no #include before its first function" % rel)
+    if any(o not in ("#ifdef HALO_PSP", "#if defined(HALO_PSP)") for o in spot[1]):
+        return check_fail("psp_fixups: DRAWTOUCH: %s: its last include before its first function sits under %s, "
+                          "which isn't HALO_PSP alone" % (rel, " / ".join(spot[1])))
+    return spot[0]
+
+
+def drawtouch_poison(tree):
+    names = drawtouch_names()
+    changed = 0
+    for rel in DRAWTOUCH_UNITS:
+        path = os.path.join(tree, rel)
+        text = open(path, errors="surrogateescape").read()
+        if "PSP_DRAWTOUCH" in text:
+            check_fail("psp_fixups: DRAWTOUCH: %s already poisoned" % rel)
+            continue
+        at = drawtouch_spot(text, rel)
+        if not at:
+            continue
+        eol = "\r\n" if "\r\n" in text[:at] else "\n"
+        block = ("/* PSP_DRAWTOUCH (psp_fixups.py): the engine's globals defined outside the drawing's units, "
+                 "poisoned: a census build, never shipped */" + eol +
+                 "".join("#pragma GCC poison %s%s" % (" ".join(names[k:k + 8]), eol) for k in range(0, len(names), 8)))
+        open(path, "w", errors="surrogateescape").write(text[:at] + block + text[at:])
+        print("psp_fixups: DRAWTOUCH: %s poisoned after line %d" % (rel, text[:at].count("\n")))
+        changed += 1
+    return changed, len(names)
+
+
+if DRAWTOUCH:
+    print("psp_fixups: the drawing's touchers: %d units, %d names poisoned (DRAWTOUCH, a census build)"
+          % drawtouch_poison(TREE))
+
 if CHECK_ONLY:
     for message in count_failures:
         print(message)
