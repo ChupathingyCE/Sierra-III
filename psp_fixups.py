@@ -69045,8 +69045,10 @@ static short *psp_surfstay_lock(void)
 
 /* :266-324 word for word, only its name changed: a call to the engine's own from_bitvector gave it a second
    caller, and the build took it out of line (.isra.0) and called it from :382 too (sr3-dis, jal at 10ea8),
-   so the recipe's build_dynamic_triangles was no longer the recipe's. This copy leaves :382's inlining alone */
-static void psp_surfstay_from_bitvector(
+   so the recipe's build_dynamic_triangles was no longer the recipe's. This copy leaves :382's inlining alone.
+   no_icf: word for word, -fipa-icf folded the engine's into this one and :382 called it out of line again
+   (sr3-dis2, jal at 10ea8 to psp_surfstay_from_bitvector.isra.0) */
+__attribute__((no_icf)) static void psp_surfstay_from_bitvector(
 	short surface_count,
 	long *surface_indices,
 	unsigned long *surface_flags,
