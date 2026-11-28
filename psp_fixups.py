@@ -68962,6 +68962,55 @@ def ds2_close(ident, cond="psp_ds2_on", first=""):
 # if above it governs the pair and the call together. ("open"/"close", id, anchor, cond): before the anchor.
 # ("body", id, signature): a whole function whose one return is its last line. ("swap", id, old, new)
 DS2_FP = "render_object_shadow_begin(data, darkness_fraction * size_fraction)"
+
+# litwhy (dm-k; the lab's briefs/draw_main.md, findings/dmj_b30_2026-11-28.md: ~40 of ~110 lit calls a frame reach no
+# A7L): why a lit render_model draws no parts, counted (psp_drawstamp2.c's LIT line; a log only). All under the
+# local psp_lw, psp_ds2_on && psp_ds2_lit at the call's entry; off, each hook is that flag's test. psp_lw_n: C 0,
+# X 1, R 2, B 3, F 4, L 5, P 6, Z 7, G 8, K 9, O 10. ("put", id, anchor, text): the text before the anchor
+DS2_LW_ENTRY = ("\textern int psp_ds2_on, psp_ds2_lit; /* litwhy (dm-k): a lit call's ends */\n"
+                "\textern unsigned int psp_lw_n[], psp_lw_draws;\n"
+                "\tint psp_lw = psp_ds2_on && psp_ds2_lit;\n"
+                "\tint psp_lw_at = 0; /* 0 entered, 1 past the detail cutoff, 2 at the model's begin */\n"
+                "\tunsigned int psp_lw_draws0 = 0;\n"
+                "\n"
+                "\tif (psp_lw) /* litwhy C */\n"
+                "\t\tpsp_lw_n[0]++;\n")
+DS2_LW_BEGIN = ("\tif (psp_lw) /* litwhy B: at the model's begin, outside A7's pair */\n"
+                "\t{\n"
+                "\t\tpsp_lw_n[3]++;\n"
+                "\t\tpsp_lw_at = 2;\n"
+                "\t\tpsp_lw_draws0 = psp_lw_draws;\n"
+                "\t}\n")
+# Z: no rasterizer_model_draw between the begin and here; G when no region has a permutation and a geometry at the
+# level (nothing to draw), K otherwise (render_model_parts skipped every part, or a far level or see-through parts
+# drew it without rasterizer_model_draw)
+DS2_LW_NODRAW = ("\tif (psp_lw && psp_lw_draws == psp_lw_draws0) /* litwhy Z, outside A7's pair */\n"
+                 "\t{\n"
+                 "\t\tshort psp_lw_r, psp_lw_regions = (short)MIN(model->regions.count, region_permutation_count);\n"
+                 "\t\tint psp_lw_geo = 0;\n"
+                 "\n"
+                 "\t\tfor (psp_lw_r = 0; psp_lw_r < psp_lw_regions && !psp_lw_geo; psp_lw_r++)\n"
+                 "\t\t{\n"
+                 "\t\t\tstruct model_region *psp_lw_region = TAG_BLOCK_GET_ELEMENT(&model->regions, psp_lw_r, struct model_region);\n"
+                 "\t\t\tchar psp_lw_p = region_permutation_indices[psp_lw_r];\n"
+                 "\n"
+                 "\t\t\tif (psp_lw_p != NONE && VALID_INDEX(psp_lw_p, psp_lw_region->permutations.count))\n"
+                 "\t\t\t\tpsp_lw_geo = TAG_BLOCK_GET_ELEMENT(&psp_lw_region->permutations, psp_lw_p,\n"
+                 "\t\t\t\t\tstruct model_region_permutation)->geometry_indices[geometry_detail_level_index] != NONE;\n"
+                 "\t\t}\n"
+                 "\t\tpsp_lw_n[7]++;\n"
+                 "\t\tpsp_lw_n[psp_lw_geo ? 9 : 8]++;\n"
+                 "\t}\n")
+# the function's one end past the if: X when the cutoff's if was false, O when past it but never at the begin
+DS2_LW_END = ("\n\tif (psp_lw && psp_lw_at != 2) /* litwhy X, O */\n"
+              "\t\tpsp_lw_n[psp_lw_at ? 10 : 1]++;\n")
+DS2_LW_DRAW = ("\t\textern int psp_ds2_lit; /* litwhy Z: a model draw under a lit call */\n"
+               "\t\textern unsigned int psp_lw_draws;\n"
+               "\n"
+               "\t\tif (psp_ds2_lit)\n"
+               "\t\t\tpsp_lw_draws++;\n")
+DS2_FAR_ANCHOR = "#ifdef HALO_PSP\n\t\t/* psp_fixups.py (FIXES_FARLEVEL) */"
+
 DRAWSTAMP2 = [
 ("source/render/render.c", [
     ("stmt", "A1", "if (!(psp_bench_skip & PSP_SKIP_MODELS))", '(PSP_STEP("render_objects"), render_objects());'),
@@ -68994,11 +69043,25 @@ DRAWSTAMP2 = [
     ("stmt", "S7", "data->shadow_matrix.position.z;", "structure_render_shadow("),
 ]),
 ("source/models/models.c", [
-    # each inserts before its anchor, so A7L's open lands after A7's and A7L's close before A7's: A7L's pair inside A7's
-    ("open", "A7", "#ifdef HALO_PSP\n\t\t/* psp_fixups.py (FIXES_FARLEVEL) */", "psp_ds2_on"),
-    ("open", "A7L", "#ifdef HALO_PSP\n\t\t/* psp_fixups.py (FIXES_FARLEVEL) */", "psp_ds2_on && psp_ds2_lit"),
+    # each inserts before its anchor, so A7L's open lands after A7's and A7L's close before A7's: A7L's pair inside A7's.
+    # litwhy's B lands before A7's open and its Z after A7's close, outside both pairs; F, L and P inside them
+    ("put", "litwhy", '\tmatch_assert("c:\\\\halo\\\\SOURCE\\\\models\\\\models.c", 82, lighting);', DS2_LW_ENTRY),
+    ("put", "litwhy", "\t\treal_matrix4x3 relative_node_matrices[MAXIMUM_NODES_PER_MODEL];\n",
+     "\t\tif (psp_lw) /* litwhy: past the detail cutoff */\n\t\t\tpsp_lw_at = 1;\n"),
+    ("put", "litwhy", "\t\t\t\t\trasterizer_model_cortana_hack = FALSE;\n\t\t\t\t\tprofile_exit(render_model_section);",
+     "\t\t\t\t\tif (psp_lw) /* litwhy R: the RSO reuse returns */\n\t\t\t\t\t\tpsp_lw_n[2]++;\n"),
+    ("put", "litwhy", DS2_FAR_ANCHOR, DS2_LW_BEGIN),
+    ("open", "A7", DS2_FAR_ANCHOR, "psp_ds2_on"),
+    ("open", "A7L", DS2_FAR_ANCHOR, "psp_ds2_on && psp_ds2_lit"),
+    ("put", "litwhy", "\t\t\t\t/* the far level stands in for the solid pass: the decal and",
+     "\t\t\t\tif (psp_lw) /* litwhy F */\n\t\t\t\t\tpsp_lw_n[4]++;\n"),
+    ("put", "litwhy", "\t\t\t\tfor (psp_rl_k = 0; psp_rl_k < psp_rl_count; psp_rl_k++)",
+     "\t\t\t\tif (psp_lw) /* litwhy L */\n\t\t\t\t\tpsp_lw_n[5]++;\n"),
+    ("put", "litwhy", '\t\tPSP_STEP("render_model_parts");', "\t\tif (psp_lw) /* litwhy P */\n\t\t\tpsp_lw_n[6]++;\n"),
     ("close", "A7L", '\t\tPSP_STEP("render_model: model end");', "psp_ds2_on && psp_ds2_lit"),
     ("close", "A7", '\t\tPSP_STEP("render_model: model end");', "psp_ds2_on"),
+    ("put", "litwhy", '\t\tPSP_STEP("render_model: model end");', DS2_LW_NODRAW),
+    ("put", "litwhy", "\n\trasterizer_model_cortana_hack = FALSE;\n\n\tprofile_exit(render_model_section);", DS2_LW_END),
 ]),
 ("source/structures/structure_render.c", [
     ("stmt", "C3", "", "psp_ge_window_begin(&camera->position.x,"),
@@ -69013,17 +69076,21 @@ DRAWSTAMP2 = [
     ("body", "C6", "void rasterizer_environment_lightmap_begin(\n"),
     ("body", "C7", "void rasterizer_environment_lightmap_draw(\n"),
     ("body", "C6", "void rasterizer_environment_lightmap_end(\n"),
+    ("put", "litwhy", "\t\tpsp_rl_note(0, shader, shader_permutation_index, triangle_buffer, dynamic_triangle_buffer_index,",
+     DS2_LW_DRAW),
 ]),
 ]
 
 def ds2_edit(text, edit):
     """one edit on text: the new text and None, or None and why not"""
     kind, ident = edit[0], edit[1]
-    if kind in ("open", "close", "swap"):
+    if kind in ("open", "close", "swap", "put"):
         anchor = edit[2]
         if text.count(anchor) != 1:
             return None, "%r matches %d times" % (anchor[:60], text.count(anchor))
         k = text.index(anchor)
+        if kind == "put":
+            return text[:k] + edit[3] + text[k:], None
         if kind == "swap":
             return text[:k] + edit[3] + text[k + len(anchor):], None
         made = (ds2_open if kind == "open" else ds2_close)(ident, edit[3])
