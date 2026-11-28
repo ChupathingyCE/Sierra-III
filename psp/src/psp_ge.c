@@ -2012,6 +2012,8 @@ static struct level_runs_counts
 {
 	unsigned int runs, inside, outside, triangles, inside_triangles, xf, inside_xf;
 	unsigned int streams, stream_triangles;
+	/* mc-6a (price:LVSPH): the same runs tested by their spheres */
+	unsigned int sph_inside, sph_outside, sph_triangles, sph_xf;
 	const void *stream[LEVEL_RUNS_STREAMS];
 } __attribute__((aligned(64))) level_runs; /* the ME writes it */
 
@@ -2025,6 +2027,11 @@ static void level_runs_report(unsigned int frames)
 		(float)level_runs.runs / f, (float)level_runs.inside / f, (float)level_runs.outside / f,
 		(float)level_runs.inside_triangles / f, (float)level_runs.triangles / f, (float)level_runs.inside_xf / f,
 		(float)level_runs.xf / f, level_runs.streams, level_runs.stream_triangles);
+	platform_log("levelsphere: sph_inside %.1f sph_outside %.1f of %.1f runs a frame, triangles %.1f of %.1f in sph-inside runs, xf %.1f of %.1f in sph-inside runs",
+		(float)level_runs.sph_inside / f, (float)level_runs.sph_outside / f, (float)level_runs.runs / f,
+		(float)level_runs.sph_triangles / f, (float)level_runs.triangles / f, (float)level_runs.sph_xf / f,
+		(float)level_runs.xf / f);
+	level_runs.sph_inside = level_runs.sph_outside = level_runs.sph_triangles = level_runs.sph_xf = 0;
 	level_runs.runs = level_runs.inside = level_runs.outside = level_runs.triangles = 0;
 	level_runs.inside_triangles = level_runs.xf = level_runs.inside_xf = 0;
 }
@@ -11327,7 +11334,12 @@ corners coded as the loop codes a vertex. Inside: no corner past a plane and
 not across the far cut (so the loop keeps each triangle as it is); outside:
 all 8 past one plane. The loop's transforms (each vertex its first time in
 draw order, as vertex_codes' CODE_UNKNOWN gives) simulated on a bitmap of its
-own: nothing the loop reads is written */
+own: nothing the loop reads is written.
+mc-6a (price:LVSPH): each run also by its sphere, as batch_sphere makes one
+(the box's centre, the radius the farthest vertex), the centre through
+level_to_camera once. Inside: sphere_inside at NEAR_CLIP and its farthest
+depth not past the far cut; outside: wholly past one of outside()'s planes,
+with sphere_inside's margin */
 static unsigned char level_runs_seen[65536 / 8];
 
 static void level_runs_count(const struct level_stream *stream, const unsigned short *indices, long triangle_count,
@@ -11349,8 +11361,9 @@ static void level_runs_count(const struct level_stream *stream, const unsigned s
 	{
 		long end = first + 16 < triangle_count ? first + 16 : triangle_count;
 		float low[3] = { 1e30f, 1e30f, 1e30f }, high[3] = { -1e30f, -1e30f, -1e30f };
-		int any = 0, all = 0xFF, corner, inside;
+		int any = 0, all = 0xFF, corner, inside, sph_inside, sph_outside;
 		unsigned int xf = 0;
+		float centre[3], c_sphere[3], radius, margin, reach = 0.0f;
 
 		for (index = 3 * first; index < 3 * end; index++)
 		{
@@ -11376,6 +11389,28 @@ static void level_runs_count(const struct level_stream *stream, const unsigned s
 			all &= code;
 		}
 		inside = !(any & CODE_PLANES) && (any & CODE_FAR) != CODE_FAR;
+		for (corner = 0; corner < 3; corner++)
+			centre[corner] = (low[corner] + high[corner]) * 0.5f;
+		for (index = 3 * first; index < 3 * end; index++)
+		{
+			const struct ge_vertex *v = &stream->base[indices[index]];
+			float dx = v->x - centre[0], dy = v->y - centre[1], dz = v->z - centre[2];
+			float d = dx * dx + dy * dy + dz * dz;
+
+			if (d > reach)
+				reach = d;
+		}
+		radius = sqrtf(reach);
+		level_to_camera(centre, c_sphere);
+		/* far_cut_code gives PAST or SHORT while the cut is on: only PAST
+		puts a vertex across it */
+		sph_inside = sphere_inside(c_sphere, radius, NEAR_CLIP) && !(far_cut_code(c_sphere[2] + radius) & CODE_PAST);
+		margin = radius * 1.01f + 0.01f;
+		sph_outside = c_sphere[2] + margin < NEAR_CLIP ||
+			c_sphere[0] - guard_x * c_sphere[2] > margin * guard_x_length ||
+			-c_sphere[0] - guard_x * c_sphere[2] > margin * guard_x_length ||
+			c_sphere[1] - guard_y * c_sphere[2] > margin * guard_y_length ||
+			-c_sphere[1] - guard_y * c_sphere[2] > margin * guard_y_length;
 		for (index = 3 * first; index < 3 * end; index++)
 		{
 			unsigned int vertex = indices[index];
@@ -11396,6 +11431,14 @@ static void level_runs_count(const struct level_stream *stream, const unsigned s
 		}
 		else if (all & CODE_PLANES)
 			level_runs.outside++;
+		if (sph_inside)
+		{
+			level_runs.sph_inside++;
+			level_runs.sph_triangles += (unsigned int)(end - first);
+			level_runs.sph_xf += xf;
+		}
+		else if (sph_outside)
+			level_runs.sph_outside++;
 	}
 	level_runs.triangles += (unsigned int)triangle_count;
 }
