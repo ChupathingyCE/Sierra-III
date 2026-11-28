@@ -3,9 +3,9 @@
 # roots: game_tick
 # stops: bink_playback_stop defer_hand_over defer_replay defer_take error exit_game halt_and_catch_fire inflight_room_lost inflight_room_park main_menu_load psp_ge_window_begin run_job window_begin_main
 # kept (the game_tick walk reaches it too): not listed; --units render.c,render_objects.c,structure_render.c,models.c,rasterizer.c,psp_ge.c
-# 191 functions, 277504 B listed (d0-c2's 224 / 294320 B less the 33 / 16816 B kept at the end, d0-c2b part 1); name<TAB>bytes<TAB>defining unit
-# spec docs/rewrite/draw_box_spec_v0.md section 5 (lab); from sierra-build 46171928448 (Sierra-III 9b73a794, engine 2e5eac00, tock6 PGO build), mewalk.py; units by a definition scan of engine 2e5eac00 and psp/src; 81 functions (68892 B) in these units stay because game_tick reaches them (sample_lightmap -> psp_ge_level_vertex_texcoords -> defer_drain_for -> defer_drain); d0-c2, builder2 2026-11-28
-# 4th column: the spec's section 5 item (replay 124 / 173756 B, render_model path 25 / 39076 B, structure_render build 5 / 11972 B, old-path retained 1 / 160 B, none 36 / 52540 B), by toolbox/drawitem.py (lab): the nearest section-5 piece on the line's drawreach chain; none = section 5 names no piece that reaches it
+# 261 functions, 342628 B listed (d0-c2's 224 / 294320 B less the 33 / 16816 B kept at the end, d0-c2b part 1, plus part 3's 70 / 65124 B drain-only section); name<TAB>bytes<TAB>defining unit
+# spec docs/rewrite/draw_box_spec_v0.md section 5 (lab); from sierra-build 46171928448 (Sierra-III 9b73a794, engine 2e5eac00, tock6 PGO build), mewalk.py; units by a definition scan of engine 2e5eac00 and psp/src; 81 functions (68892 B) in these units game_tick reaches too (sample_lightmap -> psp_ge_level_vertex_texcoords -> defer_drain_for -> defer_drain): 70 / 65124 B only through the drain, listed in the drain-only section (d0-c2b part 3), 11 / 3768 B without it, not listed; d0-c2, builder2 2026-11-28
+# 4th column: the spec's section 5 item (all 261: replay 181 / 235384 B, render_model path 25 / 39076 B, structure_render build 5 / 11972 B, old-path retained 2 / 368 B, none 48 / 55828 B; part 2's 191 were replay 124 / 173756, old-path 1 / 160, none 36 / 52540), by toolbox/drawitem.py (lab): the nearest section-5 piece on the line's drawreach chain; none = section 5 names no piece that reaches it
 __wrap_sceGuGetMemory	200	psp_ge.c	none
 abgr_from_rgb	172	psp_ge.c	replay
 bake_find	284	psp_ge.c	replay
@@ -197,6 +197,77 @@ vm_redirect	304	psp_ge.c	replay
 window_begin_list.part.0	2744	psp_ge.c	none
 window_begin_main	7744	psp_ge.c	none
 world_model	100	psp_ge.c	none
+# drain-only (d0-c2b part 3; spec section 5: the deferred queue goes, the tick's lightmap read gets a read-only accessor): 70 of the 81 tick-reached functions, 65124 B, that game_tick reaches only through psp_ge_level_vertex_texcoords -> defer_drain_for (toolbox/drainsplit.py, lab: build chains plus source calls, the cut not entered); 4th column by drawitem.py on the draw walk's chain (replay 57 / 61628 B, old-path retained 1 / 208, none 12 / 3288). The other 11 (3768 B) stay: the tick reaches them without the drain
+__wrap_sceGeListUpdateStallAddr	1100	psp_ge.c	none
+arena_size	72	psp_ge.c	replay
+arena_take	448	psp_ge.c	replay
+batch_sphere.isra.0	404	psp_ge.c	replay
+carve_holds	144	psp_ge.c	replay
+carve_release	196	psp_ge.c	replay
+census_report	484	psp_ge.c,psp_tex.c	replay
+chunk_publish	564	psp_ge.c	replay
+convert_records	1672	psp_ge.c	replay
+convert_want	160	psp_ge.c	replay
+converted_sweep	708	psp_ge.c	replay
+copy_alloc	712	psp_ge.c	replay
+copy_free	180	psp_ge.c	replay
+defer_drain	704	psp_ge.c	replay
+defer_drain_for	96	psp_ge.c	none
+defer_wait_me	400	psp_ge.c	replay
+frame_end_show	23112	psp_ge.c	replay
+ge_clock	32	psp_ge.c	none
+ge_clock.part.0	52	psp_ge.c	replay
+ge_log	224	psp_ge.c	none
+ge_stall_pass	104	psp_ge.c	replay
+ge_sync_bounded	416	psp_ge.c	none
+ge_writeback	100	psp_ge.c	replay
+gebusy_me_handed	192	psp_ge.c	replay
+gebusy_wait	184	psp_ge.c	replay
+heap_reserve_allows	200	psp_ge.c	replay
+inflight_buffer_bytes	128	psp_ge.c	none
+inflight_hand_over_from	1292	psp_ge.c	replay
+inflight_show	140	psp_ge.c	replay
+inflight_wait_me	304	psp_ge.c	none
+level_layers_follow	484	psp_ge.c	replay
+level_reach.constprop.0	112	psp_ge.c	replay
+level_stream_get	5184	psp_ge.c	replay
+level_stream_let_go	140	psp_ge.c	replay
+level_stream_let_go_oldest	256	psp_ge.c	replay
+list_flush_pending	108	psp_ge.c	none
+list_write_back	136	psp_ge.c	replay
+me_memo_keeps	208	psp_ge.c	old-path retained
+model_convert	5504	psp_ge.c	replay
+near_clusters_make	1080	psp_ge.c	replay
+overlay_on_a_wall	2356	psp_ge.c	replay
+overlay_want.isra.0	96	psp_ge.c	replay
+psp_ge_forget_level	356	psp_ge.c	replay
+psp_ge_inflight_room_bytes	44	psp_ge.c	none
+psp_ge_pcv_report	748	psp_ge.c	replay
+psp_ge_setting	2348	psp_ge.c	replay
+psp_ge_show3_reuse	152	psp_ge.c	replay
+psp_heaproom_bytes	148	psp_ge.c	replay
+rigid_runs_for	1640	psp_ge.c	replay
+room_give	196	psp_ge.c	replay
+room_of	120	psp_ge.c	replay
+rooms_free	84	psp_ge.c	replay
+rooms_take	160	psp_ge.c	replay
+runs_want	212	psp_ge.c	replay
+screenshot	1692	port/linux/src/launcher.c,psp_ge.c	replay
+show2_settle	344	psp_ge.c	none
+show_picture	2228	psp_ge.c	replay
+skin_free.part.0	160	psp_ge.c	replay
+skin_plan	2496	psp_ge.c	replay
+stream_alloc	108	psp_ge.c	replay
+stream_free	68	port/linux/src/p2p.c,psp_ge.c	replay
+stream_room_need	108	psp_ge.c	replay
+stream_size	120	port/console/tests/console_https_test.c,psp_ge.c	replay
+vertex_nodes	276	psp_ge.c	replay
+vm_find	200	psp_ge.c	replay
+vm_level_forget	100	psp_ge.c	replay
+vm_level_move	128	psp_ge.c	replay
+vm_level_note	208	psp_ge.c	replay
+vm_note	424	psp_ge.c	none
+vm_release	68	psp_ge.c	none
 # kept (the lead 2026-11-28 12:0x, v0 leaves the HUD): the HUD, text, widget and blip draws and the listed helpers they call; 33 functions, 16816 B; name<TAB>bytes<TAB>unit<TAB>listed functions it calls
 #	blip_draw	384	psp_ge.c	list_full,blip_texture,blip_quad
 #	blip_frame_back	88	psp_ge.c	-
