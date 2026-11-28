@@ -52,6 +52,9 @@ enum psp_drawsplit_field
 	PSP_DRAWSPLIT_FIELDS
 };
 #define PSP_DRAWSPLIT_FIRST_WHOLE PSP_DRAWSPLIT_SHADOWS
+/* db-r1 (3): the sites a model part's copied data is counted by (psp_ge.c's
+TAKE_WHY, psp_drawsplit.c's take_names) */
+#define PSP_DRAWSPLIT_TAKES 6
 
 /* the items a frame: instances (rasterizer_model_begin), model parts drawn
 (psp_model_draw returning TRUE), textured level draws (psp_environment_draw

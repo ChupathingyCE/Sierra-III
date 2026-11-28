@@ -3299,6 +3299,17 @@ batch loads its slots' bone matrices (13 words each) for every pass */
 static unsigned long model_bone_loads = 0, model_take_bytes = 0, model_part_calls = 0;
 /* build 107: bone loads go into sub-lists that each pass calls (model_geometry) */
 static unsigned long model_bone_calls = 0, model_bone_sub_bytes = 0;
+#if defined(PSP_DRAWSPLIT) && !defined(PSP_DRAWSPLIT_SAMPLED)
+/* db-r1 (3) (the lab's briefs/db_redo.md): list_take's KIND_MODEL bytes by the
+site that asked, named by TAKE_WHY before it (0 other, 1 bone sub-lists, 2
+skinned kept indices, 3 skinned cut corners, 4 rigid kept indices, 5 rigid cut
+corners: psp_drawsplit.h's PSP_DRAWSPLIT_TAKES, psp_drawsplit.c's take_names) */
+static unsigned long model_take_site[6];
+static int model_take_why = 0;
+#define TAKE_WHY(k) ((void)(model_take_why = (k)))
+#else
+#define TAKE_WHY(k) ((void)0)
+#endif
 /* build 107: rigid parts near the eye, and those drawn whole (rigid_part_whole);
 bending batches near the eye drawn whole, with no copy */
 static unsigned long near_parts = 0, near_parts_whole = 0, near_batches_whole = 0;
@@ -4105,6 +4116,11 @@ void *__wrap_sceGuGetMemory(int size)
 static void *list_take(int bytes)
 {
 	void *taken;
+#if defined(PSP_DRAWSPLIT) && !defined(PSP_DRAWSPLIT_SAMPLED)
+	int why = model_take_why;
+
+	model_take_why = 0;
+#endif
 
 	if (sceGuCheckList() + bytes + 2048 + 128 > kind_limit())
 	{
@@ -4116,7 +4132,12 @@ static void *list_take(int bytes)
 	if (!show3_room((unsigned int)bytes + 2048 + 128))
 		return NULL;
 	if (ge_kind_now == KIND_MODEL)
+	{
 		model_take_bytes += bytes;
+#if defined(PSP_DRAWSPLIT) && !defined(PSP_DRAWSPLIT_SAMPLED)
+		model_take_site[why] += bytes;
+#endif
+	}
 	if (list_cached < 0)
 		list_cached = !psp_keep("listuncached");
 	if (!list_cached || bytes < LIST_CACHED_MINIMUM)
@@ -16122,6 +16143,7 @@ static void model_geometry(void *vertices, const unsigned short *indices, long i
 			{
 				int bytes = (skin->weights * 13 + 1) * 4;
 
+				TAKE_WHY(1);
 				writing = list_take(bytes);
 				if (writing)
 				{
@@ -16333,6 +16355,7 @@ static void model_geometry(void *vertices, const unsigned short *indices, long i
 						/* every corner out on one plane: dropped, as below */
 						if (!kept)
 						{
+							TAKE_WHY(2);
 							kept = list_take((draw_count * 2 + 3) & ~3);
 							if (!kept)
 							{
@@ -16433,6 +16456,7 @@ static void model_geometry(void *vertices, const unsigned short *indices, long i
 					{
 						if (!kept)
 						{
+							TAKE_WHY(2);
 							kept = list_take((draw_count * 2 + 3) & ~3);
 							if (!kept)
 							{
@@ -16532,7 +16556,7 @@ static void model_geometry(void *vertices, const unsigned short *indices, long i
 					/* the bent pieces, after the batch's own triangles: GE vertices
 					(texture coordinates, 8-bit normal, position) already in the
 					bending part's space */
-					unsigned char *pieces = list_take(cut_count * 24);
+					unsigned char *pieces = (TAKE_WHY(3), list_take(cut_count * 24));
 					int c;
 
 					if (pieces)
@@ -16951,7 +16975,7 @@ static void psp_ge_draw_model_body(void *vertices, int vertex_count, int uncompr
 		{
 			/* build 38: near the eye, only the triangles wholly in front of
 			the near plane (with a margin), as a list */
-			unsigned short *kept = list_take((int)((strip ? index_count * 3 : index_count) * 2 + 3) & ~3);
+			unsigned short *kept = (TAKE_WHY(4), list_take((int)((strip ? index_count * 3 : index_count) * 2 + 3) & ~3));
 			long triangle, triangles = strip ? index_count - 2 : index_count / 3, count = 0;
 			float limit = projection_near * 1.25f;
 
@@ -17094,7 +17118,7 @@ static void psp_ge_draw_model_body(void *vertices, int vertex_count, int uncompr
 			if (model_cut_count)
 			{
 				/* the cut corners as GE vertices, in the part's own space */
-				unsigned char *out = list_take(model_cut_count * 24);
+				unsigned char *out = (TAKE_WHY(5), list_take(model_cut_count * 24));
 				int c;
 
 				if (out)
@@ -17474,14 +17498,21 @@ void psp_ge_draw_model(void *vertices, int vertex_count, int uncompressed, const
 			const unsigned int *end);
 		unsigned int list_at = sceGuCheckList();
 		const unsigned int *list_from = gu_list->current; /* A2b (1)'s words: the part's first word */
+		void psp_drawsplit_takes(int sky, const unsigned long *bytes);
 		unsigned long loads = model_bone_loads, calls = model_bone_calls, take = model_take_bytes, sub = model_bone_sub_bytes;
+		unsigned long sites[6]; /* db-r1 (3): the part's copied bytes by site */
+		int site;
 
+		memcpy(sites, model_take_site, sizeof(sites));
 		psp_ge_draw_model_body(vertices, vertex_count, uncompressed, indices, index_count, strip, color, base_key, u_scale, v_scale,
 			alpha_tested, level, level_stands);
 		psp_drawsplit_list(vertices, indices, base_key, in_sky, list_at, sceGuCheckList(),
 			(model_bone_loads - loads) * 52 + (model_bone_sub_bytes - sub) + (model_bone_calls - calls) * 8,
 			(model_take_bytes - take) - (model_bone_sub_bytes - sub));
 		psp_drawsplit_words(vertices, indices, base_key, in_sky, list_from, gu_list->current);
+		for (site = 0; site < 6; site++)
+			sites[site] = model_take_site[site] - sites[site];
+		psp_drawsplit_takes(in_sky, sites);
 	}
 	else
 #endif

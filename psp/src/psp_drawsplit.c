@@ -820,7 +820,16 @@ static void report_lists(double n)
 box_draw_main.md §3.4.2): for a sample of D6's lists, which command words of a
 later draw differ from the list's first, by class: D3's per-frame side
 (matrices, bones, lights) or other (colours, texture, shader, state, geometry,
-the rest). psp_ge.c hands over each measured part's words as written: the
+the rest). db-r1 (the lab's briefs/db_redo.md, items 1-2): a VADDR's and an
+IADDR's word is compared by the bytes the GE reads there, not its address: each
+PRIM's indices (count by the vertex type's index size) and its vertices (up to
+the highest index read, or count when not indexed, by the type's stride and
+morph count) are hashed into the address word before it, the address advancing
+as the GE's does after a draw. The addresses themselves are kept beside the
+words and compared apart, so a draw's vertex data is counted as moved (address
+differs, bytes equal) or rewritten (address equal, bytes differ). A PRIM whose
+type or address isn't in the part, or whose bytes aren't in RAM or VRAM, is
+counted as unmeasured. psp_ge.c hands over each measured part's words as written: the
 list's pointer before and after its body. The walk follows the JUMPs over the
 regions taken (copied data, bone sub-lists) and stops at the part's end. An
 address (VADDR, IADDR, JUMP, CALL, with the BASE before it) inside the part's
@@ -834,10 +843,13 @@ command by command, each command's values in order against the first's, a
 value missing or extra counting as a word that differs. The sky's parts are
 left out, as the lists' are. The counts are a window's (300 frames), not a
 frame's. It reads no clock */
-#define WORDS_KEYS 512
+#define WORDS_KEYS 1024
 #define WORDS_FULL (WORDS_KEYS * 3 / 4)
-#define WORDS_POOL 32768
+#define WORDS_POOL 98304
 #define WORDS_MAX 2048
+#define WORDS_ADDR_POOL 16384
+#define WORDS_ADDR_MAX 256
+#define WORDS_READ_MAX (1u << 20)
 enum { W_MATRICES, W_BONES, W_LIGHTS, W_COLOURS, W_TEXTURE, W_SHADER, W_STATE, W_GEOMETRY, W_REST, W_CLASSES };
 #define W_FRAME ((1u << W_MATRICES) | (1u << W_BONES) | (1u << W_LIGHTS))
 static const char *const word_class_names[W_CLASSES] = { "matrices", "bones", "lights", "colours", "texture", "shader",
@@ -845,20 +857,35 @@ static const char *const word_class_names[W_CLASSES] = { "matrices", "bones", "l
 struct words_key
 {
 	const void *vertices, *indices;
-	unsigned int key, at, count;
+	unsigned int key, at, count, addr_at, addr_count;
 };
 struct words_room
 {
 	struct words_key keys[WORDS_KEYS];
 	unsigned int pool[WORDS_POOL], now[WORDS_MAX], sorted[2][WORDS_MAX];
+	unsigned int addr_pool[WORDS_ADDR_POOL], addr_now[WORDS_ADDR_MAX];
 	unsigned short counts[2][256], starts[2][256];
+};
+/* db-r1: one walk's reads (the addresses kept beside the words, the PRIMs and
+the vertex bytes read inside the part's span and outside it) */
+struct words_reads
+{
+	unsigned int addrs, prims, prims_lost, inside, outside;
 };
 static struct words_room *words = NULL;
 static int words_failed = 0;
-static unsigned int words_keys = 0, words_used = 0, words_long = 0, words_past = 0;
+static unsigned int words_keys = 0, words_used = 0, words_long = 0, words_past = 0, words_addr_used = 0;
 static unsigned long long window_words_compared = 0, window_words_unlike = 0, window_words_count = 0,
 	window_words_frame = 0, window_words_colours = 0, window_words_geometry = 0, window_words_lost = 0,
 	window_word_draws[W_CLASSES], window_word_words[W_CLASSES], window_word_command[256];
+/* db-r1 (1)-(2)'s window counts: of the draws compared, vertex bytes equal,
+vertex address equal, moved (address differs, bytes equal), rewritten (address
+equal, bytes differ); the same for the indices; the PRIMs walked and unmeasured;
+the vertex bytes read inside the part and outside it, and outside in draws
+whose vertex bytes differ */
+static unsigned long long window_vertex_same = 0, window_vertex_at = 0, window_vertex_moved = 0, window_vertex_rewritten = 0,
+	window_index_same = 0, window_index_at = 0, window_index_moved = 0, window_index_rewritten = 0, window_prims = 0,
+	window_prims_lost = 0, window_read_inside = 0, window_read_outside = 0, window_read_outside_changed = 0;
 
 /* a GE command's class (pspgu's command numbers) */
 static int word_class(unsigned int command)
@@ -886,14 +913,66 @@ static int word_class(unsigned int command)
 	return W_REST;
 }
 
-/* the part's words from begin to end, its addresses as above; WORDS_MAX + 1
-when it can't be walked (longer than WORDS_MAX, a jump out of the part or back) */
-static unsigned int words_walk(const unsigned int *begin, const unsigned int *end, unsigned int *out)
+/* a vertex's bytes by its GE vertex type (weights, texture, colour, normal,
+position, each aligned to its own size, the whole to the largest), one morph */
+static unsigned int vertex_field(unsigned int size, unsigned int bytes, unsigned int align, unsigned int *largest)
+{
+	if (!bytes)
+		return size;
+	if (align > *largest)
+		*largest = align;
+	return ((size + align - 1) & ~(align - 1)) + bytes;
+}
+
+static unsigned int vertex_stride(unsigned int vtype)
+{
+	static const unsigned char two[4] = { 0, 1, 2, 4 }, colour[8] = { 0, 0, 0, 0, 2, 2, 2, 4 };
+	unsigned int size = 0, largest = 1, t;
+
+	t = (vtype >> 9) & 3;
+	size = vertex_field(size, two[t] * (((vtype >> 14) & 7) + 1), two[t], &largest);
+	t = vtype & 3;
+	size = vertex_field(size, two[t] * 2, two[t], &largest);
+	t = (vtype >> 2) & 7;
+	size = vertex_field(size, colour[t], colour[t], &largest);
+	t = (vtype >> 5) & 3;
+	size = vertex_field(size, two[t] * 3, two[t], &largest);
+	t = (vtype >> 7) & 3;
+	size = vertex_field(size, two[t] * 3, two[t], &largest);
+	return (size + largest - 1) & ~(largest - 1);
+}
+
+/* a GE address's bytes readable by the main CPU: VRAM or RAM (64 MB at most) */
+static int words_readable(unsigned int at, unsigned int bytes)
+{
+	if (bytes > WORDS_READ_MAX)
+		return 0;
+	return (at >= 0x04000000u && at + bytes <= 0x04200000u) || (at >= 0x08000000u && at + bytes <= 0x0C000000u);
+}
+
+static unsigned int words_hash(unsigned int h, unsigned int at, unsigned int bytes)
+{
+	const unsigned char *p = (const unsigned char *)(unsigned long)at;
+	unsigned int k;
+
+	for (k = 0; k < bytes; k++)
+		h = (h ^ p[k]) * 16777619u;
+	return h;
+}
+
+/* the part's words from begin to end, its addresses as above (a VADDR's and an
+IADDR's as the bytes read there, db-r1), the addresses themselves to addrs;
+WORDS_MAX + 1 when it can't be walked (longer than WORDS_MAX, a jump out of the
+part or back, more than WORDS_ADDR_MAX addresses) */
+static unsigned int words_walk(const unsigned int *begin, const unsigned int *end, unsigned int *out, unsigned int *addrs,
+	struct words_reads *reads)
 {
 	unsigned int from = (unsigned int)(unsigned long)begin & 0x0FFFFFFFu, to = (unsigned int)(unsigned long)end & 0x0FFFFFFFu;
-	unsigned int base = 0, n = 0, steps = 0;
+	unsigned int base = 0, n = 0, steps = 0, vtype = 0, vaddr = 0, iaddr = 0, vhash = 0, ihash = 0;
+	int have_vtype = 0, vat = -1, iat = -1;
 	const unsigned int *word = begin;
 
+	memset(reads, 0, sizeof(*reads));
 	if (to < from)
 		return WORDS_MAX + 1;
 	while (word != end)
@@ -908,10 +987,78 @@ static unsigned int words_walk(const unsigned int *begin, const unsigned int *en
 			word++;
 			continue;
 		}
+		if (command == 0x12)
+		{
+			vtype = w & 0xFFFFFFu;
+			have_vtype = 1;
+		}
+		if (command == 0x04)
+		{
+			unsigned int count = w & 0xFFFFu, isize = (vtype >> 11) & 3, stride, vbytes, k, highest = 0;
+
+			isize = isize == 3 ? 4 : isize;
+			reads->prims++;
+			stride = vertex_stride(vtype) * (((vtype >> 18) & 7) + 1);
+			if (!have_vtype || vat < 0 || (isize && (iat < 0 || !words_readable(iaddr, count * isize))))
+				reads->prims_lost++;
+			else
+			{
+				if (isize)
+				{
+					const unsigned char *p = (const unsigned char *)(unsigned long)iaddr;
+
+					for (k = 0; k < count; k++)
+					{
+						unsigned int i = isize == 1 ? p[k] : isize == 2 ? ((const unsigned short *)p)[k] : ((const unsigned int *)p)[k];
+
+						if (i > highest)
+							highest = i;
+					}
+					ihash = words_hash(ihash, iaddr, count * isize);
+					out[iat] = (0x02u << 24) | (ihash >> 9);
+					iaddr += count * isize;
+					vbytes = count ? (highest + 1) * stride : 0;
+				}
+				else
+					vbytes = count * stride;
+				if (!words_readable(vaddr, vbytes))
+					reads->prims_lost++;
+				else
+				{
+					vhash = words_hash(vhash, vaddr, vbytes);
+					out[vat] = (0x01u << 24) | (vhash >> 9);
+					if (vaddr >= from && vaddr < to)
+						reads->inside += vbytes;
+					else
+						reads->outside += vbytes;
+				}
+				if (!isize)
+					vaddr += vbytes;
+			}
+		}
 		if (command == 0x01 || command == 0x02 || command == 0x08 || command == 0x0A)
 		{
 			at = ((base & 0xF0000u) << 8) | (w & 0xFFFFFFu);
 			out[n++] = (command << 24) | (at >= from && at < to ? 0x800000u | (at - from) : (at * 2654435761u) >> 9);
+			if (command == 0x01 || command == 0x02)
+			{
+				if (reads->addrs >= WORDS_ADDR_MAX)
+					return WORDS_MAX + 1;
+				addrs[reads->addrs++] = out[n - 1];
+				out[n - 1] = command << 24; /* until a PRIM reads there */
+				if (command == 0x01)
+				{
+					vaddr = at;
+					vat = (int)n - 1;
+					vhash = 2166136261u;
+				}
+				else
+				{
+					iaddr = at;
+					iat = (int)n - 1;
+					ihash = 2166136261u;
+				}
+			}
 			if (command == 0x08)
 			{
 				if (at <= here || at > to)
@@ -946,9 +1093,13 @@ static void words_sort(const unsigned int *in, unsigned int n, int side)
 		words->sorted[side][next[in[k] >> 24]++] = in[k];
 }
 
-static void words_compare(const unsigned int *first, unsigned int first_count, unsigned int count)
+/* the classes differing; *vertex and *index set when the VADDR's or IADDR's
+words (their bytes, db-r1) differ */
+static void words_compare(const unsigned int *first, unsigned int first_count, unsigned int count, int *vertex, int *index)
 {
 	unsigned int c, k, mask = 0;
+
+	*vertex = *index = 0;
 
 	words_sort(first, first_count, 0);
 	words_sort(words->now, count, 1);
@@ -967,6 +1118,8 @@ static void words_compare(const unsigned int *first, unsigned int first_count, u
 			window_word_words[class] += differ;
 			window_word_command[c] += differ;
 			mask |= 1u << class;
+			*vertex |= c == 0x01;
+			*index |= c == 0x02;
 		}
 	}
 	window_words_compared++;
@@ -986,6 +1139,7 @@ void psp_drawsplit_words(const void *vertices, const void *indices, unsigned int
 {
 	unsigned int h, count;
 	struct words_key *slot;
+	struct words_reads reads;
 
 	if (on <= 0 || sky || begin == end)
 		return;
@@ -1009,7 +1163,7 @@ void psp_drawsplit_words(const void *vertices, const void *indices, unsigned int
 	slot = &words->keys[h];
 	if (!slot->vertices && (words_keys >= WORDS_FULL || words_used >= WORDS_POOL))
 		return; /* the sample is full: a list first drawn now isn't held */
-	count = words_walk(begin, end, words->now);
+	count = words_walk(begin, end, words->now, words->addr_now, &reads);
 	if (count > WORDS_MAX)
 	{
 		window_words_lost++;
@@ -1019,10 +1173,47 @@ void psp_drawsplit_words(const void *vertices, const void *indices, unsigned int
 	}
 	if (slot->vertices)
 	{
-		words_compare(&words->pool[slot->at], slot->count, count);
+		/* db-r1: the addresses compared apart, VADDRs and IADDRs each in order */
+		const unsigned int *first = &words->addr_pool[slot->addr_at];
+		unsigned int k, f, v_at = 1, i_at = 1;
+		int vertex, index;
+
+		words_compare(&words->pool[slot->at], slot->count, count, &vertex, &index);
+		for (k = f = 0; k < reads.addrs || f < slot->addr_count;)
+		{
+			unsigned int a = k < reads.addrs ? words->addr_now[k] : 0, b = f < slot->addr_count ? first[f] : 0;
+
+			if (k < reads.addrs && f < slot->addr_count && (a >> 24) == (b >> 24))
+			{
+				if (a != b)
+					*((a >> 24) == 0x01 ? &v_at : &i_at) = 0;
+				k++;
+				f++;
+			}
+			else
+			{
+				/* a count or an order unlike the first's: both kinds differ */
+				v_at = i_at = 0;
+				break;
+			}
+		}
+		window_vertex_same += !vertex;
+		window_vertex_at += v_at;
+		window_vertex_moved += !v_at && !vertex;
+		window_vertex_rewritten += v_at && vertex;
+		window_index_same += !index;
+		window_index_at += i_at;
+		window_index_moved += !i_at && !index;
+		window_index_rewritten += i_at && index;
+		window_prims += reads.prims;
+		window_prims_lost += reads.prims_lost;
+		window_read_inside += reads.inside;
+		window_read_outside += reads.outside;
+		if (vertex)
+			window_read_outside_changed += reads.outside;
 		return;
 	}
-	if (words_used + count > WORDS_POOL)
+	if (words_used + count > WORDS_POOL || words_addr_used + reads.addrs > WORDS_ADDR_POOL)
 	{
 		words_past++;
 		return;
@@ -1032,22 +1223,76 @@ void psp_drawsplit_words(const void *vertices, const void *indices, unsigned int
 	slot->key = key;
 	slot->at = words_used;
 	slot->count = count;
+	slot->addr_at = words_addr_used;
+	slot->addr_count = reads.addrs;
 	memcpy(&words->pool[words_used], words->now, count * sizeof(unsigned int));
+	memcpy(&words->addr_pool[words_addr_used], words->addr_now, reads.addrs * sizeof(unsigned int));
 	words_used += count;
+	words_addr_used += reads.addrs;
 	words_keys++;
+}
+
+/* db-r1 (3): the data a model part copies into the list (psp_ge.c's
+list_take under KIND_MODEL) by the site that asks for it, as psp_ge.c's
+TAKE_WHY names them; a part's bytes at each, handed over after its body */
+static const char *const take_names[PSP_DRAWSPLIT_TAKES] = { "other", "bone sub-lists", "skinned kept indices",
+	"skinned cut corners", "rigid kept indices", "rigid cut corners" };
+static unsigned long long window_take_draws[PSP_DRAWSPLIT_TAKES], window_take_bytes[PSP_DRAWSPLIT_TAKES],
+	window_take_parts = 0;
+
+void psp_drawsplit_takes(int sky, const unsigned long *bytes)
+{
+	int k;
+
+	if (on <= 0 || sky)
+		return;
+	window_take_parts++;
+	for (k = 0; k < PSP_DRAWSPLIT_TAKES; k++)
+		if (bytes[k])
+		{
+			window_take_draws[k]++;
+			window_take_bytes[k] += bytes[k];
+		}
 }
 
 static int append(char *line, int size, int at, const char *format, ...);
 
+static void report_takes(double n)
+{
+	char line[512];
+	int at, k;
+
+	at = snprintf(line, sizeof(line), "drawsplit2 takes: %.1f model parts a frame (main CPU); data copied in by site, draws "
+		"/ KB a frame:", window_take_parts / n);
+	for (k = 0; k < PSP_DRAWSPLIT_TAKES; k++)
+		at = append(line, sizeof(line), at, "%s %s %.1f / %.2f", k ? ";" : "", take_names[k], window_take_draws[k] / n,
+			window_take_bytes[k] / 1024.0 / n);
+	platform_log("%s", line);
+	memset(window_take_draws, 0, sizeof(window_take_draws));
+	memset(window_take_bytes, 0, sizeof(window_take_bytes));
+	window_take_parts = 0;
+}
+
 static void report_words(void)
 {
+	extern long game_time_get(void);
 	char line[512];
 	int at, k, top;
 	unsigned int c;
 
 	if (!words)
 		return;
-	platform_log("drawsplit2 words: %u lists sampled, %.1f KB of their first draws' words (%u too long, %u past the "
+	platform_log("drawsplit2 bytes: game tick %ld; %llu draws compared: vertex bytes equal %llu, address equal %llu, moved "
+		"(address differs, bytes equal) %llu, rewritten (address equal, bytes differ) %llu; index bytes equal %llu, address "
+		"equal %llu, moved %llu, rewritten %llu; PRIMs %llu, %llu unmeasured; vertex KB read in the part %.1f, outside %.1f, "
+		"outside in draws whose vertex bytes differ %.1f; %u addresses held of %u", game_time_get(), window_words_compared,
+		window_vertex_same, window_vertex_at, window_vertex_moved, window_vertex_rewritten, window_index_same, window_index_at,
+		window_index_moved, window_index_rewritten, window_prims, window_prims_lost, window_read_inside / 1024.0,
+		window_read_outside / 1024.0, window_read_outside_changed / 1024.0, words_addr_used, (unsigned)WORDS_ADDR_POOL);
+	window_vertex_same = window_vertex_at = window_vertex_moved = window_vertex_rewritten = 0;
+	window_index_same = window_index_at = window_index_moved = window_index_rewritten = 0;
+	window_prims = window_prims_lost = window_read_inside = window_read_outside = window_read_outside_changed = 0;
+	platform_log("drawsplit2 words (VADDR and IADDR by their bytes): %u lists sampled, %.1f KB of their first draws' words (%u too long, %u past the "
 		"pool's %u KB); this window %llu later draws of them compared, %llu unlike their first (%llu a different count of "
 		"words): %llu only in D3's per-frame words (matrices, bones, lights), %llu only in those and colours, %llu only in "
 		"those, colours and geometry; %llu unmeasured", words_keys, words_used * 4 / 1024.0, words_long, words_past,
@@ -1612,6 +1857,7 @@ static void report(void)
 	report_store(n);
 	report_lists(n);
 	report_words();
+	report_takes(n);
 	report_merge(n);
 	report_sort(n);
 	report_pieces(n);
