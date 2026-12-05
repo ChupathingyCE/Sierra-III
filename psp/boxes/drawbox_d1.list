@@ -1,62 +1,87 @@
-# D1's level-side subset of psp/boxes/drawbox.upstream (spec docs/rewrite/draw_box_spec_v0.md section 5, lab; lab briefs/d1_level.md, task d1-list; builder2, 2026-12-04)
-# 17 functions, 36076 B (the rows below that aren't comments); bytes are drawbox.upstream's (sierra-build 46171928448, Sierra-III 9b73a794, engine 2e5eac00) [M]
-# left out as 'stays:' 18 rows, 37276 B (second block); of them 11972 B are the five structure_render build rows and 23112 B frame_end_show, whose level parts do go
-# method [D]: call sites read from source at Sierra-III f2565eb6 (psp/src, psp_fixups.py) and engine 2e5eac00 (lab toolbox/callsites.py); a call through a pointer or macro isn't seen [U]. A caller marked 'stays' makes its callee stay, transitively
+# D1's level-side subset of psp/boxes/drawbox.upstream (spec docs/rewrite/draw_box_spec_v0.md section 5, lab; lab briefs/d1_level.md, tasks d1-list, d1-list2; builder2, builder, 2026-12-04; the lead's D1-list ruling, lab decisions.md 2026-12-04 21:1x)
+# deleted: 31 functions, 37024 B (the first block's rows; 24 carry drawbox.upstream's bytes, 7 are '-' and not summed); emptied: 2 (third block, not summed); bytes are drawbox.upstream's (sierra-build 46171928448, Sierra-III 9b73a794, engine 2e5eac00) [M]
+# left out as 'stays' 13 rows, 36668 B (second block); of them 11972 B are the five structure_render build rows and 23112 B frame_end_show, whose level parts do go
+# method [D]: call sites read from source at Sierra-III f2565eb6 (psp/src, psp_fixups.py) and engine 2e5eac00 (lab toolbox/callsites.py; lab toolbox/d1listcheck.py checks this file); a call through a pointer or macro isn't seen [U]. Every caller of a deleted row is deleted, emptied, or in the fourth block with the line PSP_DRAWBOX compiles out
 # read as 'the replay's level kind', not as a staying caller: defer_replay's level cases (psp_ge.c:1764, :1770, :1800) and the engine's per-material level entries, which D1's level pass replaces
-# name<TAB>bytes<TAB>unit<TAB>why; callers outside the subset
-psp_ge_draw_level	860	psp_ge.c	replay level kind; outside: defer_replay's DEFER_DRAW_LEVEL case (:1770); psp_environment_draw (psp_fixups.py:2660, no symbol in the build, from rasterizer_environment_lightmap_draw, fixups 624-731)
-psp_ge_draw_level_body	16088	psp_ge.c	replay level kind; outside: none (psp_ge_draw_level :11766)
-psp_ge_queue_level_transparent	896	psp_ge.c	replay level kind; outside: defer_replay's DEFER_QUEUE_LEVEL_TRANSPARENT case (:1800); psp_environment_transparent (fixups 2751, from rasterizer.c, fixups 5563 and 15522). The flush that draws what it queues stays: LEVEL must feed it [U]
-psp_ge_queue_level_transparent_body	8620	psp_ge.c	replay level kind; outside: none (:20625)
-level_glow_pass	900	psp_ge.c	level kind; outside: none (draw_level_body :11691, :11710)
-level_pretouch	388	psp_ge.c	level kind; outside: none (draw_level :11758, queue_level_transparent :20618)
-level_layers_follow	484	psp_ge.c	copies' origin move; outside: level_copy_follow (:9878, under level_copies_follow, frame_end_show :26880: a level part); level_stream_get (:10075, in)
-level_reach.constprop.0	112	psp_ge.c	copies' origin; outside: level_copy_follow (:9850, level part); level_stream_get (:10056, in)
-level_stream_get	5184	psp_ge.c	the copies' builder; outside: stream_room_frame_end (:10167) and frame_end_show (:26857), both level parts of frame_end_show
-level_stream_let_go_oldest	256	psp_ge.c	arena; outside: stream_room_frame_end (:10129), level_streams_trim (:22199), level parts. Calls level_stream_let_go, which stays below
-vm_level_move	128	psp_ge.c	copies' room; outside: arena_compact (:8172), carve_compact_up (:8219), arena_migrate_piece (:8264), all reached only through frame_end_show's level parts (arena_frame_end :26879, stream_room_frame_end :26882)
-vm_level_note	208	psp_ge.c	copies' room; outside: level_copy_follow (:9871, :9875, level part); level_stream_get, vm_level_move (in)
-psp_ge_level_detail	888	psp_ge.c	level kind's state; outside: defer_replay's DEFER_LEVEL_DETAIL case (:1764); the engine's level entry (psp_fixups.py:682)
-copy_alloc	712	psp_ge.c	arena; outside: compact_build (:7559, :7561; called only by level_stream_get :10081)
-rooms_take	160	psp_ge.c	arena; outside: arena_migrate_piece (:8257, level part)
-rooms_free	84	psp_ge.c	arena; outside: carve_frame_grow (:9013), stream_room_frame_end (:10107, :10129), level parts
-stream_alloc	108	psp_ge.c	arena; outside: none (level_stream_get :9959-9960)
+# name<TAB>bytes<TAB>unit<TAB>why
+psp_ge_draw_level	860	psp_ge.c	replay level kind; callers: defer_replay's DEFER_DRAW_LEVEL case (:1770); psp_environment_draw (psp_fixups.py:2660, no symbol in the build, from rasterizer_environment_lightmap_draw, fixups 624-731)
+psp_ge_draw_level_body	16088	psp_ge.c	replay level kind; callers: psp_ge_draw_level (:11766)
+psp_ge_queue_level_transparent	896	psp_ge.c	replay level kind; callers: defer_replay's DEFER_QUEUE_LEVEL_TRANSPARENT case (:1800); psp_environment_transparent (fixups 2751, from rasterizer.c, fixups 5563 and 15522). The flush that draws what it queues stays: LEVEL must feed it [U]
+psp_ge_queue_level_transparent_body	8620	psp_ge.c	replay level kind; callers: psp_ge_queue_level_transparent (:20625)
+level_glow_pass	900	psp_ge.c	level kind; callers: draw_level_body (:11691, :11710)
+level_pretouch	388	psp_ge.c	level kind; callers: draw_level (:11758), queue_level_transparent (:20618)
+level_layers_follow	484	psp_ge.c	copies' origin move; callers: level_copy_follow (:9878), level_stream_get (:10075)
+level_reach.constprop.0	112	psp_ge.c	copies' origin; callers: level_copy_follow (:9850), level_stream_get (:10056)
+level_stream_get	5184	psp_ge.c	the copies' builder; callers: draw_level_body (:11191), level_pretouch (:11748), queue_level_transparent_body (:20428), stream_room_frame_end (:10167), frame_end_show (:26857)
+level_stream_let_go_oldest	256	psp_ge.c	arena; callers: copy_alloc (:8028), stream_room_frame_end (:10129), level_streams_trim (:22199)
+vm_level_move	128	psp_ge.c	copies' room; callers: arena_compact (:8172), carve_compact_up (:8219), arena_migrate_piece (:8264)
+vm_level_note	208	psp_ge.c	copies' room; callers: level_copy_follow (:9871, :9875), level_stream_get (:10083, :10087), vm_level_move (:13323)
+psp_ge_level_detail	888	psp_ge.c	level kind's state; callers: defer_replay's DEFER_LEVEL_DETAIL case (:1764); the engine's level entry (psp_fixups.py:682)
+copy_alloc	712	psp_ge.c	arena; callers: stream_alloc (:174), compact_build (:7559, :7561), level_stream_get (:9962-9963)
+rooms_take	160	psp_ge.c	arena; callers: copy_alloc (:8028), arena_migrate_piece (:8257)
+rooms_free	84	psp_ge.c	arena; callers: carve_frame_grow (:9013), stream_room_frame_end (:10107, :10129)
+stream_alloc	108	psp_ge.c	arena; callers: level_stream_get (:9959-9960)
+level_stream_let_go	140	psp_ge.c	copy freeing (D1 makes no copy); callers: carve_let_go_copies (:8749), level_stream_let_go_oldest (:22189)
+stream_free	68	psp_ge.c	copy freeing; callers: level_stream_get (:9973-9974), level_stream_let_go (:22150-22151), psp_ge_forget_level (:17495-17496)
+copy_free	180	psp_ge.c	copy freeing; callers: stream_free (:184), level_stream_let_go (:22152-22157), level_stream_get (:9975-9976), compact_build (:7564-7565), psp_ge_forget_level (:17497-17500)
+vm_level_forget	100	psp_ge.c	copy freeing; callers: stream_free (:183), vm_level_move (:13322)
+room_of	120	psp_ge.c	arena; callers: copy_free (:8103), carve_holds (:8732-8734), carve_frame_grow (:9023), arena_migrate_piece (:8255), stream_room_frame_end (:10111), gr_place (:8403)
+carve_holds	144	psp_ge.c	level carve, copy side; callers: carve_let_go_copies (:8747), carve_report (:9063), level_copy_follow (:9850)
+carve_release	196	psp_ge.c	level carve; callers: carve_frame_end (:8780), carve_close (:8871), carve_share_frame_end (:8966), carve_frame_grow (:9047)
+carve_let_go_copies	-	psp_ge.c	level carve; linked (168 B, 46171928448 halo.nm.txt [M]), missing from drawbox.upstream: its head carries __attribute__((cold)), which lab toolbox/drawreach.py's definition regex doesn't match [D]. Callers: carve_frame_end (:8769), psp_ge_level_carve (:8800), carve_release (:8855)
+carve_report	-	psp_ge.c	level carve; linked (444 B [M]), missing from drawbox.upstream for the same reason (cold head). Callers: stream_room_frame_end (:10188), frame_end_show (:27151)
+carve_grow	-	psp_ge.c	level carve; linked (648 B [M]), missing from drawbox.upstream for the same reason (cold head). Callers: psp_ge_level_carve (:8835), carve_frame_grow (:9036)
+carve_close	-	psp_ge.c	level carve; inlined (no symbol in 46171928448 [M]). Callers: psp_ge_forget_map (:17538)
+carve_frame_end	-	psp_ge.c	level carve; inlined (no symbol [M]). Callers: arena_frame_end (:9089)
+carve_frame_grow	-	psp_ge.c	level carve; inlined (no symbol [M]). Callers: arena_frame_end (:9127)
+carve_share_frame_end	-	psp_ge.c	level carve (:8947, inside the carve's range though the task didn't name it); inlined (no symbol [M]). Callers: carve_frame_grow (:9040)
 #
 # left out: a caller stays (name, bytes, stays: caller)
-# structure_render_build_dynamic_triangles	500	stays: structure_render_diffuse_light (structure_render.c:974), structure_render_shadow (:1040); level-side callers preprocess (:586), specular_light (:906). CALL for the foreman: spec section 5 names it deleted, but the lights' and shadows' walks (D2/D3) build their lists with it
-# structure_render_diffuse_light	9560	stays: lights_render_diffuse (object_lights.c:2398)
-# structure_render_dynamic_triangles_from_indices	692	stays: structure_render_build_dynamic_triangles (structure_render.c:390)
-# structure_render_pass	1100	stays: structure_render_diffuse_light (:992), structure_render_shadow (:1049); its other 11 sites (:646-:924) are level passes and specular_light
-# structure_render_shadow.constprop.0	120	stays: render_object_shadow_end (render_objects.c:943). Section 5's 'the shadow walk's surface build' is its :1040 call, not the function
+# structure_render_build_dynamic_triangles	500	stays to D2/D3 (decisions 2026-12-04 21:1x): structure_render_diffuse_light (structure_render.c:974), structure_render_shadow (:1040); its level-side callers preprocess (:586), specular_light (:906) go in D1 (d1-pass's fixup)
+# structure_render_diffuse_light	9560	stays to D2/D3 (decisions 2026-12-04 21:1x): lights_render_diffuse (object_lights.c:2398), D2
+# structure_render_dynamic_triangles_from_indices	692	stays to D2/D3 (decisions 2026-12-04 21:1x): structure_render_build_dynamic_triangles (structure_render.c:390)
+# structure_render_pass	1100	stays to D2/D3 (decisions 2026-12-04 21:1x): structure_render_diffuse_light (:992), structure_render_shadow (:1049); its other 11 sites (:646-:924) are level passes and specular_light
+# structure_render_shadow.constprop.0	120	stays to D2/D3 (decisions 2026-12-04 21:1x): render_object_shadow_end (render_objects.c:943). Section 5's 'the shadow walk's surface build' is its :1040 call
 # level_model	128	stays: psp_ge_shadow_draw_body (:22530), psp_ge_light_draw_body (:24136), decal_project_copy (:24601), decal_project_draw (:24871), psp_ge_decal_body (:25191)
 # level_matrix	104	stays: level_model (:5357); its other callers (bake_queue_layers, level_transparent_angle, queue_level_transparent_body) go
 # level_stream_find	260	stays: psp_ge_shadow_draw_body (:22332), psp_ge_light_draw_body (:23695), overlay_answers_for (:20133)
 # texture_levels_by_distance	368	stays: psp_ge_decal_body (:25113), the non-level caller the task asked about
 # me_memo_keeps	208	stays: defer_hand_over (:2126), inflight_hand_over_from (:2332); doesn't serve the level kind: it reads the model lighting memo's switch (:12179-12189)
 # me_memo_run_start	160	stays: defer_replay (:1661), psp_ge_me_replay (:1964), for every kind: forgets the ME's model lighting and texture memos (:12245-12254)
-# level_stream_let_go	140	stays: carve_let_go_copies (:8749), under psp_ge_level_carve (map open, psp_geo.c:1812) and carve_release. CALL for the foreman: if the carve goes with the arena (A30), this and the next four follow (room_of keeps gr_place)
-# stream_free	68	stays: level_stream_let_go (:22150-22151); also level_stream_get, psp_ge_forget_level
-# copy_free	180	stays: stream_free (:184), level_stream_let_go (:22152-22157); also compact_build, level_stream_get, forget_level
-# vm_level_forget	100	stays: stream_free (:183); also vm_level_move
-# room_of	120	stays: gr_place (:8403, kept HUD section: an address-in-arena test), copy_free (:8103), carve_holds (:8732-8734)
 # psp_ge_forget_level	356	stays: psp_ge_forget_map (:17537), psp_ge_setting (:6231, :6250, :6265), the BSP switch (psp_fixups.py:6471, cache_files_windows.c). LEVEL needs its own forget at those places
 # frame_end_show	23112	stays: psp_ge_frame_end (:26521), inflight_show (:2707). Level parts that go: level_stream_get for wanted copies (:26852-26859), overlay_on_a_wall for wanted walls (:26860-26864), level_streams_trim (:26877-26878), arena_frame_end (:26879), level_copies_follow (:26880), stream_room_frame_end (:26881-26882), carve_report (:27151)
 #
-# not named by the task, for the foreman (not summed): arena_size, arena_take, carve_holds, carve_release, room_give, stream_room_need, stream_size are drawbox.upstream rows of the same arena; psp_ge_level_carve_suspend (36 B) is called by psp_geo_suspend (psp_geo.c:1850-1852) and stays while the carve does
+# emptied: name, bytes, its staying caller (the body is empty under PSP_DRAWBOX; the level carve only takes texture RAM for the copies and carve_release gives back only what it took, so the texture cache needs none of it)
+# psp_ge_level_carve (:8793)	-	psp_geo_map_opened (psp_geo.c:1814). Not on drawbox.upstream: called at map open only [D]; 692 B in 46171928448 [M]. Its calls to carve_let_go_copies (:8800) and carve_grow (:8835) go with the body
+# psp_ge_level_carve_suspend (:9076)	36	psp_geo_suspend (psp_geo.c:1852)
+#
+# staying callers of deleted rows: caller<TAB>line:callee compiled out under PSP_DRAWBOX<TAB>note
+# defer_replay	1764:psp_ge_level_detail 1770:psp_ge_draw_level 1800:psp_ge_queue_level_transparent	the replay's level cases; the function stays
+# frame_end_show	26857:level_stream_get 27151:carve_report	also compile out 26878 level_streams_trim, 26879 arena_frame_end, 26880 level_copies_follow, 26882 stream_room_frame_end: the only calls into the functions below marked 'dead'
+# psp_ge_forget_level	17495:stream_free 17496:stream_free 17497:copy_free 17498:copy_free 17499:copy_free 17500:copy_free	the function stays
+# psp_ge_forget_map	17538:carve_close	the function stays
+# gr_place	8403:room_of	stays (kept HUD section); in the line's place an address inside LEVEL's block answers GR_LEVEL (the ruling)
+# compact_build	7559:copy_alloc 7561:copy_alloc 7564:copy_free 7565:copy_free	dead: its only call is level_stream_get :10081. If d1-bake reuses it, its allocator and these frees must be LEVEL's
+# level_copy_follow	9850:level_reach 9850:carve_holds 9871:vm_level_note 9875:vm_level_note 9878:level_layers_follow	dead: only call level_copies_follow :22222
+# level_streams_trim	22199:level_stream_let_go_oldest	dead: only call frame_end_show :26878
+# stream_room_frame_end	10107:rooms_free 10111:room_of 10129:rooms_free 10129:level_stream_let_go_oldest 10167:level_stream_get 10188:carve_report	dead: only call frame_end_show :26882
+# arena_frame_end	9089:carve_frame_end 9127:carve_frame_grow	dead: only call frame_end_show :26879
+# arena_compact	8172:vm_level_move	dead: calls arena_frame_end :9119, stream_room_frame_end :10139
+# carve_compact_up	8219:vm_level_move	dead: only call arena_frame_end :9111
+# arena_migrate_piece	8255:room_of 8257:rooms_take 8264:vm_level_move	dead: only call arena_migrate :8292, itself only from arena_frame_end :9125
+#
+# not named by a task, for the foreman (not summed): arena_size, arena_take, room_give, stream_room_need, stream_size are drawbox.upstream rows of the same arena; level_copy_follow and the other 'dead' callers above aren't deleted rows. Other cold-headed functions may be missing from drawbox.upstream the same way as the three above [U]
 #
 # SECTION 2: readers of the level copies that stay, for D1's accessor. [D] read from code at Sierra-III f2565eb6, psp_ge.c lines
 # the copy (struct level_stream, :7439-7472): arena data base (ge_vertex: u v x y z), lightmap (ge_vertex: lightmap u v), normals, radiosity, compact_base, compact_lightmap; struct fields source, count, origin, low, high, bake, last_frame
 # no listed reader reads a surface index from a copy, and the struct holds none: triangle indices come from the caller's list
 # reader	copy data read (line)	table and struct fields (line)
-# psp_ge_shadow_draw_body	position: :22386 (through shadow_memo_at/fill, :22258), :22393, :22404 (shadow_memo_verify :22302, :22307), :22403 and :22410 (shadow_memo_shade :22276), :22436 (b :22420), :22454 (b :22446), :22470, :22482-22483 (b :22479), :22494, :22552; no uv, normals or lightmap read in the body. GE by pointer: base as the vertex array :22572-22573, u v x y z fetched, the texture matrix takes position [U]	find :22332; origin :22337-22340; bake :22342; count :22349; origin :22530
-# psp_ge_light_draw_body	position: :23808 (pointer kept in source[], read later), :23961, :23966, :23973, :23981-23983; uv (u v): :23830-23831, :23984-23985; normals: :23832, :23910, :23917. GE by pointer: base as the vertex array :24146-24147 [U]	find :23695; origin :23700-23703, :24136; bake :23705; count :23712
-# decal_project_draw	position: :24763 (base[hit.tri[c]]: vertex indices cached across frames, :24755 matches by source), :24806-24807 (pointers into decal_project_hit_copy); :24845 reads the frame's cut list, not a copy. GE by pointer: base :24781-24782, :24837-24838 [U]	scans frame_level draws' stream pointers :24788-24791; low/high :24794-24795; origin :24753, :24780, :24806, :24836, :24845, :24859; source :24755, :24821; the cache keeps the stream pointer :24820
-# overlay_answers_for	position: through overlay_on_a_wall, base :19952, :20044-20046, :20061. Pointer value only: hashed into the list's key :19976; overlay_want keeps the copy pointer for the frame's end :20000, :20041 [U]	find :20133; origin :20061
-# psp_ge_level_vertex_lighting	normals :22138; radiosity :22139 (0 when NULL)	table probe by key :22132-22135 (source, base, normals non-null, count); engine caller psp_fixups.py:9271
-# psp_ge_level_vertex_texcoords (:22090)	uv: base u v :22105-22106; lightmap uv: lightmap u v :22109-22110 (0 0 without a lightmap)	table probe by key :22100-22103; lightmap non-null :22107; engine caller psp_fixups.py:9241. Drains the queue unless defer_me_semantics (:22095-22096): D1's accessor drains nothing
-# carve_grow	none [D :8878-8939]: arena blocks and the texture cache's carve only	-
-# carve_let_go_copies	pointer values only: base :8747; carve_holds tests where base, lightmap, normals, radiosity, compact_base, compact_lightmap lie :8732-8734	walks level_streams :8746-8749, lets each held copy go
-# carve_report	pointer values only, as above :9063	counts level_streams :9062-9064
-# psp_ge_level_carve	none: calls carve_let_go_copies :8800, arena_size :8830-8832, carve_grow :8835	- (callers psp_geo.c:1812, :1814)
+psp_ge_shadow_draw_body	position: :22386 (through shadow_memo_at/fill, :22258), :22393, :22404 (shadow_memo_verify :22302, :22307), :22403 and :22410 (shadow_memo_shade :22276), :22436 (b :22420), :22454 (b :22446), :22470, :22482-22483 (b :22479), :22494, :22552; no uv, normals or lightmap read in the body. GE by pointer: base as the vertex array :22572-22573, u v x y z fetched, the texture matrix takes position [U]	find :22332; origin :22337-22340; bake :22342; count :22349; origin :22530
+psp_ge_light_draw_body	position: :23808 (pointer kept in source[], read later), :23961, :23966, :23973, :23981-23983; uv (u v): :23830-23831, :23984-23985; normals: :23832, :23910, :23917. GE by pointer: base as the vertex array :24146-24147 [U]	find :23695; origin :23700-23703, :24136; bake :23705; count :23712
+decal_project_draw	position: :24763 (base[hit.tri[c]]: vertex indices cached across frames, :24755 matches by source), :24806-24807 (pointers into decal_project_hit_copy); :24845 reads the frame's cut list, not a copy. GE by pointer: base :24781-24782, :24837-24838 [U]	scans frame_level draws' stream pointers :24788-24791; low/high :24794-24795; origin :24753, :24780, :24806, :24836, :24845, :24859; source :24755, :24821; the cache keeps the stream pointer :24820
+overlay_answers_for	position: through overlay_on_a_wall, base :19952, :20044-20046, :20061. Pointer value only: hashed into the list's key :19976; overlay_want keeps the copy pointer for the frame's end :20000, :20041 [U]	find :20133; origin :20061
+psp_ge_level_vertex_lighting	normals :22138; radiosity :22139 (0 when NULL)	table probe by key :22132-22135 (source, base, normals non-null, count); engine caller psp_fixups.py:9271
+psp_ge_level_vertex_texcoords (:22090)	uv: base u v :22105-22106; lightmap uv: lightmap u v :22109-22110 (0 0 without a lightmap)	table probe by key :22100-22103; lightmap non-null :22107; engine caller psp_fixups.py:9241. Drains the queue unless defer_me_semantics (:22095-22096): D1's accessor drains nothing
+# carve_grow, carve_let_go_copies, carve_report, psp_ge_level_carve read the copies only as pointer values and are deleted or emptied (the lead 2026-12-04 21:1x)
 #
-# also reading copies, outside the task's reader list: transparent flush draws through draw->vertices = stream->base, set at :20542 and :20573 by the body that goes: LEVEL must give it a pointer [U]; overlay_on_a_wall from frame_end_show :26862 (a level part, goes); gr_place :8403 (address in the arena, no read); psp_ge_me_angle / psp_ge_me_slant (psp_me.c:768, :1542) take a ge_vertex array by pointer: whether any is a level copy outside the level kind wasn't traced [U]; me_classify_measure :27663, :27685 only under draw_level_body :11350 (goes)
+# also reading copies, outside the task's reader list: transparent flush draws through draw->vertices = stream->base, set at :20542 and :20573 by the body that goes: LEVEL must give it a pointer [U]; overlay_on_a_wall from frame_end_show :26862 (a level part, goes); psp_ge_me_angle / psp_ge_me_slant (psp_me.c:768, :1542) take a ge_vertex array by pointer: whether any is a level copy outside the level kind wasn't traced [U]; me_classify_measure :27663, :27685 only under draw_level_body :11350 (goes)
