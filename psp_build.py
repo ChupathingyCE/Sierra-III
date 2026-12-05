@@ -217,6 +217,11 @@ DITHERSHIFT = os.environ.get("PSP_DITHERSHIFT", "") == "1"
 # PSP_DRAWLIST=1: the draw list box (docs/box_draw_list.md), off by default
 # until it is cut over; under it the keep word "drawlist" turns it on
 DRAWLIST = os.environ.get("PSP_DRAWLIST", "") == "1"
+# PSP_DRAWBOX=1: the draw box (the lab's docs/rewrite/draw_box_spec_v0.md),
+# off by default. Every psp/src unit gets the define, its own units are built
+# only under it, and drawbox_report() refuses a build that still links a
+# function psp/boxes/drawbox_d1.list names (spec section 6)
+DRAWBOX = os.environ.get("PSP_DRAWBOX", "") == "1"
 # PSP_PADPATH=1: the pad path (docs/pad_path.md; psp_pad.c's second half, its
 # reader in players.c, keep words pathrec, pathlog, padwatch). A bench tool:
 # its reader is an engine function a tick's profile has no counts for and its
@@ -300,6 +305,8 @@ os.environ["PSP_SWEEPME"] = "1" if SWEEPME else "0"
 os.environ["PSP_BIPEDSTAGE"] = "1" if BIPEDSTAGE else "0"
 if SWEEPME:
     PSP_FILES.extend(["box_collbsp_game", "box_sweep_game", "psp_sweepme"])
+if DRAWBOX:
+    PSP_FILES.append("drawbox_level")
 if BIPEDSTAGE:
     PSP_FILES.append("box_world_store")
     # the accessor's constant map must follow the store's runs (step 1b)
@@ -871,6 +878,8 @@ def compile_one(item):
         # LTO that defines the same name tentatively still joins this one
         extra = extra + ["-flto", "-ffat-lto-objects", "-fno-common"]
     os.makedirs(os.path.dirname(obj), exist_ok=True)
+    drawbox = ["-DPSP_DRAWBOX=1"] if DRAWBOX and rel.replace("\\", "/").startswith("psp/src/") else []
+    extra = extra + drawbox
     defines = ["-Dmain=halo_main"] if src.endswith("shell/shell_xbox.c") else []
     if src.endswith("psp_bakecheck.c"):
         defines.append("-DPSP_BAKE_FORMAT=%d" % BAKE_FORMAT)
@@ -924,7 +933,7 @@ def compile_one(item):
                ["-DPSP_MP_HOST=1"] if MULTIPLAYER and MP_HOST else []) + (
                pgo_flags(rel) if opt == "-O2" else []) + (
                ["-DPSP_DITHERSHIFT=1"] if DITHERSHIFT and src.endswith("psp_ge.c") else []) + (
-               ["-DPSP_DRAWLIST=1"] if DRAWLIST and src.endswith("psp_ge.c") else []) + (
+               ["-DPSP_DRAWLIST=1"] if DRAWLIST and src.endswith("psp_ge.c") else []) + drawbox + (
                ["-DPSP_RECON=1"] if RECON else []) + (
                ["-DPSP_PADPATH=1"] if PADPATH else []) + (
                ["-DPSP_FRAMEPIC=1"] if FRAMEPIC else []) + (
@@ -1558,6 +1567,63 @@ def lto_report(r):
                 made.append(f[:-2] + ".o")
     print("lto: the link's own object in obj/ for its sections' list: %s" % (", ".join(made) or "none (no assembly kept)"))
 
+def map_text_functions(path):
+    """the functions the link map has in its text, each (name, object) with the
+    compiler's clone suffixes (.constprop.0, .isra.0, .part.0, .cold ...) off:
+    a static's by its own section (-ffunction-sections), a global's by its
+    symbol line too. The map's list of discarded sections comes before its
+    memory map and isn't read"""
+    text = open(path, errors="replace").read()
+    start = text.find("Linker script and memory map")
+    if start < 0:
+        sys.exit("psp_build: %s has no memory map" % path)
+    lines = text[start:].splitlines()
+    found, pending, inside = set(), None, None
+    def base(name):
+        return re.sub(r"(\.(constprop|isra|part|lto_priv|cold)(\.\d+)?)+$", "", name)
+    for line in lines:
+        m = re.match(r"^ (\.\S+)\s*$", line)
+        if m:
+            pending, inside = m.group(1), None
+            continue
+        m = re.match(r"^ (\.\S+)?\s+0x[0-9a-f]+\s+0x([0-9a-f]+)\s+(\S.*)$", line)
+        if m and (m.group(1) or pending):
+            section, pending, inside = m.group(1) or pending, None, None
+            if (section == ".text" or section.startswith(".text.")) and int(m.group(2), 16):
+                inside = os.path.basename(m.group(3).strip())
+                f = re.match(r"^\.text\.(?:(?:hot|unlikely|startup|exit)\.)?([A-Za-z_][\w.$]*)$", section)
+                if f:
+                    found.add((base(f.group(1)), inside))
+            continue
+        pending = None
+        m = re.match(r"^\s+0x[0-9a-f]+\s+([A-Za-z_][\w.$]*)$", line)
+        if m and inside:
+            found.add((base(m.group(1)), inside))
+        elif not line.startswith("  "):
+            inside = None    # an output section, a fill or a script line
+    return found
+
+def drawbox_report():
+    """PSP_DRAWBOX's check (spec section 6): no function that
+    psp/boxes/drawbox_d1.list names (name, bytes, unit, why; # comments; no
+    file, an empty list) is still defined in the link map's text"""
+    path = os.path.join(HERE, "psp/boxes/drawbox_d1.list")
+    listed = []
+    if os.path.exists(path):
+        for line in open(path):
+            if line.strip() and not line.startswith("#"):
+                listed.append(line.split("\t")[0].strip())
+    functions = map_text_functions(os.path.join(OUT, "halo.map"))
+    linked = {}
+    for name, obj in functions:
+        linked.setdefault(name, set()).add(obj)
+    still = [(n, linked[n.split(".")[0]]) for n in listed if n.split(".")[0] in linked]
+    accessors = sum(1 for n in linked if n.startswith("drawbox_level_get_"))
+    print("drawbox: deleted %d of %d listed, accessors %d" % (len(listed) - len(still), len(listed), accessors))
+    if still:
+        sys.exit("psp_build: PSP_DRAWBOX=1: listed as deleted (psp/boxes/drawbox_d1.list) and still linked:\n  " +
+                 "\n  ".join("%s (%s)" % (n, ", ".join(sorted(o))) for n, o in still))
+
 # ---------- the mirror: the engine as GCC can compile it
 # The engine's Linux build relies on clang's MSVC extensions in a few places
 # GCC refuses: "static __inline" (the MSVC prefix maps __inline to a weak
@@ -1724,6 +1790,8 @@ def main():
         assert r.returncode == 0, r.stderr[-2000:]
     if LTO_OBJS:
         lto_report(r)
+    if DRAWBOX:
+        drawbox_report()
     subprocess.run(["psp-fixup-imports", os.path.join(OUT, "halo.elf")], check=True)
     if MEXEC and PGO == "generate":
         # a counting build: psp_me.c is compiled as MEXEC builds it, so the

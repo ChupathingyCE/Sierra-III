@@ -1,0 +1,2 @@
+# TEST ROW ONLY (d1-check): a function this build still links, so a PSP_DRAWBOX=1 build must refuse. Gone in the next commit; D1's list is builder2/d1list's.
+level_stream_get	5184	psp_ge.c	test row
