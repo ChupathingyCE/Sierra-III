@@ -21,4 +21,10 @@ int psp_ge_compact_fit(const float low[3], const float high[3], const float *bas
 void psp_ge_compact_encode(float *base_uvxyz, float *lightmap_uvxyz, int count, const float origin[3],
 	const float compact_origin[3], const float uv_scale[2], short *out, short *out_lightmap);
 
+/* LEVEL, one block a BSP (drawbox_level.c): baked as the BSP is made current
+ * (psp_fixups.py, FIXES_DRAWBOX), freed by the next bake or drawbox_level_free */
+struct structure_bsp;
+void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index);
+void drawbox_level_free(void);
+
 #endif

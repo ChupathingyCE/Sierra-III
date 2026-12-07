@@ -305,8 +305,6 @@ os.environ["PSP_SWEEPME"] = "1" if SWEEPME else "0"
 os.environ["PSP_BIPEDSTAGE"] = "1" if BIPEDSTAGE else "0"
 if SWEEPME:
     PSP_FILES.extend(["box_collbsp_game", "box_sweep_game", "psp_sweepme"])
-if DRAWBOX:
-    PSP_FILES.append("drawbox_level")
 if BIPEDSTAGE:
     PSP_FILES.append("box_world_store")
     # the accessor's constant map must follow the store's runs (step 1b)
@@ -627,6 +625,11 @@ def units():
     # as they load (the game's headers, so its layout table is checked against them)
     items.append((os.path.join(HERE, "psp/src/psp_tag_layouts.c"),
                   ninja_flags("build/linux/obj/port/linux/game/pal_tags.o"), []))
+    # PSP_DRAWBOX: the draw box's level unit reads a BSP's tag blocks at load
+    # (d1-bake), so it is built as pal_tags.c is too: the game's headers
+    if DRAWBOX:
+        items.append((os.path.join(HERE, "psp/src/drawbox_level.c"),
+                      ninja_flags("build/linux/obj/port/linux/game/pal_tags.o"), []))
     return items
 
 # build 69: the game's cold code at -Os (menus, saved games and films, the

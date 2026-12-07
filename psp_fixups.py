@@ -58906,6 +58906,25 @@ def dead_block(text, at):
             return cond
     return None
 
+# ---------- FIXES_DRAWBOX (PSP_DRAWBOX=1 only; the lab's briefs/d1_cut.md):
+# the draw box's LEVEL baked as each BSP is made current, at the point
+# FIXES_DRAWBYTES's census reads it (Sierra-III builder/d0bytes2 80d30852).
+# The fix only calls the port's drawbox_level_bake (psp/src/drawbox_level.c);
+# no engine body is copied. Without PSP_DRAWBOX the engine text is untouched
+if os.environ.get("PSP_DRAWBOX", "") == "1":
+    FIXES.setdefault("source/scenario/scenario.c", []).append(
+("""			structure_culling_structure_bsp_loaded();
+""", """			structure_culling_structure_bsp_loaded();
+#ifdef HALO_PSP
+			{
+				/* psp_fixups.py (FIXES_DRAWBOX): LEVEL baked beside the old level path */
+				void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index);
+
+				drawbox_level_bake(global_structure_bsp, structure_bsp_index);
+			}
+#endif
+"""))
+
 # The units only the multiplayer build compiles (psp_build.py's
 # MULTIPLAYER_UNITS and INTERNET_UNITS). While multiplayer is left out (Sheepdog01,
 # 2026-10-21), a campaign build reports their anchors that no longer match
