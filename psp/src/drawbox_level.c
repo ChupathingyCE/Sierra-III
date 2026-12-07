@@ -24,6 +24,14 @@
  *
  * drawbox_poison.h comes after every other include. */
 
+#ifdef PSP_DRAWBOX_EMPTY
+/* PSP_DRAWBOX_EMPTY=1 (psp_build.py; d1bake-boot's bisect): the engine's two
+ * calls kept, the unit's body left out */
+struct structure_bsp;
+void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index) { (void)bsp; (void)bsp_index; }
+void drawbox_level_free(void) {}
+#else
+
 #include "cseries.h"
 #include "shaders/shader_definitions.h"
 #include "shaders/shaders.h"
@@ -885,3 +893,5 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 			(unsigned int)DRAWBOX_FOG_SLOT_WORDS, sorted, psp_heap_room_kb(), sceKernelMaxFreeMemSize() / 1024);
 	}
 }
+
+#endif /* PSP_DRAWBOX_EMPTY */

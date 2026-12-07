@@ -58910,8 +58910,10 @@ def dead_block(text, at):
 # the draw box's LEVEL baked as each BSP is made current, at the point
 # FIXES_DRAWBYTES's census reads it (Sierra-III builder/d0bytes2 80d30852).
 # The fix only calls the port's drawbox_level_bake (psp/src/drawbox_level.c);
-# no engine body is copied. Without PSP_DRAWBOX the engine text is untouched
-if os.environ.get("PSP_DRAWBOX", "") == "1":
+# no engine body is copied. Without PSP_DRAWBOX the engine text is untouched.
+# PSP_DRAWBOX_HOOKS=0 (d1bake-boot's bisect): the unit built, none of these
+# calls in the engine's text
+if os.environ.get("PSP_DRAWBOX", "") == "1" and os.environ.get("PSP_DRAWBOX_HOOKS", "1") != "0":
     FIXES.setdefault("source/scenario/scenario.c", []).append(
 ("""			structure_culling_structure_bsp_loaded();
 """, """			structure_culling_structure_bsp_loaded();

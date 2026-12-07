@@ -627,9 +627,11 @@ def units():
                   ninja_flags("build/linux/obj/port/linux/game/pal_tags.o"), []))
     # PSP_DRAWBOX: the draw box's level unit reads a BSP's tag blocks at load
     # (d1-bake), so it is built as pal_tags.c is too: the game's headers
+    # PSP_DRAWBOX_EMPTY=1 (d1bake-boot's bisect): the unit's two calls built empty
     if DRAWBOX:
         items.append((os.path.join(HERE, "psp/src/drawbox_level.c"),
-                      ninja_flags("build/linux/obj/port/linux/game/pal_tags.o"), []))
+                      ninja_flags("build/linux/obj/port/linux/game/pal_tags.o"),
+                      ["-DPSP_DRAWBOX_EMPTY=1"] if os.environ.get("PSP_DRAWBOX_EMPTY", "") == "1" else []))
     return items
 
 # build 69: the game's cold code at -Os (menus, saved games and films, the
