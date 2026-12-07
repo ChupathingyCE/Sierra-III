@@ -58924,6 +58924,40 @@ if os.environ.get("PSP_DRAWBOX", "") == "1":
 			}
 #endif
 """))
+    # LEVEL freed wherever the current BSP is let go of: the switch's unload of
+    # the old one (after its disconnect procs), scenario_unload (map unload,
+    # before its tags go) and scenario_reload_structure_bsp_if_necessary's
+    # unload. The fix only calls drawbox_level_free; a later bake frees too
+    _DRAWBOX_FREE = """
+#ifdef HALO_PSP
+	{
+		/* psp_fixups.py (FIXES_DRAWBOX): LEVEL freed with its BSP */
+		void drawbox_level_free(void);
+
+		drawbox_level_free();
+	}
+#endif
+"""
+    def _drawbox_free_at(indent):
+        return "\n".join(indent + line if line and not line.startswith("#") else line
+                         for line in _DRAWBOX_FREE.split("\n")).lstrip("\n")
+    FIXES["source/scenario/scenario.c"].extend([
+("""			scenario_call_disconnect_from_structure_bsp_procs();
+""", """			scenario_call_disconnect_from_structure_bsp_procs();
+""" + _drawbox_free_at("\t\t")),
+("""	structure_culling_dispose();
+	scenario_tags_unload();
+""", """	structure_culling_dispose();
+""" + _drawbox_free_at("") + """	scenario_tags_unload();
+"""),
+("""		scenario_structure_bsp_unload(reference);
+		global_structure_bsp_index = NONE;
+		scenario_switch_structure_bsp(scenario_globals->structure_bsp_index);
+""", """		scenario_structure_bsp_unload(reference);
+""" + _drawbox_free_at("\t") + """		global_structure_bsp_index = NONE;
+		scenario_switch_structure_bsp(scenario_globals->structure_bsp_index);
+"""),
+    ])
 
 # The units only the multiplayer build compiles (psp_build.py's
 # MULTIPLAYER_UNITS and INTERNET_UNITS). While multiplayer is left out (Sheepdog01,
