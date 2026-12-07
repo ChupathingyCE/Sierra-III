@@ -615,6 +615,10 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 	 * line, sierra-batch 47933837345): a line at each stage, a material each */
 	int steps = psp_keep("bakesteps");
 
+	/* "nobake" (d1bake-boot 47936567495: the on runs died at 1 s with no
+	 * bakesteps line): the unit linked, the bake never run */
+	if (psp_keep("nobake"))
+		return;
 	drawbox_level_free();
 	memset(&list_parts, 0, sizeof(list_parts));
 	if (steps)
