@@ -322,6 +322,13 @@ static unsigned int slot_at(unsigned int key, unsigned int kind)
 	return (unsigned int)((char *)w - level.block);
 }
 
+/* the lists' words by spec 3b's requirements, for the bake's log line (the
+ * d1-bake row): r1 the fixed light block (lighting off, the flat ambient
+ * colour and alpha), r2's switch (the JUMP over the lightmap pass) and the
+ * pass's own words, r3 the CALLs to the bind slots and the fog slot. Summed
+ * over a BSP's lists; the slots' own words are slot_count x DRAWBOX_SLOT_WORDS */
+static struct { unsigned int r1, r2_switch, r2_pass, r3_calls; } list_parts;
+
 /* a chunk's GE list at w, as the old path's lightmap draw sends a material
  * (psp_ge.c's level draw, build 20 on: cull, pass 1 the base map, pass 2 the
  * lightmap multiplied in where pass 1 drew; draw_pass's compact form through
@@ -344,6 +351,8 @@ static unsigned int bake_list(struct drawbox_chunk *chunk, unsigned int *w, unsi
 	*w++ = GE_CMD(GE_CULL, cull);
 	*w++ = GE_CMD(GE_AMBIENT_COLOR, chunk->color); /* the flat colour when the base slot is unbound */
 	*w++ = GE_CMD(GE_AMBIENT_ALPHA, chunk->color >> 24);
+	list_parts.r1 += 3; /* LIGHTING, AMBIENT_COLOR, AMBIENT_ALPHA */
+	list_parts.r3_calls += 2; /* the base slot's CALL, below */
 	w = emit_address(w, GE_CALL, level.block + material->matrix_at);
 	/* pass 1: the base map; the slot comes after the alpha test so a bound
 	 * texture without alpha can turn it off */
@@ -389,6 +398,9 @@ static unsigned int bake_list(struct drawbox_chunk *chunk, unsigned int *w, unsi
 		/* off until the level pass binds the page (TODO d1-pass): the old
 		 * path skips pass 2 when psp_tex_bind_lightmap fails */
 		emit_address(jump, GE_JUMP, w);
+		list_parts.r2_switch += 2;
+		list_parts.r3_calls += 4; /* the lightmap slot's and the fog slot's CALLs */
+		list_parts.r2_pass += (unsigned int)(w - jump) - 2 - 4;
 	}
 	*w++ = GE_CMD(GE_TEX_SCALE_U, ge_float(1.0f));
 	*w++ = GE_CMD(GE_TEX_SCALE_V, ge_float(1.0f));
@@ -600,6 +612,7 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 	int lit;
 
 	drawbox_level_free();
+	memset(&list_parts, 0, sizeof(list_parts));
 	if (!bsp)
 		return;
 	/* sizes first: the materials' records, the cluster table, the chunks'
@@ -827,10 +840,13 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 
 		platform_log("drawbox level: bsp %d: %ld clusters, %ld chunks (%ld opaque/%ld fog/%ld see-through, %ld listed), "
 			"%ld materials (%ld pooled, %ld too wide, %ld not in the pack), %ld bind slots, %u KB vertices, %u KB indices, "
-			"%u KB lists, %u KB records, %u KB block; sorted %ld; heap free after %d KB inside, %u KB largest outside",
+			"%u KB lists, %u KB records, %u KB block; list words %u (r1 light block %u, r2 switch %u pass %u, "
+			"r3 slot calls %u; slot words %lu, fog slot %u); sorted %ld; heap free after %d KB inside, %u KB largest outside",
 			(int)bsp_index, level.cluster_count, level.chunk_count, walk.passes[DRAWBOX_PASS_OPAQUE],
 			walk.passes[DRAWBOX_PASS_FOG_PLANE], walk.passes[DRAWBOX_PASS_SEE_THROUGH], listed, materials, pooled, wide,
 			unpacked, level.slot_count, vertex_bytes / 1024, level.index_count * 2 / 1024, level.list_words * 4 / 1024,
-			record_bytes / 1024, level.bytes / 1024, sorted, heap.fordblks / 1024, sceKernelMaxFreeMemSize() / 1024);
+			record_bytes / 1024, level.bytes / 1024, level.list_words, list_parts.r1, list_parts.r2_switch,
+			list_parts.r2_pass, list_parts.r3_calls, (unsigned long)level.slot_count * DRAWBOX_SLOT_WORDS,
+			(unsigned int)DRAWBOX_FOG_SLOT_WORDS, sorted, heap.fordblks / 1024, sceKernelMaxFreeMemSize() / 1024);
 	}
 }
