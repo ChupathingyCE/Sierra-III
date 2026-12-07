@@ -611,8 +611,17 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 	struct drawbox_walk walk;
 	int lit;
 
+	/* "bakesteps" (d1bake-boot's crash at the first bake, never reached its log
+	 * line, sierra-batch 47933837345): a line at each stage, a material each */
+	int steps = psp_keep("bakesteps");
+
 	drawbox_level_free();
 	memset(&list_parts, 0, sizeof(list_parts));
+	if (steps)
+		platform_log("bakesteps: bsp %d at %08x: %ld lightmaps, %ld surfaces, %ld clusters, %ld leaves, %ld refs, stride %u",
+			(int)bsp_index, (unsigned int)bsp, bsp ? bsp->lightmaps.count : -1L, bsp ? bsp->surfaces.count : -1L,
+			bsp ? bsp->clusters.count : -1L, bsp ? bsp->leaves.count : -1L, bsp ? bsp->surface_references.count : -1L,
+			stride);
 	if (!bsp)
 		return;
 	/* sizes first: the materials' records, the cluster table, the chunks'
@@ -639,6 +648,9 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 		unsigned int pair[4];
 		long p, q;
 
+		if (steps)
+			platform_log("bakesteps: key %ld: shader %ld, lightmap bitmap %d", k, (long)material->shader.index,
+				(int)lightmap->bitmap_index);
 		material_state(bsp, lightmap, material, material_address(material, &lit) && lit, &state);
 		pair[0] = state.base_key; pair[1] = 0;
 		pair[2] = state.lightmap_key; pair[3] = DRAWBOX_SLOT_LIGHTMAP;
@@ -669,10 +681,14 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 	for (k = 0; k < materials; k++)
 		if (!material_of[k])
 			sorted = 0;
+	if (steps)
+		platform_log("bakesteps: %ld materials, %ld slots, sorted %ld", materials, slots, sorted);
 	if (sorted)
 		walk_chunks(bsp, material_of, materials, bits, 0, &walk);
 	else
 		memset(&walk, 0, sizeof(walk));
+	if (steps)
+		platform_log("bakesteps: counted %ld chunks, %u indices", walk.chunks, walk.indices);
 	record_bytes = DRAWBOX_ALIGN(materials * sizeof(struct drawbox_material)) +
 		DRAWBOX_ALIGN(bsp->clusters.count * sizeof(struct drawbox_cluster)) +
 		DRAWBOX_ALIGN(walk.chunks * sizeof(struct drawbox_chunk)) + materials * DRAWBOX_MATRIX_WORDS * 4 +
@@ -691,6 +707,9 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 	level.allocated = malloc(bytes + 15);
 	level.block = level.allocated ? (char *)(((unsigned int)level.allocated + 15u) & ~15u) : NULL;
 	scratch = most > 0 ? (float *)malloc(most * 2 * DRAWBOX_GE_VERTEX_BYTES) : NULL;
+	if (steps)
+		platform_log("bakesteps: block %u bytes at %08x, scratch %ld vertices at %08x", bytes,
+			(unsigned int)level.block, most, (unsigned int)scratch);
 	if (!level.block || (most > 0 && !scratch))
 	{
 		platform_log("drawbox level: bsp %d: no memory for %u bytes", (int)bsp_index, bytes);
@@ -742,6 +761,8 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 		memset(pool, 0, sizeof(*pool));
 		pool->base_at = pool->lightmap_at = DRAWBOX_NONE;
 		pool->matrix_at = (unsigned int)((char *)(level.matrices + DRAWBOX_MATRIX_WORDS * k) - level.block);
+		if (steps)
+			platform_log("bakesteps: pool %ld: %ld vertices at %08x, lit %d, at %u", k, count, address, lit, at);
 		material_state(bsp, lightmap, material, address && lit, pool);
 		pool->base_slot_at = slot_at(pool->base_key, 0);
 		pool->lightmap_slot_at = slot_at(pool->lightmap_key, DRAWBOX_SLOT_LIGHTMAP);
@@ -800,12 +821,16 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 		pooled++;
 	}
 	free(scratch);
+	if (steps)
+		platform_log("bakesteps: pools done at %u: %ld pooled, %ld wide, %ld unpacked", at, pooled, wide, unpacked);
 	/* the chunks after the pools: each copies its material's keys, colour and
 	 * alpha test */
 	if (sorted)
 		walk_chunks(bsp, material_of, materials, bits, 1, &walk);
 	else
 		memset(level.clusters, 0, level.cluster_count * sizeof(struct drawbox_cluster));
+	if (steps)
+		platform_log("bakesteps: chunks filled, %u indices", walk.indices);
 	free(material_of);
 	free(bits);
 	{
@@ -834,7 +859,11 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 		level.list_words += words;
 		listed++;
 	}
+	if (steps)
+		platform_log("bakesteps: lists %u words of %u, %ld listed", level.list_words, level.list_room, listed);
 	sceKernelDcacheWritebackRange(level.block, level.bytes);
+	if (steps)
+		platform_log("bakesteps: written back");
 	{
 		/* the port's <malloc.h> has no struct mallinfo (build 3 of sierra-batch 47930004046 failed on it);
 		psp_libc.c's room helper reads it there, as psp_ge.c's heap figure does */
