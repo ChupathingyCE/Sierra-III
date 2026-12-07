@@ -11,9 +11,9 @@
  * d1-bake step 3: per cluster, the surfaces its leaves reach, each once, cut
  * into (cluster, material) chunks: a 16-bit index run each (the surfaces'
  * vertex indices, into the material's pool), a 32 B chunk record with its
- * pass, and the cluster table (8 B a cluster). Still to come: the material
- * matrix table, the chunks' keys, colour and alpha test, and their baked GE
- * lists.
+ * pass, and the cluster table (8 B a cluster).
+ * d1-bake step 4a: the material matrix table and each chunk's keys, colour
+ * and alpha test. Still to come: the chunks' baked GE lists.
  *
  * drawbox_poison.h comes after every other include. */
 
@@ -34,14 +34,35 @@ int psp_geo_external(unsigned int address);
 void *psp_geo_lock(unsigned int address, unsigned int size);
 unsigned int psp_geo_level_stride(void);
 
-/* a material's vertex pool; offsets into the block, 0xffffffff: none */
+struct bitmap_data;
+struct bitmap_data *bitmap_group_try_and_get_bitmap(long bitmap_group_index, short bitmap_index);
+unsigned int psp_tex_bitmap_key(long bitmap_tag_index, int bitmap);
+unsigned int psp_relief_key(unsigned int key);
+
+/* a material's vertex pool and draw state; offsets into the block,
+ * 0xffffffff: none. The keys, colour and alpha test are the ones
+ * psp_fixups.py's lightmap draw hands psp_environment_draw (see
+ * material_state); matrix_at is its 16 words in the material matrix table */
 struct drawbox_material
 {
 	float compact_origin[3];
 	float uv_scale[2];
 	long count;
 	unsigned int base_at, lightmap_at;
+	unsigned int base_key, lightmap_key, color, alpha_tested;
+	unsigned int matrix_at;
 };
+
+/* the material matrix table: per material its GE model matrix (lattice to
+ * the held origin), 16 words: the select, 12 matrix words, RET, two NOPs.
+ * A chunk's list CALLs it; drawbox_level_matrices rewrites it when the held
+ * origin hops (d1-origin's caller) */
+#define DRAWBOX_MATRIX_WORDS 16
+#define GE_CMD(op, value) ((unsigned int)(op) << 24 | ((unsigned int)(value) & 0xffffffu))
+#define GE_RET 0x0b
+#define GE_MODEL_SELECT 0x3a /* pspsdk's sceGuSetMatrix(GU_MODEL): 58, then 12 of 59 (0x2a/0x2b are the bones') */
+#define GE_MODEL_DATA 0x3b
+#define COMPACT_SCALE ((1.0f / 256.0f) * 32768.0f) /* psp_ge.c's compact_begin: COMPACT_STEP * 32768 */
 
 /* a chunk's pass, as structure_render_lightmaps splits a material today
  * (structure_render.c: a shader not transparent is drawn, a transparent one
@@ -56,8 +77,8 @@ enum
 };
 
 /* a (cluster, material) chunk, 32 B (one cache half); offsets into the block.
- * base_key, lightmap_key, color, alpha_tested and the list are 0 until the
- * lists' step of d1-bake */
+ * base_key, lightmap_key, color and alpha_tested are its material's; the list
+ * is 0 until the lists' step of d1-bake */
 struct drawbox_chunk
 {
 	unsigned short material; /* its place in level.materials */
@@ -103,7 +124,76 @@ static struct
 	long chunk_count;
 	unsigned short *indices; /* in the block, the chunks' runs in chunk order */
 	unsigned int index_count;
-} level = {NULL, NULL, 0, NULL, 0, -1, NULL, 0, NULL, 0, NULL, 0};
+	unsigned int *matrices; /* in the block, DRAWBOX_MATRIX_WORDS a material */
+	float origin[3]; /* the held origin the matrices are written from */
+} level = {NULL, NULL, 0, NULL, 0, -1, NULL, 0, NULL, 0, NULL, 0, NULL, {0.0f, 0.0f, 0.0f}};
+
+/* a float as the GE's 24-bit one (its top 24 bits) */
+static unsigned int ge_float(float value)
+{
+	union { float f; unsigned int u; } bits;
+
+	bits.f = value;
+	return bits.u >> 8;
+}
+
+/* the material matrix table from the held origin: per material, compact_begin's
+ * matrix (scale COMPACT_SCALE, translation its lattice origin) less the origin,
+ * in sceGuSetMatrix's GU_MODEL order (x, y, z, w columns, 3 rows) */
+void drawbox_level_matrices(float const origin[3])
+{
+	long k;
+
+	if (!level.matrices)
+		return;
+	level.origin[0] = origin[0];
+	level.origin[1] = origin[1];
+	level.origin[2] = origin[2];
+	for (k = 0; k < level.material_count; k++)
+	{
+		unsigned int *w = level.matrices + DRAWBOX_MATRIX_WORDS * k;
+		struct drawbox_material const *material = &level.materials[k];
+		float m[12] = {COMPACT_SCALE, 0.0f, 0.0f, 0.0f, COMPACT_SCALE, 0.0f, 0.0f, 0.0f, COMPACT_SCALE,
+			material->compact_origin[0] - origin[0], material->compact_origin[1] - origin[1],
+			material->compact_origin[2] - origin[2]};
+		int i;
+
+		w[0] = GE_CMD(GE_MODEL_SELECT, 0);
+		for (i = 0; i < 12; i++)
+			w[1 + i] = GE_CMD(GE_MODEL_DATA, ge_float(m[i]));
+		w[13] = GE_CMD(GE_RET, 0);
+		w[14] = w[15] = 0; /* NOP */
+	}
+}
+
+/* the draw state psp_fixups.py's lightmap draw works out for a material's
+ * shader and hands psp_environment_draw (psp_fixups.py:623-732, build 20): the
+ * colour from the shader's address, and for an environment shader (type 3 at
+ * +36) its base map's key (the map at +148, its relief version when the pack
+ * has one) and its alpha test (+40 bit 0); the lightmap key is the BSP's
+ * lightmap page's bitmap, as structure_render_lightmaps begins it, and only
+ * when the material's lightmap vertices follow its own. The detail and glow
+ * states that draw also sets are per frame and not baked here */
+static void material_state(struct structure_bsp const *bsp, struct structure_lightmap const *lightmap,
+	struct structure_material const *material, int lit, struct drawbox_material *out)
+{
+	char const *shader = material->shader.index == NONE ? NULL :
+		(char const *)shader_definition_get(material->shader.index);
+	unsigned long hash = (unsigned long)shader * 2654435761UL;
+	unsigned int r = 96 + ((hash >> 8) & 0x7F), g = 96 + ((hash >> 16) & 0x7F), b = 80 + ((hash >> 24) & 0x5F);
+
+	out->color = 0xFF000000u | (b << 16) | (g << 8) | r;
+	out->base_key = 0;
+	out->alpha_tested = 0;
+	if (shader && *(short const *)(shader + 36) == 3)
+	{
+		out->base_key = psp_relief_key(psp_tex_bitmap_key(*(long const *)(shader + 148), 0));
+		out->alpha_tested = *(unsigned short const *)(shader + 40) & 1;
+	}
+	out->lightmap_key = 0;
+	if (lit && bsp->lightmap_group.index != NONE)
+		out->lightmap_key = (unsigned int)bitmap_group_try_and_get_bitmap(bsp->lightmap_group.index, lightmap->bitmap_index);
+}
 
 void drawbox_level_free(void)
 {
@@ -239,6 +329,10 @@ static void walk_chunks(struct structure_bsp *bsp, struct structure_material *co
 						memset(chunk, 0, sizeof(*chunk));
 						chunk->material = (unsigned short)k;
 						chunk->pass = (unsigned char)pass;
+						chunk->alpha_tested = (unsigned char)level.materials[k].alpha_tested;
+						chunk->base_key = level.materials[k].base_key;
+						chunk->lightmap_key = level.materials[k].lightmap_key;
+						chunk->color = level.materials[k].color;
 						chunk->index_at = (unsigned int)((char *)(level.indices + walk->indices) - level.block);
 						level.clusters[cluster].chunk_count++;
 					}
@@ -306,7 +400,7 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 		memset(&walk, 0, sizeof(walk));
 	record_bytes = DRAWBOX_ALIGN(materials * sizeof(struct drawbox_material)) +
 		DRAWBOX_ALIGN(bsp->clusters.count * sizeof(struct drawbox_cluster)) +
-		DRAWBOX_ALIGN(walk.chunks * sizeof(struct drawbox_chunk));
+		DRAWBOX_ALIGN(walk.chunks * sizeof(struct drawbox_chunk)) + materials * DRAWBOX_MATRIX_WORDS * 4;
 	bytes = record_bytes + DRAWBOX_ALIGN(walk.indices * sizeof(unsigned short));
 	FOR_EACH_MATERIAL(bsp, k, material)
 		if (material_address(material, &lit))
@@ -341,12 +435,8 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 	level.indices = (unsigned short *)(level.block + at);
 	level.index_count = walk.indices;
 	at += DRAWBOX_ALIGN(walk.indices * sizeof(unsigned short));
-	if (sorted)
-		walk_chunks(bsp, material_of, materials, bits, 1, &walk);
-	else
-		memset(level.clusters, 0, level.cluster_count * sizeof(struct drawbox_cluster));
-	free(material_of);
-	free(bits);
+	level.matrices = (unsigned int *)(level.block + at);
+	at += materials * DRAWBOX_MATRIX_WORDS * 4;
 	FOR_EACH_MATERIAL(bsp, k, material)
 	{
 		struct drawbox_material *pool = &level.materials[k];
@@ -360,6 +450,8 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 
 		memset(pool, 0, sizeof(*pool));
 		pool->base_at = pool->lightmap_at = DRAWBOX_NONE;
+		pool->matrix_at = (unsigned int)((char *)(level.matrices + DRAWBOX_MATRIX_WORDS * k) - level.block);
+		material_state(bsp, lightmap, material, address && lit, pool);
 		if (!address)
 		{
 			unpacked++;
@@ -408,13 +500,27 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 			at += DRAWBOX_ALIGN(count * DRAWBOX_COMPACT_BYTES);
 		}
 		/* world positions, origin 0: the held origin (spec section 4) is the
-		 * material matrix table's, later in d1-bake */
+		 * material matrix table's (drawbox_level_matrices) */
 		psp_ge_compact_encode(base, lit ? lightmap_uv : NULL, (int)count, origin, pool->compact_origin, pool->uv_scale,
 			(short *)(level.block + pool->base_at), lit ? (short *)(level.block + pool->lightmap_at) : NULL);
 		vertex_bytes += DRAWBOX_ALIGN(count * DRAWBOX_COMPACT_BYTES) * (lit ? 2 : 1);
 		pooled++;
 	}
 	free(scratch);
+	/* the chunks after the pools: each copies its material's keys, colour and
+	 * alpha test */
+	if (sorted)
+		walk_chunks(bsp, material_of, materials, bits, 1, &walk);
+	else
+		memset(level.clusters, 0, level.cluster_count * sizeof(struct drawbox_cluster));
+	free(material_of);
+	free(bits);
+	{
+		static float const zero[3] = {0.0f, 0.0f, 0.0f};
+
+		/* origin 0 until d1-origin holds one and calls this on a hop */
+		drawbox_level_matrices(zero);
+	}
 	platform_log("drawbox level: bsp %d: %ld clusters, %ld chunks (%ld opaque/%ld fog/%ld see-through), %ld materials "
 		"(%ld pooled, %ld too wide, %ld not in the pack), %u KB vertices, %u KB indices, %u KB records, %u KB block; sorted %ld",
 		(int)bsp_index, level.cluster_count, level.chunk_count, walk.passes[DRAWBOX_PASS_OPAQUE],

@@ -26,5 +26,7 @@ void psp_ge_compact_encode(float *base_uvxyz, float *lightmap_uvxyz, int count, 
 struct structure_bsp;
 void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index);
 void drawbox_level_free(void);
+/* the material matrix table rewritten from a new held origin (spec section 4) */
+void drawbox_level_matrices(float const origin[3]);
 
 #endif
