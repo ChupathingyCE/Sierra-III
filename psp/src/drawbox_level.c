@@ -449,9 +449,15 @@ static void material_state(struct structure_bsp const *bsp, struct structure_lig
 
 void drawbox_level_free(void)
 {
+	/* bakesteps: each free, from the bake or an engine unload site (d1bake-boot
+	 * 47943475588 stopped before the bake's stage line) */
+	if (psp_keep("bakesteps"))
+		platform_log("bakesteps: free, allocated %08x", (unsigned int)level.allocated);
 	free(level.allocated);
 	memset(&level, 0, sizeof(level));
 	level.bsp_index = -1;
+	if (psp_keep("bakesteps"))
+		platform_log("bakesteps: freed");
 }
 
 /* the material's pack address and whether its lightmap's vertices follow its
@@ -611,7 +617,7 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 	struct structure_lightmap *lightmap;
 	struct structure_material *material, **material_of = NULL;
 	long lightmap_index, material_index, k, materials = 0, pooled = 0, wide = 0, unpacked = 0, most = 0, sorted = 1;
-	unsigned int stride = psp_geo_level_stride(), bytes, at, vertex_bytes = 0, record_bytes, list_room = 0;
+	unsigned int stride, bytes, at, vertex_bytes = 0, record_bytes, list_room = 0;
 	unsigned int *keys = NULL, cull, front;
 	long key_count = 0, slots = 0, listed = 0;
 	float *scratch = NULL;
@@ -620,13 +626,21 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 	int lit;
 
 	/* "bakesteps" (d1bake-boot's crash at the first bake, never reached its log
-	 * line, sierra-batch 47933837345): a line at each stage, a material each */
+	 * line, sierra-batch 47933837345): a line at each stage, a material each.
+	 * The entry line comes before any other call (47943475588: every build
+	 * stopped before the stage line, so it may never have been entered) */
 	int steps = psp_keep("bakesteps");
 
+	if (steps)
+		platform_log("bakesteps: enter bsp %d at %08x, level %08x allocated %08x", (int)bsp_index,
+			(unsigned int)bsp, (unsigned int)&level, (unsigned int)level.allocated);
 	/* "nobake" (d1bake-boot 47936567495: the on runs died at 1 s with no
 	 * bakesteps line): the unit linked, the bake never run */
 	if (psp_keep("nobake"))
 		return;
+	stride = psp_geo_level_stride();
+	if (steps)
+		platform_log("bakesteps: stride %u; freeing", stride);
 	drawbox_level_free();
 	memset(&list_parts, 0, sizeof(list_parts));
 	if (steps)
