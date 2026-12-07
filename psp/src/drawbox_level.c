@@ -45,6 +45,11 @@ void drawbox_level_free(void) {}
 #include "drawbox_level.h"
 #include "drawbox_poison.h"
 
+/* free(NULL) stops the PSP_DRAWBOX=1 build (d1bake-boot 47948098299: the
+ * free with allocated 0 never returned; skipping it, the bake ran on to its
+ * exitat), so the unit never hands free a null */
+#define DRAWBOX_FREE(p) do { if (p) free(p); } while (0)
+
 void platform_log(char const *format, ...);
 int psp_keep(const char *name);
 void sceKernelDcacheWritebackRange(const void *p, unsigned int size);
@@ -451,16 +456,15 @@ void drawbox_level_free(void)
 {
 	/* bakesteps: each free, from the bake or an engine unload site (d1bake-boot
 	 * 47943475588 stopped before the bake's stage line) */
-	/* d1bake-boot 47946285207: both builds stopped after the free line with
-	 * allocated 0 and no freed line; each step now logs its end, and the keep
-	 * word freeguard skips free when there is nothing to free */
+	/* d1bake-boot 47946285207, 47948098299: free(NULL) stops this build (the
+	 * freeguard run passed it, the plain one didn't), so every free here goes
+	 * through DRAWBOX_FREE */
 	int steps = psp_keep("bakesteps");
 
 	if (steps)
 		platform_log("bakesteps: free, allocated %08x, level at %08x, %u bytes", (unsigned int)level.allocated,
 			(unsigned int)&level, (unsigned int)sizeof(level));
-	if (level.allocated || !psp_keep("freeguard"))
-		free(level.allocated);
+	DRAWBOX_FREE(level.allocated);
 	if (steps)
 		platform_log("bakesteps: free returned");
 	memset(&level, 0, sizeof(level));
@@ -672,9 +676,9 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 	if ((materials > 0 && (!material_of || !keys)) || !bits)
 	{
 		platform_log("drawbox level: bsp %d: no memory for the walk", (int)bsp_index);
-		free(material_of);
-		free(bits);
-		free(keys);
+		DRAWBOX_FREE(material_of);
+		DRAWBOX_FREE(bits);
+		DRAWBOX_FREE(keys);
 		return;
 	}
 	/* the bind slots' room: the distinct (key, kind) pairs, as material_state
@@ -704,7 +708,7 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 			}
 		}
 	}
-	free(keys);
+	DRAWBOX_FREE(keys);
 	slots = key_count;
 	if (material_of)
 		memset(material_of, 0, materials * sizeof(*material_of));
@@ -750,9 +754,9 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 	if (!level.block || (most > 0 && !scratch))
 	{
 		platform_log("drawbox level: bsp %d: no memory for %u bytes", (int)bsp_index, bytes);
-		free(scratch);
-		free(material_of);
-		free(bits);
+		DRAWBOX_FREE(scratch);
+		DRAWBOX_FREE(material_of);
+		DRAWBOX_FREE(bits);
 		drawbox_level_free();
 		return;
 	}
@@ -857,7 +861,7 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 		vertex_bytes += DRAWBOX_ALIGN(count * DRAWBOX_COMPACT_BYTES) * (lit ? 2 : 1);
 		pooled++;
 	}
-	free(scratch);
+	DRAWBOX_FREE(scratch);
 	if (steps)
 		platform_log("bakesteps: pools done at %u: %ld pooled, %ld wide, %ld unpacked", at, pooled, wide, unpacked);
 	/* the chunks after the pools: each copies its material's keys, colour and
@@ -868,8 +872,8 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 		memset(level.clusters, 0, level.cluster_count * sizeof(struct drawbox_cluster));
 	if (steps)
 		platform_log("bakesteps: chunks filled, %u indices", walk.indices);
-	free(material_of);
-	free(bits);
+	DRAWBOX_FREE(material_of);
+	DRAWBOX_FREE(bits);
 	{
 		static float const zero[3] = {0.0f, 0.0f, 0.0f};
 
