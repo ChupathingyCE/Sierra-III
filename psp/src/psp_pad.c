@@ -434,6 +434,30 @@ frame's step (psp_pad_seconds) and each local blob handed the game
 (psp_pad_blob: taken from the recording, or held again under onetick), in
 hex, so fixedticks and onetick runs show which blob field acts differently.
 Log only: nothing it reads or writes reaches the game */
+/* onetick's blob, from player_control.c's (input_blob, :298; filled at
+get_local_player_input_blob, :1147): facing_delta (yaw, pitch floats at 12)
+is the frame's turn, its tick's look scaled by time_delta_sec * 30 (:1374),
+so a recorded 1/15 s frame carries two ticks' turn: split over the frame's
+one-tick frames, or held it turns twice. player_control_flags (at 28) bits 0-2
+(rotate weapons, rotate grenades, zoom: :1515, :1554, :1558) are set only on
+a button's first frame (== TRUE of a held-frames count): a held frame drops
+them, or it rotates or zooms again. The rest are levels and stay */
+#define PAD_BLOB_FACING 12
+#define PAD_BLOB_PLAYER_FLAGS 28
+#define PAD_BLOB_EDGE_FLAGS 0x07
+
+static void pad_onetick_split(unsigned char *blob, int span)
+{
+	float facing[2];
+
+	if (span <= 1)
+		return;
+	memcpy(facing, blob + PAD_BLOB_FACING, sizeof(facing));
+	facing[0] /= (float)span;
+	facing[1] /= (float)span;
+	memcpy(blob + PAD_BLOB_FACING, facing, sizeof(facing));
+}
+
 #define PAD_TRACE_FIRST 60
 #define PAD_TRACE_LAST 90
 static int pad_trace = -1;
@@ -624,7 +648,9 @@ void psp_pad_blob(int local_player_index, void *blob, int bytes)
 		memcpy(blob, record + 1, PAD_BLOB_BYTES);
 		if (pad_onetick > 0 && local_player_index >= 0 && local_player_index < PAD_LOCAL_PLAYERS)
 		{
-			memcpy(pad_last_blob[local_player_index], record + 1, PAD_BLOB_BYTES);
+			pad_onetick_split(blob, pad_hold + 1);
+			memcpy(pad_last_blob[local_player_index], blob, PAD_BLOB_BYTES);
+			pad_last_blob[local_player_index][PAD_BLOB_PLAYER_FLAGS] &= (unsigned char)~PAD_BLOB_EDGE_FLAGS;
 			pad_last_had[local_player_index] = 1;
 		}
 		if (trace_tick >= 0)
