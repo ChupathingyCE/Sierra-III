@@ -13,7 +13,14 @@
  * vertex indices, into the material's pool), a 32 B chunk record with its
  * pass, and the cluster table (8 B a cluster).
  * d1-bake step 4a: the material matrix table and each chunk's keys, colour
- * and alpha test. Still to come: the chunks' baked GE lists.
+ * and alpha test.
+ * d1-bake step 4b: each chunk's baked GE list (bake_list), the texture bind
+ * slots its list CALLs and the fog slot. Not baked, because they change a
+ * frame: the detail passes (3 and 4) and the glow pass, the uv centring
+ * offset (uv_shift), the texture level slope, the fog's near and far, the
+ * dither. The level pass (d1-pass) sets those, the view and projection, and
+ * restores the model matrix and the CPU's copy of the GE state (gu_states)
+ * after its CALLs.
  *
  * drawbox_poison.h comes after every other include. */
 
@@ -23,6 +30,7 @@
 #include "structures/structure_bsp_definitions.h"
 #include "tag_files/tag_groups.h"
 
+#include <malloc.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -30,6 +38,9 @@
 #include "drawbox_poison.h"
 
 void platform_log(char const *format, ...);
+int psp_keep(const char *name);
+void sceKernelDcacheWritebackRange(const void *p, unsigned int size);
+unsigned int sceKernelMaxFreeMemSize(void);
 int psp_geo_external(unsigned int address);
 void *psp_geo_lock(unsigned int address, unsigned int size);
 unsigned int psp_geo_level_stride(void);
@@ -51,6 +62,7 @@ struct drawbox_material
 	unsigned int base_at, lightmap_at;
 	unsigned int base_key, lightmap_key, color, alpha_tested;
 	unsigned int matrix_at;
+	unsigned int base_slot_at, lightmap_slot_at; /* its keys' bind slots */
 };
 
 /* the material matrix table: per material its GE model matrix (lattice to
@@ -63,6 +75,72 @@ struct drawbox_material
 #define GE_MODEL_SELECT 0x3a /* pspsdk's sceGuSetMatrix(GU_MODEL): 58, then 12 of 59 (0x2a/0x2b are the bones') */
 #define GE_MODEL_DATA 0x3b
 #define COMPACT_SCALE ((1.0f / 256.0f) * 32768.0f) /* psp_ge.c's compact_begin: COMPACT_STEP * 32768 */
+
+/* the rest of the GE's commands a chunk's list uses (pspgu's guInternal.h
+ * numbers, as pspgu's sceGu* send them; the enables as psp_ge.c's
+ * gu_state_command) and pspgu.h's values */
+#define GE_NOP 0x00
+#define GE_VADDR 0x01
+#define GE_IADDR 0x02
+#define GE_PRIM 0x04
+#define GE_JUMP 0x08
+#define GE_CALL 0x0a
+#define GE_BASE 0x10
+#define GE_VTYPE 0x12
+#define GE_LIGHTING 0x17
+#define GE_CULL 0x1d
+#define GE_TEXTURE 0x1e
+#define GE_BLEND 0x21
+#define GE_ALPHA_TEST 0x22
+#define GE_AMBIENT_COLOR 0x55 /* sceGuColor: sceGuMaterial's 85 and 88 */
+#define GE_AMBIENT_ALPHA 0x58
+#define GE_TEX_SCALE_U 0x48
+#define GE_TEX_SCALE_V 0x49
+#define GE_TEX_OFFSET_U 0x4a
+#define GE_TEX_OFFSET_V 0x4b
+#define GE_FRONT_FACE 0x9b /* sceGuFrontFace: 0 for GU_CW, 1 for GU_CCW */
+#define GE_TEX_WRAP 0xc7
+#define GE_TEX_FUNC 0xc9
+#define GE_FOG_COLOR 0xcf
+#define GE_ALPHA_FUNC 0xdb
+#define GE_DEPTH_FUNC 0xde
+#define GE_BLEND_FUNC 0xdf
+#define GE_BLEND_FIX_A 0xe0
+#define GE_BLEND_FIX_B 0xe1
+#define GE_DEPTH_MASK 0xe7
+#define GE_TRIANGLES 3
+#define GE_PRIM_MOST 65535u /* a PRIM's count field; the next PRIM goes on from where it stopped */
+#define GE_TFX_REPLACE 3
+#define GE_TCC_RGB 0
+#define GE_TCC_RGBA 1
+#define GE_REPEAT 0
+#define GE_CLAMP 1
+#define GE_EQUAL 2
+#define GE_GREATER 6
+#define GE_GEQUAL 7
+#define GE_DST_COLOR 0
+#define GE_FIX 10
+#define GE_ADD 0
+/* GU_TEXTURE_16BIT | GU_VERTEX_16BIT | GU_INDEX_16BIT | GU_TRANSFORM_3D, psp_ge.c's draw_pass */
+#define GE_COMPACT_VTYPE ((2u << 0) | (2u << 7) | (2u << 11))
+
+/* a texture bind slot: one a distinct key a BSP (its base maps' and its
+ * lightmap pages'), CALLed by every chunk list drawing with it (spec section
+ * 3b's r3: binds of resident textures only, written on change). Baked
+ * unbound: a base slot turns the texture off (the old path's flat draw when
+ * the bind fails), a lightmap slot only returns (its pass is switched off,
+ * see lightmap_switch). The level pass writes a bound slot's words when its
+ * texture is resident and its address changes (TODO d1-pass): psp_tex.c's
+ * bind words inline (bind_block's 48 words at most), never a CALL to its
+ * bind block, since GE CALLs nest two deep (findings/ge_audit_2026-11-27.md
+ * item 12: the level pass CALLs the chunk's list, the list CALLs this); a base
+ * slot for a texture without alpha also turns the alpha test off and sets
+ * the RGB colour function, as the old path's base_alpha does */
+#define DRAWBOX_SLOT_WORDS 48
+#define DRAWBOX_SLOT_LIGHTMAP 1 /* a slot's kind: 0 a base map's psp_tex key, 1 a lightmap page's bitmap */
+/* the fog slot: the colour the lightmap pass puts back (the frame's fog
+ * colour), written each frame by the level pass (TODO d1-pass); baked as RET */
+#define DRAWBOX_FOG_SLOT_WORDS 4
 
 /* a chunk's pass, as structure_render_lightmaps splits a material today
  * (structure_render.c: a shader not transparent is drawn, a transparent one
@@ -77,8 +155,11 @@ enum
 };
 
 /* a (cluster, material) chunk, 32 B (one cache half); offsets into the block.
- * base_key, lightmap_key, color and alpha_tested are its material's; the list
- * is 0 until the lists' step of d1-bake */
+ * base_key, lightmap_key, color and alpha_tested are its material's. list_at
+ * is its baked GE list (bake_list), DRAWBOX_NONE when its material has no
+ * pool (too wide, or not in the pack: the old path's floats draw it).
+ * lightmap_switch is the list word where its lightmap pass's switch is (BASE
+ * and JUMP past the pass: off; two NOPs: on), 0 when it has no lightmap pass */
 struct drawbox_chunk
 {
 	unsigned short material; /* its place in level.materials */
@@ -86,7 +167,7 @@ struct drawbox_chunk
 	unsigned int base_key, lightmap_key, color;
 	unsigned int index_at; /* the run: index_count 16-bit vertex indices into the material's pool */
 	unsigned int list_at;
-	unsigned short list_words, pad;
+	unsigned short list_words, lightmap_switch;
 	unsigned int index_count;
 };
 
@@ -126,7 +207,14 @@ static struct
 	unsigned int index_count;
 	unsigned int *matrices; /* in the block, DRAWBOX_MATRIX_WORDS a material */
 	float origin[3]; /* the held origin the matrices are written from */
-} level = {NULL, NULL, 0, NULL, 0, -1, NULL, 0, NULL, 0, NULL, 0, NULL, {0.0f, 0.0f, 0.0f}};
+	unsigned int *slot_keys; /* in the block, 2 words a slot: key, kind */
+	unsigned int *slots; /* in the block, DRAWBOX_SLOT_WORDS a slot */
+	long slot_count, slot_room;
+	unsigned int *fog_slot; /* in the block, DRAWBOX_FOG_SLOT_WORDS */
+	unsigned int *lists; /* in the block, the chunks' lists in chunk order */
+	unsigned int list_words, list_room;
+} level = {NULL, NULL, 0, NULL, 0, -1, NULL, 0, NULL, 0, NULL, 0, NULL, {0.0f, 0.0f, 0.0f},
+	NULL, NULL, 0, 0, NULL, NULL, 0, 0};
 
 /* a float as the GE's 24-bit one (its top 24 bits) */
 static unsigned int ge_float(float value)
@@ -164,6 +252,150 @@ void drawbox_level_matrices(float const origin[3])
 		w[13] = GE_CMD(GE_RET, 0);
 		w[14] = w[15] = 0; /* NOP */
 	}
+	/* the GE reads it from memory: a list read through the cache hangs it
+	 * (findings/ge_audit_2026-11-27.md item 12) */
+	if (level.material_count > 0)
+		sceKernelDcacheWritebackRange(level.matrices, (unsigned int)level.material_count * DRAWBOX_MATRIX_WORDS * 4);
+}
+
+/* an address word with its BASE before it, as pspgu's sceGuCallList and
+ * sceGuDrawArray send them */
+static unsigned int *emit_address(unsigned int *w, unsigned int op, void const *at)
+{
+	unsigned int address = (unsigned int)at;
+
+	*w++ = GE_CMD(GE_BASE, (address >> 8) & 0xf0000u);
+	*w++ = GE_CMD(op, address);
+	return w;
+}
+
+/* count indices as triangles, a PRIM each GE_PRIM_MOST */
+static unsigned int *emit_prims(unsigned int *w, unsigned int count)
+{
+	while (count > 0)
+	{
+		unsigned int n = count > GE_PRIM_MOST ? GE_PRIM_MOST : count;
+
+		*w++ = GE_CMD(GE_PRIM, (GE_TRIANGLES << 16) | n);
+		count -= n;
+	}
+	return w;
+}
+
+static unsigned int prim_words(unsigned int count)
+{
+	return (count + GE_PRIM_MOST - 1) / GE_PRIM_MOST;
+}
+
+/* the most words bake_list writes for a chunk of count indices, lit: the
+ * fixed words, and a pass's PRIMs */
+#define LIST_FIXED_WORDS 64
+static unsigned int list_words_most(unsigned int count)
+{
+	return LIST_FIXED_WORDS + 2 * prim_words(count);
+}
+
+/* the bind slot of (key, kind), its offset into the block; a slot is taken
+ * the first time a key is asked for, baked unbound (see DRAWBOX_SLOT_WORDS) */
+static unsigned int slot_at(unsigned int key, unsigned int kind)
+{
+	long k;
+	unsigned int *w;
+
+	for (k = 0; k < level.slot_count; k++)
+		if (level.slot_keys[2 * k] == key && level.slot_keys[2 * k + 1] == kind)
+			return (unsigned int)((char *)(level.slots + DRAWBOX_SLOT_WORDS * k) - level.block);
+	if (level.slot_count == level.slot_room)
+		return DRAWBOX_NONE; /* not reached: the room is the distinct keys counted before */
+	k = level.slot_count++;
+	level.slot_keys[2 * k] = key;
+	level.slot_keys[2 * k + 1] = kind;
+	w = level.slots + DRAWBOX_SLOT_WORDS * k;
+	memset(w, 0, DRAWBOX_SLOT_WORDS * 4);
+	if (kind == DRAWBOX_SLOT_LIGHTMAP)
+		w[0] = GE_CMD(GE_RET, 0);
+	else
+	{
+		w[0] = GE_CMD(GE_TEXTURE, 0);
+		w[1] = GE_CMD(GE_RET, 0);
+	}
+	return (unsigned int)((char *)w - level.block);
+}
+
+/* a chunk's GE list at w, as the old path's lightmap draw sends a material
+ * (psp_ge.c's level draw, build 20 on: cull, pass 1 the base map, pass 2 the
+ * lightmap multiplied in where pass 1 drew; draw_pass's compact form through
+ * compact_begin's matrix and texture scale). r1-r3 (spec section 3b): the
+ * lighting written off every list (the level's fixed light block: it has no
+ * lights); the lightmap pass a switch the level pass flips (r2: CALLs nest two
+ * deep, so the pass sits in the list and is JUMPed over, not CALLed); the binds
+ * a slot (r3). Its words, or 0 when its material has no pool */
+static unsigned int bake_list(struct drawbox_chunk *chunk, unsigned int *w, unsigned int cull, unsigned int front)
+{
+	struct drawbox_material const *material = &level.materials[chunk->material];
+	unsigned int *start = w, *jump;
+	void const *indices = level.block + chunk->index_at;
+
+	chunk->lightmap_switch = 0;
+	if (material->base_at == DRAWBOX_NONE || chunk->index_count == 0)
+		return 0;
+	*w++ = GE_CMD(GE_LIGHTING, 0);
+	*w++ = GE_CMD(GE_FRONT_FACE, front);
+	*w++ = GE_CMD(GE_CULL, cull);
+	*w++ = GE_CMD(GE_AMBIENT_COLOR, chunk->color); /* the flat colour when the base slot is unbound */
+	*w++ = GE_CMD(GE_AMBIENT_ALPHA, chunk->color >> 24);
+	w = emit_address(w, GE_CALL, level.block + material->matrix_at);
+	/* pass 1: the base map; the slot comes after the alpha test so a bound
+	 * texture without alpha can turn it off */
+	*w++ = GE_CMD(GE_TEX_FUNC, ((chunk->alpha_tested ? GE_TCC_RGBA : GE_TCC_RGB) << 8) | GE_TFX_REPLACE);
+	*w++ = GE_CMD(GE_TEX_WRAP, (GE_REPEAT << 8) | GE_REPEAT);
+	*w++ = GE_CMD(GE_ALPHA_FUNC, GE_GREATER | (0x7f << 8) | (0xff << 16));
+	*w++ = GE_CMD(GE_ALPHA_TEST, chunk->alpha_tested ? 1 : 0);
+	w = emit_address(w, GE_CALL, level.block + material->base_slot_at);
+	*w++ = GE_CMD(GE_TEX_SCALE_U, ge_float(material->uv_scale[0]));
+	*w++ = GE_CMD(GE_TEX_SCALE_V, ge_float(material->uv_scale[1]));
+	*w++ = GE_CMD(GE_TEX_OFFSET_U, 0);
+	*w++ = GE_CMD(GE_TEX_OFFSET_V, 0);
+	*w++ = GE_CMD(GE_VTYPE, GE_COMPACT_VTYPE);
+	w = emit_address(w, GE_IADDR, indices);
+	w = emit_address(w, GE_VADDR, level.block + material->base_at);
+	w = emit_prims(w, chunk->index_count);
+	*w++ = GE_CMD(GE_ALPHA_TEST, 0);
+	if (material->lightmap_at != DRAWBOX_NONE)
+	{
+		/* pass 2: the lightmap, depth EQUAL, src x dst, the fog white */
+		chunk->lightmap_switch = (unsigned short)(w - start);
+		jump = w;
+		w += 2;
+		w = emit_address(w, GE_CALL, level.block + material->lightmap_slot_at);
+		*w++ = GE_CMD(GE_TEX_FUNC, (GE_TCC_RGB << 8) | GE_TFX_REPLACE);
+		*w++ = GE_CMD(GE_TEX_WRAP, (GE_CLAMP << 8) | GE_CLAMP);
+		*w++ = GE_CMD(GE_TEX_SCALE_U, ge_float(32768.0f / 32767.0f));
+		*w++ = GE_CMD(GE_TEX_SCALE_V, ge_float(32768.0f / 32767.0f));
+		*w++ = GE_CMD(GE_DEPTH_FUNC, GE_EQUAL);
+		*w++ = GE_CMD(GE_DEPTH_MASK, 1);
+		*w++ = GE_CMD(GE_FOG_COLOR, 0xffffff);
+		*w++ = GE_CMD(GE_BLEND_FUNC, GE_DST_COLOR | (GE_FIX << 4) | (GE_ADD << 8));
+		*w++ = GE_CMD(GE_BLEND_FIX_A, 0);
+		*w++ = GE_CMD(GE_BLEND_FIX_B, 0);
+		*w++ = GE_CMD(GE_BLEND, 1);
+		w = emit_address(w, GE_IADDR, indices);
+		w = emit_address(w, GE_VADDR, level.block + material->lightmap_at);
+		w = emit_prims(w, chunk->index_count);
+		*w++ = GE_CMD(GE_BLEND, 0);
+		w = emit_address(w, GE_CALL, level.fog_slot);
+		*w++ = GE_CMD(GE_DEPTH_MASK, 0);
+		*w++ = GE_CMD(GE_DEPTH_FUNC, GE_GEQUAL);
+		/* off until the level pass binds the page (TODO d1-pass): the old
+		 * path skips pass 2 when psp_tex_bind_lightmap fails */
+		emit_address(jump, GE_JUMP, w);
+	}
+	*w++ = GE_CMD(GE_TEX_SCALE_U, ge_float(1.0f));
+	*w++ = GE_CMD(GE_TEX_SCALE_V, ge_float(1.0f));
+	*w++ = GE_CMD(GE_TEXTURE, 0);
+	*w++ = GE_CMD(GE_CULL, 0);
+	*w++ = GE_CMD(GE_RET, 0);
+	return (unsigned int)(w - start);
 }
 
 /* the draw state psp_fixups.py's lightmap draw works out for a material's
@@ -359,7 +591,9 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 	struct structure_lightmap *lightmap;
 	struct structure_material *material, **material_of = NULL;
 	long lightmap_index, material_index, k, materials = 0, pooled = 0, wide = 0, unpacked = 0, most = 0, sorted = 1;
-	unsigned int stride = psp_geo_level_stride(), bytes, at, vertex_bytes = 0, record_bytes;
+	unsigned int stride = psp_geo_level_stride(), bytes, at, vertex_bytes = 0, record_bytes, list_room = 0;
+	unsigned int *keys = NULL, cull, front;
+	long key_count = 0, slots = 0, listed = 0;
 	float *scratch = NULL;
 	unsigned char *bits = NULL;
 	struct drawbox_walk walk;
@@ -375,13 +609,41 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 	materials = k; /* every material's record, by its place in the lightmaps' order */
 	material_of = materials > 0 ? (struct structure_material **)malloc(materials * sizeof(*material_of)) : NULL;
 	bits = (unsigned char *)malloc(bsp->surfaces.count / 8 + 1);
-	if ((materials > 0 && !material_of) || !bits)
+	keys = materials > 0 ? (unsigned int *)malloc(materials * 4 * sizeof(*keys)) : NULL;
+	if ((materials > 0 && (!material_of || !keys)) || !bits)
 	{
 		platform_log("drawbox level: bsp %d: no memory for the walk", (int)bsp_index);
 		free(material_of);
 		free(bits);
+		free(keys);
 		return;
 	}
+	/* the bind slots' room: the distinct (key, kind) pairs, as material_state
+	 * works them out again below */
+	FOR_EACH_MATERIAL(bsp, k, material)
+	{
+		struct drawbox_material state;
+		unsigned int pair[4];
+		long p, q;
+
+		material_state(bsp, lightmap, material, material_address(material, &lit) && lit, &state);
+		pair[0] = state.base_key; pair[1] = 0;
+		pair[2] = state.lightmap_key; pair[3] = DRAWBOX_SLOT_LIGHTMAP;
+		for (p = 0; p < 2; p++)
+		{
+			for (q = 0; q < key_count; q++)
+				if (keys[2 * q] == pair[2 * p] && keys[2 * q + 1] == pair[2 * p + 1])
+					break;
+			if (q == key_count)
+			{
+				keys[2 * key_count] = pair[2 * p];
+				keys[2 * key_count + 1] = pair[2 * p + 1];
+				key_count++;
+			}
+		}
+	}
+	free(keys);
+	slots = key_count;
 	if (material_of)
 		memset(material_of, 0, materials * sizeof(*material_of));
 	FOR_EACH_MATERIAL(bsp, k, material)
@@ -400,8 +662,12 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 		memset(&walk, 0, sizeof(walk));
 	record_bytes = DRAWBOX_ALIGN(materials * sizeof(struct drawbox_material)) +
 		DRAWBOX_ALIGN(bsp->clusters.count * sizeof(struct drawbox_cluster)) +
-		DRAWBOX_ALIGN(walk.chunks * sizeof(struct drawbox_chunk)) + materials * DRAWBOX_MATRIX_WORDS * 4;
-	bytes = record_bytes + DRAWBOX_ALIGN(walk.indices * sizeof(unsigned short));
+		DRAWBOX_ALIGN(walk.chunks * sizeof(struct drawbox_chunk)) + materials * DRAWBOX_MATRIX_WORDS * 4 +
+		DRAWBOX_ALIGN(slots * 2 * 4) + slots * DRAWBOX_SLOT_WORDS * 4 + DRAWBOX_FOG_SLOT_WORDS * 4;
+	/* the lists' room: list_words_most a chunk, its PRIMs summed over the
+	 * chunks at most a chunk each more than the runs' whole */
+	list_room = (unsigned int)walk.chunks * (LIST_FIXED_WORDS + 2) + 2 * (walk.indices / GE_PRIM_MOST);
+	bytes = record_bytes + DRAWBOX_ALIGN(walk.indices * sizeof(unsigned short)) + DRAWBOX_ALIGN(list_room * 4);
 	FOR_EACH_MATERIAL(bsp, k, material)
 		if (material_address(material, &lit))
 		{
@@ -437,6 +703,18 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 	at += DRAWBOX_ALIGN(walk.indices * sizeof(unsigned short));
 	level.matrices = (unsigned int *)(level.block + at);
 	at += materials * DRAWBOX_MATRIX_WORDS * 4;
+	level.slot_keys = (unsigned int *)(level.block + at);
+	at += DRAWBOX_ALIGN(slots * 2 * 4);
+	level.slots = (unsigned int *)(level.block + at);
+	level.slot_room = slots;
+	at += slots * DRAWBOX_SLOT_WORDS * 4;
+	level.fog_slot = (unsigned int *)(level.block + at);
+	level.fog_slot[0] = GE_CMD(GE_RET, 0);
+	level.fog_slot[1] = level.fog_slot[2] = level.fog_slot[3] = 0;
+	at += DRAWBOX_FOG_SLOT_WORDS * 4;
+	level.lists = (unsigned int *)(level.block + at);
+	level.list_room = list_room;
+	at += DRAWBOX_ALIGN(list_room * 4);
 	FOR_EACH_MATERIAL(bsp, k, material)
 	{
 		struct drawbox_material *pool = &level.materials[k];
@@ -452,6 +730,8 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 		pool->base_at = pool->lightmap_at = DRAWBOX_NONE;
 		pool->matrix_at = (unsigned int)((char *)(level.matrices + DRAWBOX_MATRIX_WORDS * k) - level.block);
 		material_state(bsp, lightmap, material, address && lit, pool);
+		pool->base_slot_at = slot_at(pool->base_key, 0);
+		pool->lightmap_slot_at = slot_at(pool->lightmap_key, DRAWBOX_SLOT_LIGHTMAP);
 		if (!address)
 		{
 			unpacked++;
@@ -521,9 +801,36 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 		/* origin 0 until d1-origin holds one and calls this on a hop */
 		drawbox_level_matrices(zero);
 	}
-	platform_log("drawbox level: bsp %d: %ld clusters, %ld chunks (%ld opaque/%ld fog/%ld see-through), %ld materials "
-		"(%ld pooled, %ld too wide, %ld not in the pack), %u KB vertices, %u KB indices, %u KB records, %u KB block; sorted %ld",
-		(int)bsp_index, level.cluster_count, level.chunk_count, walk.passes[DRAWBOX_PASS_OPAQUE],
-		walk.passes[DRAWBOX_PASS_FOG_PLANE], walk.passes[DRAWBOX_PASS_SEE_THROUGH], materials, pooled, wide, unpacked,
-		vertex_bytes / 1024, level.index_count * 2 / 1024, record_bytes / 1024, level.bytes / 1024, sorted);
+	/* the lists after the matrices and slots they CALL. Cull as the old
+	 * level draw's (psp_ge.c's level_cull: "nocull" off, "cullflip" the
+	 * other face, else LEVEL_FRONT, GU_CW) */
+	cull = psp_keep("nocull") ? 0 : 1;
+	front = cull && psp_keep("cullflip") ? 1 : 0;
+	for (k = 0; k < level.chunk_count; k++)
+	{
+		struct drawbox_chunk *chunk = &level.chunks[k];
+		unsigned int words = 0;
+
+		chunk->list_at = DRAWBOX_NONE;
+		if (level.list_words + list_words_most(chunk->index_count) <= level.list_room)
+			words = bake_list(chunk, level.lists + level.list_words, cull, front);
+		if (words == 0)
+			continue;
+		chunk->list_at = (unsigned int)((char *)(level.lists + level.list_words) - level.block);
+		chunk->list_words = (unsigned short)words;
+		level.list_words += words;
+		listed++;
+	}
+	sceKernelDcacheWritebackRange(level.block, level.bytes);
+	{
+		struct mallinfo heap = mallinfo();
+
+		platform_log("drawbox level: bsp %d: %ld clusters, %ld chunks (%ld opaque/%ld fog/%ld see-through, %ld listed), "
+			"%ld materials (%ld pooled, %ld too wide, %ld not in the pack), %ld bind slots, %u KB vertices, %u KB indices, "
+			"%u KB lists, %u KB records, %u KB block; sorted %ld; heap free after %d KB inside, %u KB largest outside",
+			(int)bsp_index, level.cluster_count, level.chunk_count, walk.passes[DRAWBOX_PASS_OPAQUE],
+			walk.passes[DRAWBOX_PASS_FOG_PLANE], walk.passes[DRAWBOX_PASS_SEE_THROUGH], listed, materials, pooled, wide,
+			unpacked, level.slot_count, vertex_bytes / 1024, level.index_count * 2 / 1024, level.list_words * 4 / 1024,
+			record_bytes / 1024, level.bytes / 1024, sorted, heap.fordblks / 1024, sceKernelMaxFreeMemSize() / 1024);
+	}
 }
