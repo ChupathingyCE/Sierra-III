@@ -836,17 +836,19 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 	}
 	sceKernelDcacheWritebackRange(level.block, level.bytes);
 	{
-		struct mallinfo heap = mallinfo();
+		/* the port's <malloc.h> has no struct mallinfo (build 3 of sierra-batch 47930004046 failed on it);
+		psp_libc.c's room helper reads it there, as psp_ge.c's heap figure does */
+		extern unsigned long psp_heap_room_kb(void);
 
 		platform_log("drawbox level: bsp %d: %ld clusters, %ld chunks (%ld opaque/%ld fog/%ld see-through, %ld listed), "
 			"%ld materials (%ld pooled, %ld too wide, %ld not in the pack), %ld bind slots, %u KB vertices, %u KB indices, "
 			"%u KB lists, %u KB records, %u KB block; list words %u (r1 light block %u, r2 switch %u pass %u, "
-			"r3 slot calls %u; slot words %lu, fog slot %u); sorted %ld; heap free after %d KB inside, %u KB largest outside",
+			"r3 slot calls %u; slot words %lu, fog slot %u); sorted %ld; heap room after %lu KB inside, %u KB largest outside",
 			(int)bsp_index, level.cluster_count, level.chunk_count, walk.passes[DRAWBOX_PASS_OPAQUE],
 			walk.passes[DRAWBOX_PASS_FOG_PLANE], walk.passes[DRAWBOX_PASS_SEE_THROUGH], listed, materials, pooled, wide,
 			unpacked, level.slot_count, vertex_bytes / 1024, level.index_count * 2 / 1024, level.list_words * 4 / 1024,
 			record_bytes / 1024, level.bytes / 1024, level.list_words, list_parts.r1, list_parts.r2_switch,
 			list_parts.r2_pass, list_parts.r3_calls, (unsigned long)level.slot_count * DRAWBOX_SLOT_WORDS,
-			(unsigned int)DRAWBOX_FOG_SLOT_WORDS, sorted, heap.fordblks / 1024, sceKernelMaxFreeMemSize() / 1024);
+			(unsigned int)DRAWBOX_FOG_SLOT_WORDS, sorted, psp_heap_room_kb(), sceKernelMaxFreeMemSize() / 1024);
 	}
 }
