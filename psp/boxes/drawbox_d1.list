@@ -1,5 +1,5 @@
 # D1's level-side subset of psp/boxes/drawbox.upstream (spec docs/rewrite/draw_box_spec_v0.md section 5, lab; lab briefs/d1_level.md, tasks d1-list, d1-list2; builder2, builder, 2026-12-04; the lead's D1-list ruling, lab decisions.md 2026-12-04 21:1x)
-# deleted: 31 functions, 37024 B (the first block's rows; 24 carry drawbox.upstream's bytes, 7 are '-' and not summed); emptied: 2 (third block, not summed); bytes are drawbox.upstream's (sierra-build 46171928448, Sierra-III 9b73a794, engine 2e5eac00) [M]
+# deleted: 31 functions, 38288 B (the first block's rows; 27 carry drawbox.upstream's bytes, 4 are '-' and not summed; d1-upstream gave carve_let_go_copies, carve_report and carve_grow their bytes); emptied: 2 (third block, not summed); bytes are drawbox.upstream's (sierra-build 46171928448, Sierra-III 9b73a794, engine 2e5eac00) [M]
 # left out as 'stays' 13 rows, 36668 B (second block); of them 11972 B are the five structure_render build rows and 23112 B frame_end_show, whose level parts do go
 # method [D]: call sites read from source at Sierra-III f2565eb6 (psp/src, psp_fixups.py) and engine 2e5eac00 (lab toolbox/callsites.py; lab toolbox/d1listcheck.py checks this file); a call through a pointer or macro isn't seen [U]. Every caller of a deleted row is deleted, emptied, or in the fourth block with the line PSP_DRAWBOX compiles out
 # read as 'the replay's level kind', not as a staying caller: defer_replay's level cases (psp_ge.c:1764, :1770, :1800) and the engine's per-material level entries, which D1's level pass replaces
@@ -28,9 +28,9 @@ vm_level_forget	100	psp_ge.c	copy freeing; callers: stream_free (:183), vm_level
 room_of	120	psp_ge.c	arena; callers: copy_free (:8103), carve_holds (:8732-8734), carve_frame_grow (:9023), arena_migrate_piece (:8255), stream_room_frame_end (:10111), gr_place (:8403)
 carve_holds	144	psp_ge.c	level carve, copy side; callers: carve_let_go_copies (:8747), carve_report (:9063), level_copy_follow (:9850)
 carve_release	196	psp_ge.c	level carve; callers: carve_frame_end (:8780), carve_close (:8871), carve_share_frame_end (:8966), carve_frame_grow (:9047)
-carve_let_go_copies	-	psp_ge.c	level carve; linked (168 B, 46171928448 halo.nm.txt [M]), missing from drawbox.upstream: its head carries __attribute__((cold)), which lab toolbox/drawreach.py's definition regex doesn't match [D]. Callers: carve_frame_end (:8769), psp_ge_level_carve (:8800), carve_release (:8855)
-carve_report	-	psp_ge.c	level carve; linked (444 B [M]), missing from drawbox.upstream for the same reason (cold head). Callers: stream_room_frame_end (:10188), frame_end_show (:27151)
-carve_grow	-	psp_ge.c	level carve; linked (648 B [M]), missing from drawbox.upstream for the same reason (cold head). Callers: psp_ge_level_carve (:8835), carve_frame_grow (:9036)
+carve_let_go_copies	168	psp_ge.c	level carve; its cold head kept it out of drawbox.upstream until d1-upstream's rerun. Callers: carve_frame_end (:8769), psp_ge_level_carve (:8800), carve_release (:8855)
+carve_report	448	psp_ge.c	level carve; d1-list read 444 B, drawbox.upstream's reach row reads 448 [M]; in drawbox.upstream since d1-upstream (cold head). Callers: stream_room_frame_end (:10188), frame_end_show (:27151)
+carve_grow	648	psp_ge.c	level carve; in drawbox.upstream since d1-upstream (cold head). Callers: psp_ge_level_carve (:8835), carve_frame_grow (:9036)
 carve_close	-	psp_ge.c	level carve; inlined (no symbol in 46171928448 [M]). Callers: psp_ge_forget_map (:17538)
 carve_frame_end	-	psp_ge.c	level carve; inlined (no symbol [M]). Callers: arena_frame_end (:9089)
 carve_frame_grow	-	psp_ge.c	level carve; inlined (no symbol [M]). Callers: arena_frame_end (:9127)
