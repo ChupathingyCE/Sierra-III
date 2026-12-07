@@ -415,10 +415,51 @@ int psp_pad_replay_ended(void)
 	return pad_mode == 2 && pad_in_ended;
 }
 
+/* "onetick" under a replay (measure item 2's bench, m-onetick (a)): each
+recorded frame is held over its recorded step's worth of one-tick frames
+(1/15 s: two), its menu state and blobs reused, not taken again, so the game
+runs the recording's ticks with its inputs, one tick a frame. psp_pad.c sees
+no game headers: the game's TICKS_PER_SECOND (30) and its local players' most
+(4) are copied here */
+#define PAD_TICKS_PER_SECOND 30
+#define PAD_LOCAL_PLAYERS 4
+static int pad_onetick = -1;
+static int pad_hold = 0, pad_held = 0;
+static unsigned char pad_last_blob[PAD_LOCAL_PLAYERS][PAD_BLOB_BYTES];
+static unsigned char pad_last_had[PAD_LOCAL_PLAYERS];
+
 /* main.c, each frame: the frame's time step, recorded or replayed */
 float psp_pad_seconds(float seconds)
 {
 	pad_map_check();
+	if (pad_mode == 2 && pad_onetick < 0)
+	{
+		pad_onetick = psp_keep("onetick");
+		if (pad_onetick)
+			platform_log("pad: onetick holds recorded frames");
+	}
+	if (pad_mode == 2 && pad_onetick)
+	{
+		float recorded;
+
+		pad_held = 0;
+		if (pad_in_ended)
+			pad_hold = 0;
+		else if (pad_hold > 0)
+		{
+			pad_hold--;
+			pad_held = 1;
+			return 1.0f / PAD_TICKS_PER_SECOND;
+		}
+		if (pad_take(PAD_FRAME, &recorded, sizeof(recorded)))
+		{
+			pad_hold = (int)(recorded * PAD_TICKS_PER_SECOND + 0.5f) - 1;
+			if (pad_hold < 0)
+				pad_hold = 0;
+			return 1.0f / PAD_TICKS_PER_SECOND;
+		}
+		return seconds;
+	}
 	if (pad_mode == 1)
 	{
 		pad_put(PAD_FRAME, &seconds, sizeof(seconds));
@@ -490,6 +531,8 @@ int psp_pad_menu(int state)
 	}
 	if (pad_mode != 2 || pad_in_ended || !pad_in)
 		return -1;
+	if (pad_held)
+		return pad_menu_state;
 	pad_window(2);
 	if (pad_in_at + 2 <= pad_in_base + pad_in_fill && pad_in[pad_in_at - pad_in_base] == PAD_MENU)
 	{
@@ -516,9 +559,26 @@ void psp_pad_blob(int local_player_index, void *blob, int bytes)
 		pad_put(PAD_BLOB, record, sizeof(record));
 		pad_blobs++;
 	}
+	else if (pad_held)
+	{
+		/* onetick, a held frame: the player's last replayed blob again */
+		if (local_player_index >= 0 && local_player_index < PAD_LOCAL_PLAYERS && pad_last_had[local_player_index])
+		{
+			memcpy(blob, pad_last_blob[local_player_index], PAD_BLOB_BYTES);
+#ifdef PSP_PADPATH
+			if (local_player_index == 0)
+				path_steer(blob);
+#endif
+		}
+	}
 	else if (pad_take(PAD_BLOB, record, sizeof(record)) && record[0] == (unsigned char)local_player_index)
 	{
 		memcpy(blob, record + 1, PAD_BLOB_BYTES);
+		if (pad_onetick > 0 && local_player_index >= 0 && local_player_index < PAD_LOCAL_PLAYERS)
+		{
+			memcpy(pad_last_blob[local_player_index], record + 1, PAD_BLOB_BYTES);
+			pad_last_had[local_player_index] = 1;
+		}
 #ifdef PSP_PADPATH
 		if (local_player_index == 0)
 			path_steer(blob);
