@@ -12775,11 +12775,20 @@ FIXES_112["source/main/main.c#fixedticks"] = [
 	{
 		extern int psp_keep(const char *name);
 		static int fixed = -1;
+		/* "onetick" (measure item 2's bench): one tick a frame whatever the
+		frame takes; wins over fixedticks when both are set */
+		static int onetick = -1;
 
 		if (fixed < 0)
 			fixed = psp_keep("fixedticks");
-		if (fixed && main_globals.connection == _game_connection_local && !main_globals.movie)
-			seconds_elapsed = 0.06666667014360428f;
+		if (onetick < 0)
+			onetick = psp_keep("onetick");
+		if (main_globals.connection == _game_connection_local && !main_globals.movie) {
+			if (onetick)
+				seconds_elapsed = 1.0f / TICKS_PER_SECOND;
+			else if (fixed)
+				seconds_elapsed = 0.06666667014360428f;
+		}
 	}
 	{
 		/* the pad recorder (psp_pad.c): the frame's time step recorded, or
