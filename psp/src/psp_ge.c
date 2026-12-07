@@ -50,6 +50,9 @@ VRAM (16-bit color, 512 pixels a row); the on-screen log lives above them
 #include "psp_me.h" /* build 118: psp_on_me, PSP_ME_WORK, the submit/finish jobs */
 #include "psp_lanetrace.h"
 #include "psp_sleep.h" /* B41: the quiet points and the waits the stall reporter watches */
+#ifdef PSP_DRAWBOX
+#include "drawbox_level.h" /* the draw box's level unit: the origin hop */
+#endif
 
 void platform_log(const char *format, ...);
 /* build 112: the GE layer logs through ge_log (defined with the deferral's
@@ -5225,7 +5228,10 @@ whole, and the remainder in the view is a fraction of a unit, which its
 the view a pure turn, as before */
 static float ge_eye[3], ge_eye_camera[3];
 static int level_exact = -1;
-#ifdef PSP_DRAWLIST
+/* PSP_DRAWBOX (the draw box spec §4): the same hold, always on, cell 8, no
+keep word; the draw box's level pass draws relative to the held origin and
+rewrites its material matrix table only on a hop (drawbox_level.h) */
+#if defined(PSP_DRAWLIST) || defined(PSP_DRAWBOX)
 /* The draw list box's first slice (docs/box_draw_list.md §10.3): an
 unchanged instance can draw its last words again only if the origin they
 are relative to stayed put, and ge_eye above follows the eye every frame. So
@@ -6732,12 +6738,17 @@ static void window_begin_list(const float *position, const float *forward, const
 		/* from level_origin, the level's translation (its origin less
 		ge_eye) is the rounded part itself, whole in the GE's words however
 		near the world's origin the eye is */
-#ifdef PSP_DRAWLIST
+#if defined(PSP_DRAWLIST) || defined(PSP_DRAWBOX)
 		if (origin_held < 0)
 		{
+#ifdef PSP_DRAWBOX
+			origin_held = 1;
+			origin_held_cell = 8.0f;
+#else
 			origin_held = psp_keep("drawlist") != 0;
 			origin_held_cell = psp_keep("drawlistcell2") ? 2.0f : psp_keep("drawlistcell4") ? 4.0f :
 				psp_keep("drawlistcell16") ? 16.0f : 8.0f;
+#endif
 		}
 		for (k = 0; k < 3; k++)
 			origin_follow[k] = !level_exact ? position[k] :
@@ -6755,6 +6766,9 @@ static void window_begin_list(const float *position, const float *forward, const
 					origin_held_at[k] = floorf(position[k] / origin_held_cell + 0.5f) * origin_held_cell;
 				origin_held_hops += origin_held_set;
 				origin_held_set = 1;
+#ifdef PSP_DRAWBOX
+				drawbox_level_origin_hop(origin_held_at);
+#endif
 			}
 			origin_held_frames++;
 			for (k = 0; k < 3; k++)
@@ -11964,7 +11978,7 @@ as a wedge across the screen (b37's shot of a rock in the cave), so
 those models' triangles are checked one by one (psp_ge_draw_model) */
 static void use_projection(int first_person)
 {
-#ifdef PSP_DRAWLIST
+#if defined(PSP_DRAWLIST) || defined(PSP_DRAWBOX)
 	if (origin_held_now)
 	{
 		/* first person from the eye-following origin, the rest from the held
@@ -14246,7 +14260,14 @@ static void far_report(void);
 /* the 300-frame report's line (psp_geo.c) */
 void psp_ge_pcv_report(void)
 {
-#ifdef PSP_DRAWLIST
+#ifdef PSP_DRAWBOX
+	if (origin_held > 0 && origin_held_frames)
+	{
+		platform_log("GE: drawbox: the origin held on a %.0f-unit grid: origin_held_hops %lu origin_held_frames %lu drawbox_level_hops %lu",
+			(double)origin_held_cell, origin_held_hops, origin_held_frames, drawbox_level_hop_count());
+		origin_held_hops = origin_held_frames = 0;
+	}
+#elif defined(PSP_DRAWLIST)
 	if (origin_held > 0 && origin_held_frames)
 	{
 		platform_log("GE: drawlist: the origin held on a %.0f-unit grid, moved %lu times in %lu frames", (double)origin_held_cell,
