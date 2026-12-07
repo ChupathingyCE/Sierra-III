@@ -428,6 +428,50 @@ static int pad_hold = 0, pad_held = 0;
 static unsigned char pad_last_blob[PAD_LOCAL_PLAYERS][PAD_BLOB_BYTES];
 static unsigned char pad_last_had[PAD_LOCAL_PLAYERS];
 
+/* "padtrace" under a replay (m-onetick's tick-79 placing, foreman 2026-12-07
+16:4x): for game ticks PAD_TRACE_FIRST to PAD_TRACE_LAST, a line for each
+frame's step (psp_pad_seconds) and each local blob handed the game
+(psp_pad_blob: taken from the recording, or held again under onetick), in
+hex, so fixedticks and onetick runs show which blob field acts differently.
+Log only: nothing it reads or writes reaches the game */
+#define PAD_TRACE_FIRST 60
+#define PAD_TRACE_LAST 90
+static int pad_trace = -1;
+
+static long pad_trace_tick(void)
+{
+	extern long psp_game_time_peek(void);
+	long tick;
+
+	if (pad_mode != 2)
+		return -1;
+	if (pad_trace < 0)
+		pad_trace = psp_keep("padtrace");
+	if (!pad_trace)
+		return -1;
+	tick = psp_game_time_peek();
+	return tick >= PAD_TRACE_FIRST && tick <= PAD_TRACE_LAST ? tick : -1;
+}
+
+static void pad_trace_blob(long tick, int local_player_index, const unsigned char *blob, const char *how)
+{
+	char hex[2 * PAD_BLOB_BYTES + 1];
+	int i;
+
+	for (i = 0; i < PAD_BLOB_BYTES; i++)
+		snprintf(hex + 2 * i, 3, "%02x", blob[i]);
+	platform_log("pad: trace tick %ld blob %d %s %s", tick, local_player_index, how, hex);
+}
+
+static float pad_trace_step(float step)
+{
+	long tick = pad_trace_tick();
+
+	if (tick >= 0)
+		platform_log("pad: trace tick %ld step %.6f held %d hold %d", tick, step, pad_held, pad_hold);
+	return step;
+}
+
 /* main.c, each frame: the frame's time step, recorded or replayed */
 float psp_pad_seconds(float seconds)
 {
@@ -449,14 +493,14 @@ float psp_pad_seconds(float seconds)
 		{
 			pad_hold--;
 			pad_held = 1;
-			return 1.0f / PAD_TICKS_PER_SECOND;
+			return pad_trace_step(1.0f / PAD_TICKS_PER_SECOND);
 		}
 		if (pad_take(PAD_FRAME, &recorded, sizeof(recorded)))
 		{
 			pad_hold = (int)(recorded * PAD_TICKS_PER_SECOND + 0.5f) - 1;
 			if (pad_hold < 0)
 				pad_hold = 0;
-			return 1.0f / PAD_TICKS_PER_SECOND;
+			return pad_trace_step(1.0f / PAD_TICKS_PER_SECOND);
 		}
 		return seconds;
 	}
@@ -473,7 +517,7 @@ float psp_pad_seconds(float seconds)
 		float recorded;
 
 		if (pad_take(PAD_FRAME, &recorded, sizeof(recorded)))
-			return recorded;
+			return pad_trace_step(recorded);
 	}
 	return seconds;
 }
@@ -549,9 +593,11 @@ on, recorded or replaced by the recording's */
 void psp_pad_blob(int local_player_index, void *blob, int bytes)
 {
 	unsigned char record[1 + PAD_BLOB_BYTES];
+	long trace_tick;
 
 	if (pad_mode <= 0 || bytes != PAD_BLOB_BYTES)
 		return;
+	trace_tick = pad_trace_tick();
 	if (pad_mode == 1)
 	{
 		record[0] = (unsigned char)local_player_index;
@@ -565,6 +611,8 @@ void psp_pad_blob(int local_player_index, void *blob, int bytes)
 		if (local_player_index >= 0 && local_player_index < PAD_LOCAL_PLAYERS && pad_last_had[local_player_index])
 		{
 			memcpy(blob, pad_last_blob[local_player_index], PAD_BLOB_BYTES);
+			if (trace_tick >= 0)
+				pad_trace_blob(trace_tick, local_player_index, blob, "held");
 #ifdef PSP_PADPATH
 			if (local_player_index == 0)
 				path_steer(blob);
@@ -579,6 +627,8 @@ void psp_pad_blob(int local_player_index, void *blob, int bytes)
 			memcpy(pad_last_blob[local_player_index], record + 1, PAD_BLOB_BYTES);
 			pad_last_had[local_player_index] = 1;
 		}
+		if (trace_tick >= 0)
+			pad_trace_blob(trace_tick, local_player_index, blob, "taken");
 #ifdef PSP_PADPATH
 		if (local_player_index == 0)
 			path_steer(blob);
