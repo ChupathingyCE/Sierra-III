@@ -7529,6 +7529,66 @@ static void compact_end(void)
 	sceGuTexScale(pass_scale_u, pass_scale_v);
 }
 
+/* d1-bake: compact_build's fit and encode, written once and split from its
+alloc, so LEVEL's bake (drawbox_level.c, PSP_DRAWBOX) encodes into its own
+blocks without a second copy of the encode. compact_build expands them with
+the very tokens it had before the split (stream->...), so a build without
+PSP_DRAWBOX compiles to the same code. They use the caller's locals low,
+high, umax, vmax, i and axis; REFUSE runs when the material is too wide */
+#define COMPACT_FIT(LOW, HIGH, BASE, COUNT, CORIGIN, UVSCALE, REFUSE) \
+	for (axis = 0; axis < 3; axis++) \
+	{ \
+		low[axis] = LOW[axis]; \
+		high[axis] = HIGH[axis]; \
+		CORIGIN[axis] = floorf((low[axis] + high[axis]) * 0.5f / COMPACT_STEP + 0.5f) * COMPACT_STEP; \
+		if (high[axis] - CORIGIN[axis] > 32760.0f * COMPACT_STEP || \
+			CORIGIN[axis] - low[axis] > 32760.0f * COMPACT_STEP) \
+		{ \
+			REFUSE \
+		} \
+	} \
+	for (i = 0; i < COUNT; i++) \
+	{ \
+		if (fabsf(BASE[i].u) > umax) umax = fabsf(BASE[i].u); \
+		if (fabsf(BASE[i].v) > vmax) vmax = fabsf(BASE[i].v); \
+	} \
+	UVSCALE[0] = umax * (32768.0f / 32767.0f); \
+	UVSCALE[1] = vmax * (32768.0f / 32767.0f);
+/* snaps the float copies (BASE, LIGHTMAP's positions) to the lattice and
+writes the 16-bit copies CBASE, CLIGHTMAP (NULL with no lightmap) */
+#define COMPACT_ENCODE(BASE, LIGHTMAP, COUNT, ORIGIN, CORIGIN, UVSCALE, CBASE, CLIGHTMAP) \
+	for (i = 0; i < COUNT; i++) \
+	{ \
+		struct ge_vertex *b = &BASE[i]; \
+		struct compact_vertex *c = &CBASE[i]; \
+		float *p = &b->x; \
+		short q[3]; \
+ \
+		for (axis = 0; axis < 3; axis++) \
+		{ \
+			q[axis] = (short)floorf((p[axis] + ORIGIN[axis] - CORIGIN[axis]) / COMPACT_STEP + 0.5f); \
+			/* the float copy on the lattice point itself (exact in floats) */ \
+			p[axis] = CORIGIN[axis] + (float)q[axis] * COMPACT_STEP - ORIGIN[axis]; \
+		} \
+		c->x = q[0]; c->y = q[1]; c->z = q[2]; \
+		c->u = (short)floorf(b->u / UVSCALE[0] * 32768.0f + 0.5f); \
+		c->v = (short)floorf(b->v / UVSCALE[1] * 32768.0f + 0.5f); \
+		if (LIGHTMAP) \
+		{ \
+			struct ge_vertex *l = &LIGHTMAP[i]; \
+			struct compact_vertex *cl = &CLIGHTMAP[i]; \
+			float lu = l->u < 0.0f ? 0.0f : l->u > 1.0f ? 1.0f : l->u, lv = l->v < 0.0f ? 0.0f : l->v > 1.0f ? 1.0f : l->v; \
+ \
+			l->x = b->x; l->y = b->y; l->z = b->z; \
+			cl->x = q[0]; cl->y = q[1]; cl->z = q[2]; \
+			cl->u = (short)floorf(lu * 32767.0f + 0.5f); \
+			cl->v = (short)floorf(lv * 32767.0f + 0.5f); \
+		} \
+	} \
+	ge_writeback(CBASE, COUNT * sizeof(struct compact_vertex)); \
+	if (CLIGHTMAP) \
+		ge_writeback(CLIGHTMAP, COUNT * sizeof(struct compact_vertex));
+
 /* builds a stream's 16-bit copies, snapping its float copies to the lattice;
 0 when the material is too wide for the lattice (it stays in floats) */
 static int compact_build(struct level_stream *stream)
@@ -7536,25 +7596,8 @@ static int compact_build(struct level_stream *stream)
 	float low[3], high[3], umax = 1e-6f, vmax = 1e-6f;
 	int i, axis;
 
-	for (axis = 0; axis < 3; axis++)
-	{
-		low[axis] = stream->low[axis];
-		high[axis] = stream->high[axis];
-		stream->compact_origin[axis] = floorf((low[axis] + high[axis]) * 0.5f / COMPACT_STEP + 0.5f) * COMPACT_STEP;
-		if (high[axis] - stream->compact_origin[axis] > 32760.0f * COMPACT_STEP ||
-			stream->compact_origin[axis] - low[axis] > 32760.0f * COMPACT_STEP)
-		{
-			compact_refused++;
-			return 0;
-		}
-	}
-	for (i = 0; i < stream->count; i++)
-	{
-		if (fabsf(stream->base[i].u) > umax) umax = fabsf(stream->base[i].u);
-		if (fabsf(stream->base[i].v) > vmax) vmax = fabsf(stream->base[i].v);
-	}
-	stream->compact_uv_scale[0] = umax * (32768.0f / 32767.0f);
-	stream->compact_uv_scale[1] = vmax * (32768.0f / 32767.0f);
+	COMPACT_FIT(stream->low, stream->high, stream->base, stream->count, stream->compact_origin, stream->compact_uv_scale,
+		compact_refused++; return 0;)
 	/* build 111: in the copies' arena (16-byte aligned, as memalign gave) */
 	stream->compact_base = copy_alloc(stream->count * sizeof(struct compact_vertex), (void **)&stream->compact_base);
 	stream->compact_lightmap = stream->lightmap ?
@@ -7567,40 +7610,41 @@ static int compact_build(struct level_stream *stream)
 		compact_refused++;
 		return 0;
 	}
-	for (i = 0; i < stream->count; i++)
-	{
-		struct ge_vertex *b = &stream->base[i];
-		struct compact_vertex *c = &stream->compact_base[i];
-		float *p = &b->x;
-		short q[3];
-
-		for (axis = 0; axis < 3; axis++)
-		{
-			q[axis] = (short)floorf((p[axis] + stream->origin[axis] - stream->compact_origin[axis]) / COMPACT_STEP + 0.5f);
-			/* the float copy on the lattice point itself (exact in floats) */
-			p[axis] = stream->compact_origin[axis] + (float)q[axis] * COMPACT_STEP - stream->origin[axis];
-		}
-		c->x = q[0]; c->y = q[1]; c->z = q[2];
-		c->u = (short)floorf(b->u / stream->compact_uv_scale[0] * 32768.0f + 0.5f);
-		c->v = (short)floorf(b->v / stream->compact_uv_scale[1] * 32768.0f + 0.5f);
-		if (stream->lightmap)
-		{
-			struct ge_vertex *l = &stream->lightmap[i];
-			struct compact_vertex *cl = &stream->compact_lightmap[i];
-			float lu = l->u < 0.0f ? 0.0f : l->u > 1.0f ? 1.0f : l->u, lv = l->v < 0.0f ? 0.0f : l->v > 1.0f ? 1.0f : l->v;
-
-			l->x = b->x; l->y = b->y; l->z = b->z;
-			cl->x = q[0]; cl->y = q[1]; cl->z = q[2];
-			cl->u = (short)floorf(lu * 32767.0f + 0.5f);
-			cl->v = (short)floorf(lv * 32767.0f + 0.5f);
-		}
-	}
-	ge_writeback(stream->compact_base, stream->count * sizeof(struct compact_vertex));
-	if (stream->compact_lightmap)
-		ge_writeback(stream->compact_lightmap, stream->count * sizeof(struct compact_vertex));
+	COMPACT_ENCODE(stream->base, stream->lightmap, stream->count, stream->origin, stream->compact_origin,
+		stream->compact_uv_scale, stream->compact_base, stream->compact_lightmap)
 	compact_streams++;
 	return 1;
 }
+
+#if defined(PSP_DRAWBOX)
+#include "drawbox_level.h"
+_Static_assert(sizeof(struct ge_vertex) == DRAWBOX_GE_VERTEX_BYTES, "drawbox_level.h's float vertex is psp_ge.c's");
+_Static_assert(sizeof(struct compact_vertex) == DRAWBOX_COMPACT_BYTES, "drawbox_level.h's 16-bit vertex is psp_ge.c's");
+
+/* LEVEL's side of the split: compact_build's fit, its counters left alone */
+int psp_ge_compact_fit(const float in_low[3], const float in_high[3], const float *base_uvxyz, int count,
+	float compact_origin[3], float uv_scale[2])
+{
+	float low[3], high[3], umax = 1e-6f, vmax = 1e-6f;
+	int i, axis;
+	const struct ge_vertex *base = (const struct ge_vertex *)base_uvxyz;
+
+	COMPACT_FIT(in_low, in_high, base, count, compact_origin, uv_scale, return 0;)
+	return 1;
+}
+
+/* and its encode, into blocks LEVEL allocated (count * DRAWBOX_COMPACT_BYTES
+each, 16-byte aligned) */
+void psp_ge_compact_encode(float *base_uvxyz, float *lightmap_uvxyz, int count, const float origin[3],
+	const float compact_origin[3], const float uv_scale[2], short *out, short *out_lightmap)
+{
+	int i, axis;
+	struct ge_vertex *base = (struct ge_vertex *)base_uvxyz, *lightmap = (struct ge_vertex *)lightmap_uvxyz;
+	struct compact_vertex *cbase = (struct compact_vertex *)out, *clightmap = (struct compact_vertex *)out_lightmap;
+
+	COMPACT_ENCODE(base, lightmap, count, origin, compact_origin, uv_scale, cbase, clightmap)
+}
+#endif
 static struct level_stream level_streams[LEVEL_STREAMS];
 static unsigned long stream_bytes = 0;
 static unsigned long streams_let_go = 0;

@@ -1,0 +1,24 @@
+/* The draw box's level unit's interface (PSP_DRAWBOX=1 only): LEVEL, the
+ * level's vertices, indices and GE lists baked at BSP load (the lab's
+ * briefs/d1_cut.md). psp_ge.c and drawbox_level.c include it. */
+#ifndef DRAWBOX_LEVEL_H
+#define DRAWBOX_LEVEL_H
+
+/* psp_ge.c's vertex forms: struct ge_vertex (u, v, x, y, z floats) and
+ * struct compact_vertex (u, v, x, y, z shorts, build 87's lattice); psp_ge.c
+ * checks both sizes */
+#define DRAWBOX_GE_VERTEX_BYTES 20
+#define DRAWBOX_COMPACT_BYTES 10
+
+/* compact_build's fit and encode (psp_ge.c, COMPACT_FIT and COMPACT_ENCODE),
+ * split from its alloc for LEVEL's own blocks. fit: the lattice origin and
+ * texture scale from the bounds and vertices; 0 when wider than the lattice
+ * reaches (the material stays in floats). encode: snaps the float vertices'
+ * positions (and the lightmap's, which may be NULL) to the lattice and writes
+ * the 16-bit vertices; out and out_lightmap hold count * DRAWBOX_COMPACT_BYTES */
+int psp_ge_compact_fit(const float low[3], const float high[3], const float *base_uvxyz, int count,
+	float compact_origin[3], float uv_scale[2]);
+void psp_ge_compact_encode(float *base_uvxyz, float *lightmap_uvxyz, int count, const float origin[3],
+	const float compact_origin[3], const float uv_scale[2], short *out, short *out_lightmap);
+
+#endif
