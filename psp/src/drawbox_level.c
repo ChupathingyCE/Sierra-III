@@ -451,10 +451,21 @@ void drawbox_level_free(void)
 {
 	/* bakesteps: each free, from the bake or an engine unload site (d1bake-boot
 	 * 47943475588 stopped before the bake's stage line) */
-	if (psp_keep("bakesteps"))
-		platform_log("bakesteps: free, allocated %08x", (unsigned int)level.allocated);
-	free(level.allocated);
+	/* d1bake-boot 47946285207: both builds stopped after the free line with
+	 * allocated 0 and no freed line; each step now logs its end, and the keep
+	 * word freeguard skips free when there is nothing to free */
+	int steps = psp_keep("bakesteps");
+
+	if (steps)
+		platform_log("bakesteps: free, allocated %08x, level at %08x, %u bytes", (unsigned int)level.allocated,
+			(unsigned int)&level, (unsigned int)sizeof(level));
+	if (level.allocated || !psp_keep("freeguard"))
+		free(level.allocated);
+	if (steps)
+		platform_log("bakesteps: free returned");
 	memset(&level, 0, sizeof(level));
+	if (steps)
+		platform_log("bakesteps: cleared");
 	level.bsp_index = -1;
 	if (psp_keep("bakesteps"))
 		platform_log("bakesteps: freed");
