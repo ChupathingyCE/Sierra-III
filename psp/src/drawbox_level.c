@@ -56,6 +56,7 @@ int drawbox_level_compact_origin(struct drawbox_material const *material, float 
 #include "tag_files/tag_groups.h"
 
 #include <malloc.h>
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -66,6 +67,65 @@ int drawbox_level_compact_origin(struct drawbox_material const *material, float 
  * free with allocated 0 never returned; skipping it, the bake ran on to its
  * exitat), so the unit never hands free a null */
 #define DRAWBOX_FREE(p) do { if (p) free(p); } while (0)
+
+/* d1-heapB: LEVEL's normal, 2 B a vertex: the pack's 11:11:10 word unpacked
+ * (psp_ge.c's unpack_normal), put on the octahedron (|x|+|y|+|z| = 1, the
+ * lower half folded over) and x, y kept as signed bytes over 127, x low.
+ * A zero vector keeps 0, which decodes to +z */
+static unsigned short normal_encode(unsigned int word)
+{
+	float n[3], ax, ay, az, s, x, y;
+	int qx, qy;
+
+	unpack_normal(word, n);
+	ax = n[0] < 0.0f ? -n[0] : n[0];
+	ay = n[1] < 0.0f ? -n[1] : n[1];
+	az = n[2] < 0.0f ? -n[2] : n[2];
+	s = ax + ay + az;
+	if (s <= 0.0f)
+		return 0;
+	x = n[0] / s;
+	y = n[1] / s;
+	if (n[2] < 0.0f)
+	{
+		float fx = (1.0f - ay / s) * (x >= 0.0f ? 1.0f : -1.0f);
+
+		y = (1.0f - ax / s) * (y >= 0.0f ? 1.0f : -1.0f);
+		x = fx;
+	}
+	qx = (int)(x * 127.0f + (x >= 0.0f ? 0.5f : -0.5f));
+	qy = (int)(y * 127.0f + (y >= 0.0f ? 0.5f : -0.5f));
+	if (qx > 127) qx = 127;
+	if (qx < -127) qx = -127;
+	if (qy > 127) qy = 127;
+	if (qy < -127) qy = -127;
+	return (unsigned short)((unsigned int)(qx & 0xFF) | ((unsigned int)(qy & 0xFF) << 8));
+}
+
+/* and back, unit length, as psp_ge.c's pack_normal word (what
+ * drawbox_level_normal's callers read) */
+static unsigned int normal_decode(unsigned short packed)
+{
+	float n[3], ax, ay, length;
+
+	n[0] = (float)(signed char)(packed & 0xFF) * (1.0f / 127.0f);
+	n[1] = (float)(signed char)(packed >> 8) * (1.0f / 127.0f);
+	ax = n[0] < 0.0f ? -n[0] : n[0];
+	ay = n[1] < 0.0f ? -n[1] : n[1];
+	n[2] = 1.0f - ax - ay;
+	if (n[2] < 0.0f)
+	{
+		float x = n[0];
+
+		n[0] = (1.0f - ay) * (x >= 0.0f ? 1.0f : -1.0f);
+		n[1] = (1.0f - ax) * (n[1] >= 0.0f ? 1.0f : -1.0f);
+	}
+	length = sqrtf(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+	n[0] /= length;
+	n[1] /= length;
+	n[2] /= length;
+	return pack_normal(n);
+}
 
 void platform_log(char const *format, ...);
 int psp_keep(const char *name);
@@ -333,12 +393,21 @@ static unsigned int prim_words(unsigned int count)
 	return (count + GE_PRIM_MOST - 1) / GE_PRIM_MOST;
 }
 
-/* the most words bake_list writes for a chunk of count indices, lit: the
- * fixed words, and a pass's PRIMs */
-#define LIST_FIXED_WORDS 64
-static unsigned int list_words_most(unsigned int count)
+
+/* d1-heapA: the words bake_list writes for a chunk of a pooled material,
+ * counted section by section from its emits (an emit_address is 2 words):
+ * pass 1 from LIGHTING to the ALPHA_TEST after its PRIMs, 23; pass 2 when lit,
+ * the JUMP to the DEPTH_FUNC it lands past, 24; the tail to RET, 5. A change to
+ * bake_list changes these (bakesteps logs a chunk where the two part) */
+#define LIST_PASS1_WORDS (5 + 2 + 4 + 2 + 5 + 2 + 2 + 1)
+#define LIST_PASS2_WORDS (2 + 2 + 11 + 2 + 2 + 1 + 2 + 2)
+#define LIST_TAIL_WORDS 5
+static unsigned int list_words_exact(int lit, unsigned int count)
 {
-	return LIST_FIXED_WORDS + 2 * prim_words(count);
+	if (count == 0)
+		return 0;
+	return LIST_PASS1_WORDS + prim_words(count) + LIST_TAIL_WORDS +
+		(lit ? LIST_PASS2_WORDS + prim_words(count) : 0);
 }
 
 /* the bind slot of (key, kind), its offset into the block; a slot is taken
@@ -552,8 +621,18 @@ static int material_pass(struct structure_material const *material)
 struct drawbox_walk
 {
 	long chunks, passes[DRAWBOX_PASSES];
-	unsigned int indices;
+	unsigned int indices, list_words; /* list_words: list_words_exact summed a chunk */
 };
+
+/* d1-heapA: a chunk of material k and count indices closes: its list's words
+ * into the walk (lit as the bake's pool reads it, material_address) */
+static void walk_close_chunk(struct drawbox_walk *walk, struct structure_material const *material, unsigned int count)
+{
+	int lit;
+
+	if (material && count && material_address(material, &lit))
+		walk->list_words += list_words_exact(lit, count);
+}
 
 /* the chunks, as FIXES_DRAWBYTES's census walks them (Sierra-III 80d30852):
  * per cluster, the surfaces its leaves' references reach, each once (a bit a
@@ -577,6 +656,7 @@ static void walk_chunks(struct structure_bsp *bsp, struct structure_material *co
 	{
 		long leaf_index, byte, k = 0, current = -1;
 		struct drawbox_chunk *chunk = NULL;
+		unsigned int open_count = 0; /* d1-heapA: the open chunk's indices */
 
 		if (fill)
 		{
@@ -628,6 +708,9 @@ static void walk_chunks(struct structure_bsp *bsp, struct structure_material *co
 				{
 					int pass = material_pass(material);
 
+					if (current >= 0)
+						walk_close_chunk(walk, material_of[current], open_count);
+					open_count = 0;
 					current = k;
 					if (fill)
 					{
@@ -655,8 +738,11 @@ static void walk_chunks(struct structure_bsp *bsp, struct structure_material *co
 					chunk->index_count += 3;
 				}
 				walk->indices += 3;
+				open_count += 3;
 			}
 		}
+		if (current >= 0)
+			walk_close_chunk(walk, material_of[current], open_count);
 	}
 }
 
@@ -770,9 +856,10 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 		DRAWBOX_ALIGN(walk.chunks * sizeof(struct drawbox_chunk)) + materials * DRAWBOX_MATRIX_WORDS * 4 +
 		DRAWBOX_ALIGN(slots * 2 * 4) + slots * DRAWBOX_SLOT_WORDS * 4 + DRAWBOX_FOG_SLOT_WORDS * 4 +
 		DRAWBOX_ALIGN(materials * sizeof(unsigned short));
-	/* the lists' room: list_words_most a chunk, its PRIMs summed over the
-	 * chunks at most a chunk each more than the runs' whole */
-	list_room = (unsigned int)walk.chunks * (LIST_FIXED_WORDS + 2) + 2 * (walk.indices / GE_PRIM_MOST);
+	/* the lists' room (d1-heapA): list_words_exact a chunk, summed by the
+	 * counting walk; a chunk whose material won't pool (not in the pack, or
+	 * too wide) is counted and writes none */
+	list_room = walk.list_words;
 	bytes = record_bytes + DRAWBOX_ALIGN(walk.indices * sizeof(unsigned short)) + DRAWBOX_ALIGN(list_room * 4);
 	FOR_EACH_MATERIAL(bsp, k, material)
 	{
@@ -786,7 +873,7 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 			long all = material->vertices.count +
 				(long)psp_ge_bake_vertices(address, (unsigned int)material->vertices.count, &added_vertices);
 
-			bytes += DRAWBOX_ALIGN(all * DRAWBOX_COMPACT_BYTES) * (lit ? 2 : 1) + DRAWBOX_ALIGN(all * 4);
+			bytes += DRAWBOX_ALIGN(all * DRAWBOX_COMPACT_BYTES) * (lit ? 2 : 1) + DRAWBOX_ALIGN(all * DRAWBOX_NORMAL_BYTES);
 			if (material->vertices.count > most)
 				most = material->vertices.count;
 			if (all > most_all)
@@ -943,23 +1030,24 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 		psp_ge_compact_encode(base, lit ? lightmap_uv : NULL, (int)all, origin, pool->compact_origin, pool->uv_scale,
 			(short *)(level.block + pool->base_at), lit ? (short *)(level.block + pool->lightmap_at) : NULL);
 		vertex_bytes += DRAWBOX_ALIGN(count * DRAWBOX_COMPACT_BYTES) * (lit ? 2 : 1);
-		/* d1-normals: the normals beside the pool, 4 B a vertex, the word the
-		 * copy keeps (psp_ge.c's level_stream_get: ((const unsigned int *)vertex)[3];
-		 * a bake vertex's is its word 7) */
+		/* d1-normals: the normals beside the pool, from the word the copy keeps
+		 * (psp_ge.c's level_stream_get: ((const unsigned int *)vertex)[3]; a
+		 * bake vertex's is its word 7). d1-heapB: 2 B a vertex, octahedral */
 		pool->normals_at = at;
 		for (i = 0; i < count; i++)
-			((unsigned int *)(level.block + at))[i] = ((unsigned int const *)(raw + stride * i))[3];
+			((unsigned short *)(level.block + at))[i] = normal_encode(((unsigned int const *)(raw + stride * i))[3]);
 		for (i = 0; i < added; i++)
-			((unsigned int *)(level.block + at))[count + i] = ((unsigned int const *)(added_vertices + 8 * i))[7];
-		at += DRAWBOX_ALIGN(all * 4);
-		normal_bytes += DRAWBOX_ALIGN(count * 4);
+			((unsigned short *)(level.block + at))[count + i] =
+				normal_encode(((unsigned int const *)(added_vertices + 8 * i))[7]);
+		at += DRAWBOX_ALIGN(all * DRAWBOX_NORMAL_BYTES);
+		normal_bytes += DRAWBOX_ALIGN(count * DRAWBOX_NORMAL_BYTES);
 		if (added)
 		{
 			bake_walls++;
 			bake_vertices += added;
 			/* what the bake adds to the block: its share of the pools and normals */
-			bake_bytes += DRAWBOX_ALIGN(all * DRAWBOX_COMPACT_BYTES) * (lit ? 2 : 1) + DRAWBOX_ALIGN(all * 4) -
-				(DRAWBOX_ALIGN(count * DRAWBOX_COMPACT_BYTES) * (lit ? 2 : 1) + DRAWBOX_ALIGN(count * 4));
+			bake_bytes += DRAWBOX_ALIGN(all * DRAWBOX_COMPACT_BYTES) * (lit ? 2 : 1) + DRAWBOX_ALIGN(all * DRAWBOX_NORMAL_BYTES) -
+				(DRAWBOX_ALIGN(count * DRAWBOX_COMPACT_BYTES) * (lit ? 2 : 1) + DRAWBOX_ALIGN(count * DRAWBOX_NORMAL_BYTES));
 		}
 		pooled++;
 	}
@@ -1012,12 +1100,19 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 	{
 		struct drawbox_chunk *chunk = &level.chunks[k];
 		unsigned int words = 0;
+		/* d1-heapA: the room is exact (walk.list_words), so the guard asks
+		 * the exact count, not the old worst case of 64 + 2 a PRIM (d1heapa-emu:
+		 * the last lit chunk, 54 words, failed its 66 and went unlisted) */
+		unsigned int exact = list_words_exact(level.materials[chunk->material].lightmap_at != DRAWBOX_NONE,
+			chunk->index_count);
 
 		chunk->list_at = DRAWBOX_NONE;
-		if (level.list_words + list_words_most(chunk->index_count) <= level.list_room)
+		if (level.list_words + exact <= level.list_room)
 			words = bake_list(chunk, level.lists + level.list_words, cull, front);
 		if (words == 0)
 			continue;
+		if (steps && words != exact)
+			platform_log("bakesteps: chunk %ld wrote %u words, counted %u", k, words, exact);
 		chunk->list_at = (unsigned int)((char *)(level.lists + level.list_words) - level.block);
 		chunk->list_words = (unsigned short)words;
 		level.list_words += words;
@@ -1216,12 +1311,12 @@ unsigned long drawbox_level_hop_count(void)
 }
 
 /* d1-normals: a pooled vertex's normal word; 0 when the material isn't pooled
- * or the index is past its pool */
+ * or the index is past its pool. d1-heapB: decoded from its 2 B */
 unsigned int drawbox_level_normal(struct drawbox_material const *material, int index)
 {
 	if (!material || material->normals_at == DRAWBOX_NONE || index < 0 || index >= material->count)
 		return 0;
-	return ((unsigned int const *)(level.block + material->normals_at))[index];
+	return normal_decode(((unsigned short const *)(level.block + material->normals_at))[index]);
 }
 
 /* d1-rd-shadow: a pooled material's lattice origin (compact_origin, in the

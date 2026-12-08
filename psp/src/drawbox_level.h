@@ -56,10 +56,17 @@ void drawbox_level_origin_hop(const float held_at[3]);
 unsigned long drawbox_level_hop_count(void);
 /* d1-normals: a pooled vertex's normal, the pack's word as the copy keeps it
  * (stream->normals, psp_ge.c's level_stream_get); 0 when the material isn't
- * pooled or the index is past its pool */
+ * pooled or the index is past its pool. d1-heapB: LEVEL holds it as 2 B
+ * octahedral (8:8) and returns it decoded, as pack_normal's 11:11:10 word,
+ * so it is the copy's word to within the encoding's angle, not bit for bit */
 unsigned int drawbox_level_normal(struct drawbox_material const *material, int index);
 /* d1-rd-shadow: a pooled material's lattice origin, in the world (its pool's
  * vertex word s is at origin + s / 256 in the world); 0 when not pooled */
 int drawbox_level_compact_origin(struct drawbox_material const *material, float origin[3]);
+#define DRAWBOX_NORMAL_BYTES 2
+/* psp_ge.c's Halo normal word (11:11:10) to floats and back, exported for
+ * PSP_DRAWBOX=1 (d1-heapB) */
+void unpack_normal(unsigned int packed, float *normal);
+unsigned int pack_normal(const float *n);
 
 #endif
