@@ -333,6 +333,22 @@ static unsigned int list_words_most(unsigned int count)
 	return LIST_FIXED_WORDS + 2 * prim_words(count);
 }
 
+/* d1-heapA: the words bake_list writes for a chunk of a pooled material,
+ * counted section by section from its emits (an emit_address is 2 words):
+ * pass 1 from LIGHTING to the ALPHA_TEST after its PRIMs, 23; pass 2 when lit,
+ * the JUMP to the DEPTH_FUNC it lands past, 24; the tail to RET, 5. A change to
+ * bake_list changes these (bakesteps logs a chunk where the two part) */
+#define LIST_PASS1_WORDS (5 + 2 + 4 + 2 + 5 + 2 + 2 + 1)
+#define LIST_PASS2_WORDS (2 + 2 + 11 + 2 + 2 + 1 + 2 + 2)
+#define LIST_TAIL_WORDS 5
+static unsigned int list_words_exact(int lit, unsigned int count)
+{
+	if (count == 0)
+		return 0;
+	return LIST_PASS1_WORDS + prim_words(count) + LIST_TAIL_WORDS +
+		(lit ? LIST_PASS2_WORDS + prim_words(count) : 0);
+}
+
 /* the bind slot of (key, kind), its offset into the block; a slot is taken
  * the first time a key is asked for, baked unbound (see DRAWBOX_SLOT_WORDS) */
 static unsigned int slot_at(unsigned int key, unsigned int kind)
@@ -544,8 +560,18 @@ static int material_pass(struct structure_material const *material)
 struct drawbox_walk
 {
 	long chunks, passes[DRAWBOX_PASSES];
-	unsigned int indices;
+	unsigned int indices, list_words; /* list_words: list_words_exact summed a chunk */
 };
+
+/* d1-heapA: a chunk of material k and count indices closes: its list's words
+ * into the walk (lit as the bake's pool reads it, material_address) */
+static void walk_close_chunk(struct drawbox_walk *walk, struct structure_material const *material, unsigned int count)
+{
+	int lit;
+
+	if (material && count && material_address(material, &lit))
+		walk->list_words += list_words_exact(lit, count);
+}
 
 /* the chunks, as FIXES_DRAWBYTES's census walks them (Sierra-III 80d30852):
  * per cluster, the surfaces its leaves' references reach, each once (a bit a
@@ -569,6 +595,7 @@ static void walk_chunks(struct structure_bsp *bsp, struct structure_material *co
 	{
 		long leaf_index, byte, k = 0, current = -1;
 		struct drawbox_chunk *chunk = NULL;
+		unsigned int open_count = 0; /* d1-heapA: the open chunk's indices */
 
 		if (fill)
 		{
@@ -620,6 +647,9 @@ static void walk_chunks(struct structure_bsp *bsp, struct structure_material *co
 				{
 					int pass = material_pass(material);
 
+					if (current >= 0)
+						walk_close_chunk(walk, material_of[current], open_count);
+					open_count = 0;
 					current = k;
 					if (fill)
 					{
@@ -647,8 +677,11 @@ static void walk_chunks(struct structure_bsp *bsp, struct structure_material *co
 					chunk->index_count += 3;
 				}
 				walk->indices += 3;
+				open_count += 3;
 			}
 		}
+		if (current >= 0)
+			walk_close_chunk(walk, material_of[current], open_count);
 	}
 }
 
@@ -762,9 +795,10 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 		DRAWBOX_ALIGN(walk.chunks * sizeof(struct drawbox_chunk)) + materials * DRAWBOX_MATRIX_WORDS * 4 +
 		DRAWBOX_ALIGN(slots * 2 * 4) + slots * DRAWBOX_SLOT_WORDS * 4 + DRAWBOX_FOG_SLOT_WORDS * 4 +
 		DRAWBOX_ALIGN(materials * sizeof(unsigned short));
-	/* the lists' room: list_words_most a chunk, its PRIMs summed over the
-	 * chunks at most a chunk each more than the runs' whole */
-	list_room = (unsigned int)walk.chunks * (LIST_FIXED_WORDS + 2) + 2 * (walk.indices / GE_PRIM_MOST);
+	/* the lists' room (d1-heapA): list_words_exact a chunk, summed by the
+	 * counting walk; a chunk whose material won't pool (not in the pack, or
+	 * too wide) is counted and writes none */
+	list_room = walk.list_words;
 	bytes = record_bytes + DRAWBOX_ALIGN(walk.indices * sizeof(unsigned short)) + DRAWBOX_ALIGN(list_room * 4);
 	FOR_EACH_MATERIAL(bsp, k, material)
 	{
@@ -1010,6 +1044,10 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 			words = bake_list(chunk, level.lists + level.list_words, cull, front);
 		if (words == 0)
 			continue;
+		if (steps && words != list_words_exact(level.materials[chunk->material].lightmap_at != DRAWBOX_NONE,
+				chunk->index_count))
+			platform_log("bakesteps: chunk %ld wrote %u words, counted %u", k, words,
+				list_words_exact(level.materials[chunk->material].lightmap_at != DRAWBOX_NONE, chunk->index_count));
 		chunk->list_at = (unsigned int)((char *)(level.lists + level.list_words) - level.block);
 		chunk->list_words = (unsigned short)words;
 		level.list_words += words;
