@@ -50,7 +50,6 @@ int drawbox_level_drawn(void const *vertex_buffer) { (void)vertex_buffer; return
 
 #include "drawbox_level.h"
 #include "drawbox_poison.h"
-#include "psp_gulist.h" /* passdump: pspgu's list, for the old draw's words */
 
 /* free(NULL) stops the PSP_DRAWBOX=1 build (d1bake-boot 47948098299: the
  * free with allocated 0 never returned; skipping it, the bake ran on to its
@@ -706,237 +705,6 @@ static void pass_model_restore(void)
 		sceGuSetMatrix(GU_MODEL, gum_stack_depth[GU_MODEL]);
 }
 
-/* "passdump" (d1-pass fault 2, d1pfix-emu 48014576310: c20's walls still
- * undrawn after 97fff7a5): at the pass's DUMP_CALL'th window, the words the GE
- * gets for one material both ways. Since the foreman's read of d1pdump-emu
- * 48016615573 (the first CALLed material had 0 old words): the window's
- * visible cluster ids, each with the chunks the pass CALLs for it; then each
- * material the pass draws is let draw the old way too (drawbox_level_drawn
- * answers 0), in lookup order, until one writes words into pspgu's list (from
- * its lookup to the next): those words, the old draw's first indices, and the
- * pass's chunks for that material in the visible clusters, the first whole
- * (its list, matrix, slots, fog slot, pool head). Straight sends only: asked under
- * gedefer it does nothing (the replay may run on the ME, which can't log) */
-#define DUMP_CALL 300
-#define DUMP_LINE_WORDS 32
-#define DUMP_OLD_MOST 256
-#define DUMP_CLUSTERS_MOST 512
-#define DUMP_PAIRS_LINE 24
-#define DUMP_CHUNKS_LINE 16
-#define DUMP_TRIES 64
-static int dump_state; /* 0 not asked, 1 due, 2 old draw armed, 3 old draw writing, 4 done */
-static unsigned int dump_material;
-static unsigned int *dump_old_from;
-
-static void dump_words(char const *what, unsigned int const *w, unsigned int count)
-{
-	static char const digits[] = "0123456789abcdef";
-	char line[DUMP_LINE_WORDS * 9 + 1];
-	unsigned int i, j;
-
-	for (i = 0; i < count; i += DUMP_LINE_WORDS)
-	{
-		char *p = line;
-
-		for (j = i; j < count && j < i + DUMP_LINE_WORDS; j++)
-		{
-			int s;
-
-			for (s = 28; s >= 0; s -= 4)
-				*p++ = digits[(w[j] >> s) & 15u];
-			*p++ = ' ';
-		}
-		*p = 0;
-		platform_log("passdump: %s %u-%u: %s", what, i, j - 1, line);
-	}
-}
-
-static void dump_pass_chunk(struct drawbox_chunk const *chunk)
-{
-	struct drawbox_material const *material = &level.materials[chunk->material];
-	short const *pool = (short const *)(level.block + material->base_at);
-	unsigned short const *indices = (unsigned short const *)(level.block + chunk->index_at);
-
-	platform_log("passdump: pass %lu chunk %ld material %u pass %u colour %08x alpha %u indices %u list %08x words %u "
-		"switch %u; table origin %d %d %d held %d %d %d (x1000); compact origin %d %d %d uv scale %d %d (x1000); "
-		"base_at %u lightmap_at %u base slot %u lightmap slot %u; gu_states %08x",
-		pass_counts.frames, (long)(chunk - level.chunks), (unsigned int)chunk->material, (unsigned int)chunk->pass,
-		chunk->color, (unsigned int)chunk->alpha_tested, chunk->index_count, (unsigned int)(level.block + chunk->list_at),
-		(unsigned int)chunk->list_words, (unsigned int)chunk->lightmap_switch, (int)(level.origin[0] * 1000.0f),
-		(int)(level.origin[1] * 1000.0f), (int)(level.origin[2] * 1000.0f), (int)(drawbox_level_held[0] * 1000.0f),
-		(int)(drawbox_level_held[1] * 1000.0f), (int)(drawbox_level_held[2] * 1000.0f),
-		(int)(material->compact_origin[0] * 1000.0f), (int)(material->compact_origin[1] * 1000.0f),
-		(int)(material->compact_origin[2] * 1000.0f), (int)(material->uv_scale[0] * 1000.0f),
-		(int)(material->uv_scale[1] * 1000.0f), material->base_at, material->lightmap_at, material->base_slot_at,
-		material->lightmap_slot_at, (unsigned int)gu_states);
-	dump_words("list", (unsigned int const *)(level.block + chunk->list_at), chunk->list_words);
-	dump_words("matrix", (unsigned int const *)(level.block + material->matrix_at), DRAWBOX_MATRIX_WORDS);
-	dump_words("base slot", (unsigned int const *)(level.block + material->base_slot_at), DRAWBOX_SLOT_WORDS);
-	if (material->lightmap_at != DRAWBOX_NONE)
-		dump_words("lightmap slot", (unsigned int const *)(level.block + material->lightmap_slot_at), DRAWBOX_SLOT_WORDS);
-	dump_words("fog slot", level.fog_slot, DRAWBOX_FOG_SLOT_WORDS);
-	platform_log("passdump: first indices %u %u %u %u %u %u; pool %ld vertices, first (u v x y z) %d %d %d %d %d, "
-		"%d %d %d %d %d, %d %d %d %d %d", indices[0], indices[1], indices[2], indices[3], indices[4], indices[5],
-		material->count, pool[0], pool[1], pool[2], pool[3], pool[4], pool[5], pool[6], pool[7], pool[8], pool[9],
-		pool[10], pool[11], pool[12], pool[13], pool[14]);
-}
-
-/* passdump2: the visible clusters the dump window's pass walked (a copy:
- * prepare runs on the main CPU and the dump is straight sends only) */
-static short dump_clusters[DUMP_CLUSTERS_MOST];
-static long dump_cluster_count, dump_tries;
-
-/* a decimal and its separator at p (no stdio in this unit); the end returned */
-static char *dump_put(char *p, long v, char after)
-{
-	char digits[12];
-	int n = 0;
-
-	if (v < 0)
-	{
-		*p++ = '-';
-		v = -v;
-	}
-	do
-		digits[n++] = (char)('0' + v % 10);
-	while ((v /= 10) != 0 && n < 11);
-	while (n > 0)
-		*p++ = digits[--n];
-	*p++ = after;
-	*p = 0;
-	return p;
-}
-
-/* the window's visible cluster ids, each with the opaque chunks the pass
- * CALLs for it (ids:calls, DUMP_PAIRS_LINE a line) */
-static void dump_cluster_list(short const *clusters, long cluster_count)
-{
-	char line[DUMP_PAIRS_LINE * 12 + 1];
-	long i, j, n;
-
-	dump_cluster_count = cluster_count < DUMP_CLUSTERS_MOST ? cluster_count : DUMP_CLUSTERS_MOST;
-	memcpy(dump_clusters, clusters, dump_cluster_count * sizeof(short));
-	platform_log("passdump: window %lu: %ld visible clusters (of %ld in LEVEL), %ld copied", pass_counts.frames,
-		cluster_count, level.cluster_count, dump_cluster_count);
-	for (i = 0; i < cluster_count; i += DUMP_PAIRS_LINE)
-	{
-		char *p = line;
-
-		*p = 0;
-		for (j = i; j < cluster_count && j < i + DUMP_PAIRS_LINE; j++)
-		{
-			long id = clusters[j];
-
-			n = 0;
-			if (id >= 0 && id < level.cluster_count)
-			{
-				struct drawbox_chunk const *chunk = level.chunks + level.clusters[id].first_chunk;
-				struct drawbox_chunk const *end = chunk + level.clusters[id].chunk_count;
-
-				for (; chunk < end; chunk++)
-					n += chunk->pass == DRAWBOX_PASS_OPAQUE && chunk->list_at != DRAWBOX_NONE && chunk->list_words != 0 &&
-						level.materials[chunk->material].drawn;
-			}
-			else
-				n = -1;
-			p = dump_put(dump_put(p, id, ':'), n, ' ');
-		}
-		platform_log("passdump: clusters %ld-%ld: %s", i, j - 1, line);
-	}
-}
-
-/* the pass's chunks for one material in the window's visible clusters:
- * (cluster, chunk, indices) each, DUMP_PAIRS_LINE at most, the totals, then
- * the first one whole (dump_pass_chunk) */
-static void dump_pass_material(unsigned int k)
-{
-	char line[DUMP_CHUNKS_LINE * 24 + 1], *p = line;
-	struct drawbox_chunk const *first = NULL;
-	long i, chunks = 0, indices = 0;
-
-	*p = 0;
-	for (i = 0; i < dump_cluster_count; i++)
-	{
-		long id = dump_clusters[i];
-		struct drawbox_chunk const *chunk, *end;
-
-		if (id < 0 || id >= level.cluster_count)
-			continue;
-		chunk = level.chunks + level.clusters[id].first_chunk;
-		end = chunk + level.clusters[id].chunk_count;
-		for (; chunk < end; chunk++)
-		{
-			if (chunk->material != k || chunk->pass != DRAWBOX_PASS_OPAQUE || chunk->list_at == DRAWBOX_NONE ||
-				chunk->list_words == 0)
-				continue;
-			if (chunks < DUMP_CHUNKS_LINE)
-				p = dump_put(dump_put(dump_put(p, id, '/'), (long)(chunk - level.chunks), '/'), (long)chunk->index_count, ' ');
-			if (!first)
-				first = chunk;
-			chunks++;
-			indices += chunk->index_count;
-		}
-	}
-	platform_log("passdump: pass material %u: %ld chunks, %ld indices in the visible clusters (cluster/chunk/indices): %s",
-		k, chunks, indices, line);
-	if (first)
-		dump_pass_chunk(first);
-}
-
-/* the old draw's index head: its words' last BASE and IADDR before the first
- * PRIM, the PRIM's count and the first six 16-bit indices there */
-static void dump_old_indices(unsigned int const *w, unsigned int count)
-{
-	unsigned int i, base = 0, iaddr = 0, vtype = 0, prim = 0, address;
-
-	for (i = 0; i < count && !prim; i++)
-	{
-		unsigned int op = w[i] >> 24;
-
-		if (op == 0x10)
-			base = w[i] & 0xffffffu;
-		else if (op == 0x02)
-			iaddr = w[i] & 0xffffffu;
-		else if (op == 0x12)
-			vtype = w[i] & 0xffffffu;
-		else if (op == 0x04)
-			prim = w[i] & 0xffffffu;
-	}
-	address = ((base & 0xf0000u) << 8) | iaddr;
-	if (prim && address >= 0x08800000u && address < 0x0a000000u - 12u)
-	{
-		unsigned short const *x = (unsigned short const *)address;
-
-		platform_log("passdump: old first prim %08x vtype %06x indices at %08x: %u %u %u %u %u %u", prim, vtype, address,
-			x[0], x[1], x[2], x[3], x[4], x[5]);
-	}
-	else
-		platform_log("passdump: old first prim %08x vtype %06x index address %08x (not read)", prim, vtype, address);
-}
-
-/* the old draw's words for the tried material, when the next lookup comes
- * (or the next window's prepare): none, and the next material the pass draws
- * is tried (DUMP_TRIES at most); some, and both ways are logged */
-static void dump_old_end(void)
-{
-	unsigned int *to = gu_list->current;
-	unsigned int count = to > dump_old_from ? (unsigned int)(to - dump_old_from) : 0;
-
-	dump_tries++;
-	if (count == 0)
-	{
-		platform_log("passdump: old draw material %u: 0 words (try %ld)", dump_material, dump_tries);
-		dump_state = dump_tries < DUMP_TRIES ? 2 : 4;
-		return;
-	}
-	platform_log("passdump: old draw material %u (try %ld): list %08x to %08x, %u words%s", dump_material, dump_tries,
-		(unsigned int)dump_old_from, (unsigned int)to, count, count > DUMP_OLD_MOST ? " (first ones only)" : "");
-	dump_words("old", dump_old_from, count > DUMP_OLD_MOST ? DUMP_OLD_MOST : count);
-	dump_old_indices(dump_old_from, count > DUMP_OLD_MOST ? DUMP_OLD_MOST : count);
-	dump_pass_material(dump_material);
-	dump_state = 4;
-}
-
 /* d1-pass fault 1 (foreman 2026-12-07 23:39): the bind slots and lightmap
  * switches the pass will CALL brought up to date as the pass is written down,
  * on the main CPU (psp_ge_level_pass, before its record), the same chunks the
@@ -957,19 +725,6 @@ void drawbox_level_pass_prepare(short const *clusters, long cluster_count)
 		return;
 	prepares++;
 	pass_counts.frames++;
-	if (dump_state == 3)
-		dump_old_end(); /* the tried material was the window's last lookup */
-	if (dump_state >= 1 && dump_state <= 3)
-	{
-		platform_log("passdump: window ended with no material the old draw wrote words for (state %d, %ld tried)",
-			dump_state, dump_tries);
-		dump_state = 4;
-	}
-	if (dump_state == 0 && pass_counts.frames == DUMP_CALL && psp_keep("passdump") && !psp_keep("gedefer"))
-	{
-		dump_state = 1;
-		dump_cluster_list(clusters, cluster_count);
-	}
 	for (i = 0; i < cluster_count; i++)
 	{
 		struct drawbox_cluster const *cluster;
@@ -1051,8 +806,6 @@ void drawbox_level_pass(short const *clusters, long cluster_count)
 		pass_switches_restore();
 		pass_model_restore();
 	}
-	if (dump_state == 1)
-		dump_state = 2; /* passdump: the old draw's lookups tried from here */
 }
 
 /* the pass's counts since the map began (frames, clusters drawn, list CALLs,
@@ -1078,8 +831,6 @@ int drawbox_level_drawn(void const *vertex_buffer)
 	char const *m = (char const *)vertex_buffer - offsetof(struct structure_material, vertices);
 	long r, k;
 
-	if (dump_state == 3)
-		dump_old_end();
 	if (!vertex_buffer || level.run_count <= 0)
 		return 0;
 	for (r = 0; r < level.run_count; r++)
@@ -1092,15 +843,6 @@ int drawbox_level_drawn(void const *vertex_buffer)
 			continue;
 		level.run_last = (level.run_last + r) % level.run_count;
 		k = run->first_k + offset / (long)sizeof(struct structure_material);
-		if (dump_state == 2 && k < level.material_count && level.materials[k].drawn)
-		{
-			/* passdump: a material the pass drew, drawn the old way too; its
-			 * words looked at the next lookup */
-			dump_material = (unsigned int)k;
-			dump_old_from = gu_list->current;
-			dump_state = 3;
-			return 0;
-		}
 		return k < level.material_count && level.materials[k].drawn;
 	}
 	return 0;
