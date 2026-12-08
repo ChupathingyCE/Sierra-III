@@ -5416,9 +5416,9 @@ FIXES_23["source/ai/ai_debug.h"] = [
 	MAXIMUM_AI_DEBUG_LINEOFSIGHT_POINTS = 16384,
 	MAXIMUM_AI_DEBUG_LINEOFSIGHT_PAIRS = 8192,
 #endif"""),
-("""#ifndef HALO_XBOX_CONSOLE
+("""#if !defined(HALO_XBOX_CONSOLE) && !defined(HALO_CONSOLE_NO_DEBUG_TOOLS)
 typedef char ai_debug_state_ballistic_lineoffire_valid_offset_assert[""",
- """#if !defined(HALO_XBOX_CONSOLE) && !defined(HALO_PSP)
+ """#if !defined(HALO_XBOX_CONSOLE) && !defined(HALO_CONSOLE_NO_DEBUG_TOOLS) && !defined(HALO_PSP)
 typedef char ai_debug_state_ballistic_lineoffire_valid_offset_assert["""),
 ("""#if !defined(HALO_64BIT) && !defined(HALO_XBOX_CONSOLE) && !defined(HALO_CONSOLE_NO_DEBUG_TOOLS)
 typedef char ai_debug_state_field_859F4_offset_assert[""",
@@ -7652,15 +7652,11 @@ void hud_draw_screen(
 				hud_play_unit_sounds(player, hud_scripted_globals->show_hud);
 			}"""),
 ("""		hud_messaging_update(render.local_player_index);
-	}
-
-	rasterizer_hud_end();""",
+		/* port: mods' Lua scripts' draw_text""",
  """		PSP_HUD_ZOOM_BEGIN
 		hud_messaging_update(render.local_player_index);
 		PSP_HUD_ZOOM_END
-	}
-
-	rasterizer_hud_end();"""),
+		/* port: mods' Lua scripts' draw_text"""),
 ]
 
 # build 40: the corner elements pushed out toward the screen's sides. Halo
@@ -7670,12 +7666,12 @@ void hud_draw_screen(
 FIXES_36["source/interface/hud_draw.c"] = [
 ("""		point.y = placement->offset.y *
 			(TEST_FLAG(corner, _hud_anchor_bottom_bit) ? -1 : 1) * scale +
-			render.camera.window_bounds.v[corner & FLAG(_hud_anchor_bottom_bit)] -
+			safe_bounds.v[corner & FLAG(_hud_anchor_bottom_bit)] -
 			render.camera.viewport_bounds.y0;
 	}""",
  """		point.y = placement->offset.y *
 			(TEST_FLAG(corner, _hud_anchor_bottom_bit) ? -1 : 1) * scale +
-			render.camera.window_bounds.v[corner & FLAG(_hud_anchor_bottom_bit)] -
+			safe_bounds.v[corner & FLAG(_hud_anchor_bottom_bit)] -
 			render.camera.viewport_bounds.y0;
 #ifdef HALO_PSP
 		{
@@ -8850,12 +8846,16 @@ void particle_new(
 ("""	if (particles_limit > 0 && particle_data->actual_count >= particles_limit && !particles_make_room())
 	{
 		particles_refused++;
+		render_tuning_count(_render_tuning_particles_count, 1);
 		return;
 	}
 	particle_index = datum_new(particle_data);
 
 	if (particle_index == NONE)
 		return;
+#ifdef HALO_CONSOLE_COLLISION_CACHES
+	point_leaf_cache_seed_store(POINT_LEAF_KEY(_point_leaf_particle, particle_index), &seed);
+#endif
 	particles_made(particle_index);
 
 	particle = particle_get(particle_index);
@@ -8892,12 +8892,16 @@ void particle_new(
 	if (particles_limit > 0 && particle_data->actual_count >= particles_limit && !particles_make_room())
 	{
 		particles_refused++;
+		render_tuning_count(_render_tuning_particles_count, 1);
 		return;
 	}
 	particle_index = datum_new(particle_data);
 
 	if (particle_index == NONE)
 		return;
+#ifdef HALO_CONSOLE_COLLISION_CACHES
+	point_leaf_cache_seed_store(POINT_LEAF_KEY(_point_leaf_particle, particle_index), &seed);
+#endif
 	particles_made(particle_index);
 #ifdef HALO_PSP
 	/* counted at once, so one frame's burst meets the budget too (the
@@ -8954,7 +8958,8 @@ void particle_new(
 """),
 ("""			else
 			{
-				if (particle_update_frame_time(particle_index, dt))
+				if (particle_update_frame_time(particle_index,
+					was_new ? particle_first_frame_time(definition, dt) : dt))
 				{
 #ifdef HALO_XBOX_CONSOLE
 					/* the Xbox runs at the game's 30 Hz; the tick mode's tables are left out to save its memory */
@@ -9042,7 +9047,8 @@ void particle_new(
 					else if (psp_slot < HALO_PORT_MAXIMUM_PARTICLES)
 						psp_particle_dt[psp_slot] = 0.0f;
 				}
-				if (particle_update_frame_time(particle_index, dt) && !psp_waits)
+				if (particle_update_frame_time(particle_index,
+					was_new ? particle_first_frame_time(definition, dt) : dt) && !psp_waits)
 				{
 					long psp_definition = particle->definition_index;
 					unsigned long psp_t0 = psp_microseconds();
@@ -9057,7 +9063,8 @@ void particle_new(
 					}
 				}
 #else
-				if (particle_update_frame_time(particle_index, dt))
+				if (particle_update_frame_time(particle_index,
+					was_new ? particle_first_frame_time(definition, dt) : dt))
 				{
 #ifdef HALO_XBOX_CONSOLE
 					/* the Xbox runs at the game's 30 Hz; the tick mode's tables are left out to save its memory */
@@ -26026,11 +26033,13 @@ static void render_state_bitmap(
 			bitmap,
 			_hud_corner_bottom_left,"""),
 ("""			FALSE);
+#endif
 		if (TEST_FLAG(icon->flags, _hud_icon_absolute_width_bit))
 			cursor_bounds->x0 = (short)(icon->width_offset * scale + point.x);""",
  """			FALSE);
 #ifdef HALO_PSP
 		psp_ge_glyph_next(NONE);
+#endif
 #endif
 		if (TEST_FLAG(icon->flags, _hud_icon_absolute_width_bit))
 			cursor_bounds->x0 = (short)(icon->width_offset * scale + point.x);"""),
@@ -26069,14 +26078,19 @@ static void render_state_bitmap(
 """),
 ("""								else
 								{
+									/* port: which button it is (input.hud_buttons) */
+									hud_message_button_index = icon_index;
 									render_state_bitmap(
 										&line_bounds,
 										&line_cursor,
 										pixel_color,
 										icon);
+									hud_message_button_index = NONE;
 								}""",
  """								else
 								{
+									/* port: which button it is (input.hud_buttons) */
+									hud_message_button_index = icon_index;
 #ifdef HALO_PSP
 									psp_icon_drawing = icon_index;
 #endif
@@ -26088,6 +26102,7 @@ static void render_state_bitmap(
 #ifdef HALO_PSP
 									psp_icon_drawing = NONE;
 #endif
+									hud_message_button_index = NONE;
 								}"""),
 ("""			TEST_FLAG(icon->flags, _hud_icon_use_color_bit) ? icon->color : color,
 			FALSE);
@@ -33252,11 +33267,21 @@ FIXES_MEJOBS["source/effects/particles.c#mepoints"] = [
 	}
 #endif
 """),
-("""			collision_flags = point_physics_update(
+("""#ifdef HALO_CONSOLE_COLLISION_CACHES
+			/* port: the particle names its cell (point_leaf_cache.c) */
+			collision_flags = point_physics_update_keyed(
+				POINT_LEAF_KEY(_point_leaf_particle, particle_index),
+#else
+			collision_flags = point_physics_update(
+#endif
 				0,
 				physics,
 				&particle->location,""",
- """#ifdef HALO_PSP
+ """#ifdef HALO_CONSOLE_COLLISION_CACHES
+			/* port: the particle names its cell (point_leaf_cache.c) */
+			collision_flags = point_physics_update_keyed(
+				POINT_LEAF_KEY(_point_leaf_particle, particle_index),
+#elif defined(HALO_PSP)
 			/* psp_fixups.py (FIXES_MEJOBS #mepoints) */
 			unsigned long psp_point_physics(int kind, long slot, unsigned long flags,
 				struct point_physics_definition const *definition, struct location *location,
@@ -33275,11 +33300,21 @@ FIXES_MEJOBS["source/effects/particles.c#mepoints"] = [
 FIXES_MEJOBS["source/effects/contrails.c#mepoints"] = [
 ("""				if (state->physics.index != NONE)
 				{
+#ifdef HALO_CONSOLE_COLLISION_CACHES
+					/* port: the point names its cell (point_leaf_cache.c) */
+					point_physics_update_keyed(
+						POINT_LEAF_KEY(_point_leaf_contrail_point, contrail_point_index),
+#else
 					point_physics_update(
+#endif
 						0,""",
  """				if (state->physics.index != NONE)
 				{
-#ifdef HALO_PSP
+#ifdef HALO_CONSOLE_COLLISION_CACHES
+					/* port: the point names its cell (point_leaf_cache.c) */
+					point_physics_update_keyed(
+						POINT_LEAF_KEY(_point_leaf_contrail_point, contrail_point_index),
+#elif defined(HALO_PSP)
 					/* psp_fixups.py (FIXES_MEJOBS #mepoints) */
 					unsigned long psp_point_physics(int kind, long slot, unsigned long flags,
 						struct point_physics_definition const *definition, struct location *location,
@@ -52806,12 +52841,16 @@ FIXES_CHUPA090["source/interface/progress_bar.c#loadingscreen"] = [
 	loading_screen_reset();
 #endif
 """),
-("""	/* port: a step each refresh, as the Xbox's (loading_screen.c) */
+("""	/* port: a step each refresh, as the Xbox's (loading_screen.c); the
+	original Xbox's own build draws as the Xbox did, below, each step
+	waiting for the vertical blank */
 	if (!loading_screen_step_due())
 		return;
 """,
  """#ifndef HALO_PSP
-	/* port: a step each refresh, as the Xbox's (loading_screen.c) */
+	/* port: a step each refresh, as the Xbox's (loading_screen.c); the
+	original Xbox's own build draws as the Xbox did, below, each step
+	waiting for the vertical blank */
 	if (!loading_screen_step_due())
 		return;
 #endif
@@ -52819,13 +52858,17 @@ FIXES_CHUPA090["source/interface/progress_bar.c#loadingscreen"] = [
 ("""	/* port: the Xbox's drawing below reads its front buffer through a
 	texture made from its address (this_is_awful) and draws with no vertex
 	shader, neither of which the port's Direct3D has: the CPU makes the same
-	picture from the same textures (port/linux/game/loading_screen.c) */
+	picture from the same textures (port/linux/game/loading_screen.c). The
+	original Xbox's build has the Xbox's Direct3D, and draws it so (its
+	loading_screen_draw is an empty one) */
 	if (progress_bar_mode.texture0 && progress_bar_mode.texture1)""",
  """#ifndef HALO_PSP
 	/* port: the Xbox's drawing below reads its front buffer through a
 	texture made from its address (this_is_awful) and draws with no vertex
 	shader, neither of which the port's Direct3D has: the CPU makes the same
-	picture from the same textures (port/linux/game/loading_screen.c) */
+	picture from the same textures (port/linux/game/loading_screen.c). The
+	original Xbox's build has the Xbox's Direct3D, and draws it so (its
+	loading_screen_draw is an empty one) */
 	if (progress_bar_mode.texture0 && progress_bar_mode.texture1)"""),
 ("""		IDirect3DTexture8_UnlockRect(progress_bar_mode.texture1, 0);
 		IDirect3DTexture8_UnlockRect(progress_bar_mode.texture0, 0);
@@ -52961,11 +53004,13 @@ static short particle_tick_owed[HALO_PORT_MAXIMUM_PARTICLES];
 	if (!particles_each_frame"""),
 ("""	{
 		extern long config_integer(const char *name);
+		extern int config_boolean(const char *name);
 		extern void platform_log(const char *format, ...);
 		static long counted_frames, counted_alive, counted_most;""",
  """#ifndef HALO_PSP
 	{
 		extern long config_integer(const char *name);
+		extern int config_boolean(const char *name);
 		extern void platform_log(const char *format, ...);
 		static long counted_frames, counted_alive, counted_most;"""),
 ("""			particles_refused = particles_retired = 0;
