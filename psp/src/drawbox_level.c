@@ -143,7 +143,7 @@ struct drawbox_run
 #define GE_TEX_SCALE_V 0x49
 #define GE_TEX_OFFSET_U 0x4a
 #define GE_TEX_OFFSET_V 0x4b
-#define GE_FRONT_FACE 0x9b /* sceGuFrontFace: 0 for GU_CW, 1 for GU_CCW */
+#define GE_FRONT_FACE 0x9b /* sceGuFrontFace (pspsdk): 1 for GU_CW, 0 for GU_CCW (round 4: 0 for GU_CW culled LEVEL's front faces, d1pfix8-emu) */
 #define GE_TEX_WRAP 0xc7
 #define GE_TEX_FUNC 0xc9
 #define GE_FOG_COLOR 0xcf
@@ -1580,9 +1580,12 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 	drawbox_level_matrices(drawbox_level_held);
 	/* the lists after the matrices and slots they CALL. Cull as the old
 	 * level draw's (psp_ge.c's level_cull: "nocull" off, "cullflip" the
-	 * other face, else LEVEL_FRONT, GU_CW) */
+	 * other face, else LEVEL_FRONT, GU_CW). One cull for every material, as
+	 * the old draw sets it once for the level (psp_ge.c:11584-11590). The
+	 * word is sceGuFrontFace's: GU_CW sends 1 (round 4; it wrote 0 to
+	 * round 3, the front faces culled: d1pfix8-emu, nocull filled them) */
 	cull = psp_keep("nocull") ? 0 : 1;
-	front = cull && psp_keep("cullflip") ? 1 : 0;
+	front = cull && psp_keep("cullflip") ? 0 : 1;
 	bake_noalpha = psp_keep("passnoalpha");
 	bake_nodepth = psp_keep("passnodepth");
 	bake_nofog = psp_keep("passnofog");
