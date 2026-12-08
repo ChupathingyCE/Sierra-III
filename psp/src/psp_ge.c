@@ -17102,6 +17102,25 @@ static void pass_words(void)
 	pass_change_small = psp_keep_number("changesmall", PASS_SMALL_PIXELS);
 }
 
+#if defined(PSP_SEEDUMP)
+/* d1-rd-see (d1rdsee23, foreman 09:1x): "mdumpg", why mdump stays silent.
+Counted on a screenshot frame only, zeroed when the frame moves, printed at
+each see-through flush of that frame (tdump's, which fires): model parts
+entered (psp_ge_draw_model; of them on the ME, in a replay), mdump's block
+reached, and of those the ones its guard turns away (ME work, sky, first
+person) */
+static struct { int frame, entry, entry_me, entry_replay, reached, me, sky, fp, logged; } mdumpg = { -1 };
+
+static void mdumpg_frame(void)
+{
+	if (mdumpg.frame != (int)ge_hot.stream_frame)
+	{
+		memset(&mdumpg, 0, sizeof mdumpg);
+		mdumpg.frame = (int)ge_hot.stream_frame;
+	}
+}
+#endif
+
 static void psp_ge_draw_model_body(void *vertices, int vertex_count, int uncompressed, const unsigned short *indices,
 	long index_count, int strip, unsigned int color, unsigned int base_key, float u_scale, float v_scale,
 	int alpha_tested, const struct pcv_header *asked, int have_asked)
@@ -17412,6 +17431,14 @@ static void psp_ge_draw_model_body(void *vertices, int vertex_count, int uncompr
 
 		if (mdump < 0)
 			mdump = psp_keep("mdump");
+		if (mdump && psp_screenshot_requested)
+		{
+			mdumpg_frame();
+			mdumpg.reached++;
+			mdumpg.me += PSP_ME_WORK() != 0;
+			mdumpg.sky += in_sky != 0;
+			mdumpg.fp += model_first_person != 0;
+		}
 		if (mdump && psp_screenshot_requested && !PSP_ME_WORK() && !in_sky && !model_first_person)
 		{
 			extern char const *psp_bitmap_tag_name(void const *bitmap); /* hud_draw.c (psp_fixups.py) */
@@ -17432,6 +17459,7 @@ static void psp_ge_draw_model_body(void *vertices, int vertex_count, int uncompr
 					model_u_scale * (u_scale != 0.0f ? u_scale : 1.0f), model_v_scale * (v_scale != 0.0f ? v_scale : 1.0f),
 					model_ambient, model_point_count, model_detail_key, sceGuGetStatus(GU_ALPHA_TEST));
 			mdump_index++;
+			mdumpg.logged++;
 		}
 	}
 #endif
@@ -17672,6 +17700,19 @@ void psp_ge_draw_model(void *vertices, int vertex_count, int uncompressed, const
 		model_drawn_indices += (unsigned long)index_count;
 		model_drawn_vertices += (unsigned long)vertex_count;
 	}
+#if defined(PSP_SEEDUMP)
+	{
+		extern volatile int psp_screenshot_requested; /* defined below; the file-scope one is PSP_DEBUG_TOOLS only */
+
+		if (psp_screenshot_requested)
+		{
+			mdumpg_frame();
+			mdumpg.entry++;
+			mdumpg.entry_me += PSP_ME_WORK() != 0;
+			mdumpg.entry_replay += defer_replaying != 0;
+		}
+	}
+#endif
 	GE_BENCH_SKIP();
 	if (PRETOUCHING())
 	{
@@ -22245,6 +22286,21 @@ static void transparent_flush_body(void)
 		use_projection(0);
 		first_person_flushes++;
 	}
+#if defined(PSP_SEEDUMP)
+	{
+		static int mdumpg_on = -1;
+
+		if (mdumpg_on < 0)
+			mdumpg_on = psp_keep("mdump");
+		if (mdumpg_on && psp_screenshot_requested)
+		{
+			mdumpg_frame();
+			platform_log("mdumpg: frame %d entry %d (me %d replay %d) reached %d me %d sky %d fp %d logged %d see %d mework %d",
+				mdumpg.frame, mdumpg.entry, mdumpg.entry_me, mdumpg.entry_replay, mdumpg.reached, mdumpg.me,
+				mdumpg.sky, mdumpg.fp, mdumpg.logged, transparent_count, PSP_ME_WORK() != 0);
+		}
+	}
+#endif
 	/* far to near (the sky's parts count as farthest) */
 	for (index = 0; index < transparent_count; index++)
 	{
