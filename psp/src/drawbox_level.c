@@ -31,6 +31,8 @@
 struct structure_bsp;
 void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index) { (void)bsp; (void)bsp_index; }
 void drawbox_level_free(void) {}
+void drawbox_level_pass(short const *clusters, long cluster_count) { (void)clusters; (void)cluster_count; }
+void drawbox_level_pass_counts(unsigned long counts[4]) { counts[0] = counts[1] = counts[2] = counts[3] = 0; }
 #else
 
 #include "cseries.h"
@@ -53,6 +55,7 @@ void drawbox_level_free(void) {}
 
 void platform_log(char const *format, ...);
 int psp_keep(const char *name);
+void sceGuSendCommandi(int cmd, int argument); /* pspgu: the level pass's BASE and CALL words */
 void sceKernelDcacheWritebackRange(const void *p, unsigned int size);
 unsigned int sceKernelMaxFreeMemSize(void);
 int psp_geo_external(unsigned int address);
@@ -474,6 +477,63 @@ void drawbox_level_free(void)
 	level.bsp_index = -1;
 	if (psp_keep("bakesteps"))
 		platform_log("bakesteps: freed");
+}
+
+/* d1-pass step 1, the level pass (spec section 1, the frame's step 2): for
+ * each visible cluster (VIS's answer, mevisland's rendered_clusters as
+ * psp_mevisland_collect copies them into the frame), a BASE and CALL to each
+ * of its opaque chunks' baked lists, as psp_ge.c sends its sub-lists (pspgu's
+ * sceGuCallList without its stall update). A chunk with no list (its material
+ * has no pool) is drawn by the old path's floats; fog-plane and see-through
+ * chunks go to the transparent queue (a later step). Not yet set here (later
+ * steps of d1-pass): the bind and fog slots' words, the lightmap switch, the
+ * frame's per-frame passes, and gu_states after the CALLs; a cluster index
+ * outside LEVEL's table is skipped and counted */
+static struct { unsigned long frames, clusters, calls, skipped; } pass_counts;
+
+void drawbox_level_pass(short const *clusters, long cluster_count)
+{
+	long i;
+
+	if (!level.chunks)
+		return;
+	pass_counts.frames++;
+	for (i = 0; i < cluster_count; i++)
+	{
+		struct drawbox_cluster const *cluster;
+		struct drawbox_chunk const *chunk, *end;
+
+		if (clusters[i] < 0 || clusters[i] >= level.cluster_count)
+		{
+			pass_counts.skipped++;
+			continue;
+		}
+		pass_counts.clusters++;
+		cluster = &level.clusters[clusters[i]];
+		chunk = level.chunks + cluster->first_chunk;
+		end = chunk + cluster->chunk_count;
+		for (; chunk < end; chunk++)
+		{
+			unsigned int at;
+
+			if (chunk->pass != DRAWBOX_PASS_OPAQUE || chunk->list_at == DRAWBOX_NONE || chunk->list_words == 0)
+				continue;
+			at = (unsigned int)(level.block + chunk->list_at);
+			sceGuSendCommandi(GE_BASE, (int)((at >> 8) & 0xf0000u));
+			sceGuSendCommandi(GE_CALL, (int)(at & 0xffffffu));
+			pass_counts.calls++;
+		}
+	}
+}
+
+/* the pass's counts since the map began (frames, clusters drawn, list CALLs,
+ * clusters skipped), for a log line */
+void drawbox_level_pass_counts(unsigned long counts[4])
+{
+	counts[0] = pass_counts.frames;
+	counts[1] = pass_counts.clusters;
+	counts[2] = pass_counts.calls;
+	counts[3] = pass_counts.skipped;
 }
 
 /* the material's pack address and whether its lightmap's vertices follow its

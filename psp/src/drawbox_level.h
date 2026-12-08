@@ -36,4 +36,10 @@ void drawbox_level_origin_hop(const float held_at[3]);
 /* calls of drawbox_level_origin_hop since the map began, for the 300-frame line */
 unsigned long drawbox_level_hop_count(void);
 
+/* the level pass (d1-pass; spec section 1, step 2): CALLs the opaque chunks'
+ * baked lists of the frame's visible clusters (rendered_clusters' indices) */
+void drawbox_level_pass(short const *clusters, long cluster_count);
+/* frames, clusters drawn, list CALLs, clusters skipped, since the map began */
+void drawbox_level_pass_counts(unsigned long counts[4]);
+
 #endif
