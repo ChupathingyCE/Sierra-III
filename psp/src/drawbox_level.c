@@ -30,6 +30,10 @@
 struct structure_bsp;
 void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index) { (void)bsp; (void)bsp_index; }
 void drawbox_level_free(void) {}
+int drawbox_level_get_texcoords(unsigned int key, int vertex_index, float *uv, float *lightmap_uv)
+{ (void)key; (void)vertex_index; (void)uv; (void)lightmap_uv; return 0; }
+int drawbox_level_get_vertex_lighting(unsigned int key, int vertex_index, unsigned int *normal, unsigned int *radiosity)
+{ (void)key; (void)vertex_index; (void)normal; (void)radiosity; return 0; }
 #else
 
 #include "cseries.h"
@@ -76,6 +80,12 @@ struct drawbox_material
 	unsigned int base_key, lightmap_key, color, alpha_tested;
 	unsigned int matrix_at;
 	unsigned int base_slot_at, lightmap_slot_at; /* its keys' bind slots */
+	/* d1-access-a: the tag vertices in the pack, as the copies' key (the
+	 * vertex buffer's hardware_format[1]); 0 when not the compressed kind in
+	 * the pack. vertex_lit: the lightmap's 8 B vertices follow the material's */
+	unsigned int vertex_address;
+	long vertex_count;
+	unsigned int vertex_lit;
 };
 
 /* the material matrix table: per material its GE model matrix (lattice to
@@ -810,6 +820,9 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 		memset(pool, 0, sizeof(*pool));
 		pool->base_at = pool->lightmap_at = DRAWBOX_NONE;
 		pool->matrix_at = (unsigned int)((char *)(level.matrices + DRAWBOX_MATRIX_WORDS * k) - level.block);
+		pool->vertex_address = address;
+		pool->vertex_count = address ? count : 0;
+		pool->vertex_lit = address && lit;
 		if (steps)
 			platform_log("bakesteps: pool %ld: %ld vertices at %08x, lit %d, at %u", k, count, address, lit, at);
 		material_state(bsp, lightmap, material, address && lit, pool);
@@ -927,6 +940,78 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 			list_parts.r2_pass, list_parts.r3_calls, (unsigned long)level.slot_count * DRAWBOX_SLOT_WORDS,
 			(unsigned int)DRAWBOX_FOG_SLOT_WORDS, sorted, psp_heap_room_kb(), sceKernelMaxFreeMemSize() / 1024);
 	}
+}
+
+/* d1-access-a: the two lookup readers' accessors (object lighting's
+ * sample_lightmap, psp_fixups.py FIXES_36). The material by its key in LEVEL's
+ * table (the last one found first: a sample asks one material's three
+ * vertices), then the vertex's words read from the pack as level_stream_get's
+ * copy takes them (psp_ge.c:10044-10045, :10058-10060): one synchronous read a
+ * word pair, no copy and no drain. 0 when the key isn't a pooled BSP's
+ * material in the pack or the index is past its vertices */
+static long material_last = 0;
+
+static struct drawbox_material const *material_of_key(unsigned int key, int vertex_index)
+{
+	long k;
+
+	if (!level.materials || key == 0 || vertex_index < 0)
+		return NULL;
+	if (material_last >= level.material_count || level.materials[material_last].vertex_address != key)
+	{
+		for (k = 0; k < level.material_count && level.materials[k].vertex_address != key; k++)
+			;
+		if (k == level.material_count)
+			return NULL;
+		material_last = k;
+	}
+	return vertex_index < level.materials[material_last].vertex_count ? &level.materials[material_last] : NULL;
+}
+
+static int vertex_words(struct drawbox_material const *material, int vertex_index, unsigned int offset, void *out,
+	unsigned int size, int lightmap)
+{
+	unsigned int stride = psp_geo_level_stride();
+	unsigned int at = lightmap ? material->vertex_address + stride * (unsigned int)material->vertex_count +
+		8u * (unsigned int)vertex_index : material->vertex_address + stride * (unsigned int)vertex_index;
+
+	return psp_geo_pack_read(at + offset, out, size) == (int)size;
+}
+
+int drawbox_level_get_texcoords(unsigned int key, int vertex_index, float *uv, float *lightmap_uv)
+{
+	struct drawbox_material const *material = material_of_key(key, vertex_index);
+	float base[2];
+	short texcoord[2];
+
+	if (!material || !vertex_words(material, vertex_index, psp_geo_level_stride() - 8, base, 8, 0))
+		return 0;
+	if (material->vertex_lit)
+	{
+		if (!vertex_words(material, vertex_index, 4, texcoord, 4, 1))
+			return 0;
+		lightmap_uv[0] = (texcoord[0] * 2.0f + 1.0f) * (1.0f / 65535.0f);
+		lightmap_uv[1] = (texcoord[1] * 2.0f + 1.0f) * (1.0f / 65535.0f);
+	}
+	else
+		lightmap_uv[0] = lightmap_uv[1] = 0.0f;
+	uv[0] = base[0];
+	uv[1] = base[1];
+	return 1;
+}
+
+int drawbox_level_get_vertex_lighting(unsigned int key, int vertex_index, unsigned int *normal, unsigned int *radiosity)
+{
+	struct drawbox_material const *material = material_of_key(key, vertex_index);
+	unsigned int word[1];
+
+	if (!material || !vertex_words(material, vertex_index, 12, word, 4, 0))
+		return 0;
+	*normal = word[0];
+	*radiosity = 0;
+	if (material->vertex_lit && !vertex_words(material, vertex_index, 0, radiosity, 4, 1))
+		return 0;
+	return 1;
 }
 
 #endif /* PSP_DRAWBOX_EMPTY */

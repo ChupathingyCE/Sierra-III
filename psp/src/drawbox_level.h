@@ -28,5 +28,10 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index);
 void drawbox_level_free(void);
 /* the material matrix table rewritten from a new held origin (spec section 4) */
 void drawbox_level_matrices(float const origin[3]);
+/* d1-access-a: object lighting's two lookups, answered from LEVEL's material
+ * table and the pack (psp_ge_level_vertex_texcoords and _lighting's answers):
+ * 1 with the words, 0 when the key or index isn't LEVEL's */
+int drawbox_level_get_texcoords(unsigned int key, int vertex_index, float *uv, float *lightmap_uv);
+int drawbox_level_get_vertex_lighting(unsigned int key, int vertex_index, unsigned int *normal, unsigned int *radiosity);
 
 #endif
