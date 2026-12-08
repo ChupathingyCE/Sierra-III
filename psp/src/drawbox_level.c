@@ -67,6 +67,7 @@ int psp_geo_pack_read(unsigned int address, void *to, unsigned int size);
 unsigned int psp_geo_level_stride(void);
 int psp_tex_slot_words(unsigned int key, unsigned int *w, unsigned int *address, int *has_alpha);
 unsigned int psp_ge_fog_color_now(void);
+extern long psp_structure_vertex_stride; /* psp_geo.c: 6 a packed map, 32 an old one */
 extern int gu_states; /* pspgu's (guInternal.h): the CPU's copy of the GE's switches */
 /* pspgum's matrix state (gumInternal.h), for the model matrix after the pass's
  * CALLs; matrices as void * here, the unit takes no SDK header */
@@ -232,13 +233,6 @@ struct drawbox_cluster
 
 typedef char drawbox_chunk_size_check[sizeof(struct drawbox_chunk) == 32 ? 1 : -1];
 typedef char drawbox_cluster_size_check[sizeof(struct drawbox_cluster) == 8 ? 1 : -1];
-
-/* a leaf's surface reference as the tag holds it (8 B: surface, bsp3d node;
- * structures.c checks the size, the type isn't in a header) */
-struct drawbox_surface_reference
-{
-	long surface_index, bsp3d_node_index;
-};
 
 #define DRAWBOX_NONE 0xffffffffu
 #define DRAWBOX_ALIGN(n) (((n) + 15u) & ~15u)
@@ -907,8 +901,10 @@ static void walk_chunks(struct structure_bsp *bsp, struct structure_material *co
 	long cluster, surfaces = bsp->surfaces.count, bytes = surfaces / 8 + 1;
 	struct structure_leaf *leaves = bsp->leaves.count > 0 ?
 		TAG_BLOCK_GET_ELEMENT(&bsp->leaves, 0, struct structure_leaf) : NULL;
-	struct drawbox_surface_reference *references = bsp->surface_references.count > 0 ?
-		TAG_BLOCK_GET_ELEMENT(&bsp->surface_references, 0, struct drawbox_surface_reference) : NULL;
+	/* a packed map's references are 2 unsigned shorts, an old one's 2 longs
+	 * (the engine's psp_surface_reference, psp_fixups.py) */
+	int packed_references = psp_structure_vertex_stride == 6;
+	void const *references = bsp->surface_references.count > 0 ? (void const *)bsp->surface_references.address : NULL;
 	struct structure_surface *surface_list = surfaces > 0 ?
 		TAG_BLOCK_GET_ELEMENT(&bsp->surfaces, 0, struct structure_surface) : NULL;
 
@@ -939,7 +935,8 @@ static void walk_chunks(struct structure_bsp *bsp, struct structure_material *co
 
 				if (reference < 0 || reference >= bsp->surface_references.count)
 					continue;
-				s = references[reference].surface_index;
+				s = packed_references ? (long)((unsigned short const *)references)[2 * reference] :
+					((long const *)references)[2 * reference];
 				if (s >= 0 && s < surfaces)
 					bits[s >> 3] |= (unsigned char)(1 << (s & 7));
 			}
