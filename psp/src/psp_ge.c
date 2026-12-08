@@ -7836,6 +7836,13 @@ static unsigned long arena_heap_live = 0;
 static unsigned int arena_largest = 0, carve_largest = 0;
 static int level_stream_let_go_oldest(void);
 static void level_stream_let_go(struct level_stream *stream);
+#if defined(PSP_DRAWBOX)
+/* d1-rd-see: set while copy_alloc lets copies go, so a copy drawn last frame
+(due this frame) is spared and copy_alloc takes its fallback instead;
+spared_due counts those stops */
+static int let_go_spare_due = 0;
+static unsigned long spared_due = 0;
+#endif
 
 /* ---------- the level carve
 
@@ -8100,8 +8107,20 @@ static void *copy_alloc(unsigned int bytes, void **owner)
 		seelet_need = size;
 		seelet_owner = owner;
 #endif
+#if defined(PSP_DRAWBOX)
+		/* d1-rd-see (d1rdsee15): the arena is best-fit, so a big rebuild can
+		let go copies drawn last frame that are due again this one (wall 60's
+		22,048 B rebuild let walls 57/66/67/58 go at 61, all drawn at 60). The
+		loop stops at such a copy; the asker then takes the fallback below: the
+		heap if its reserve allows, else refused (carve_want), and the draw
+		reads the level's own data */
+		let_go_spare_due = 1;
+#endif
 		while (!(pointer = rooms_take(size, owner)) && level_stream_let_go_oldest())
 			arena_let_go++;
+#if defined(PSP_DRAWBOX)
+		let_go_spare_due = 0;
+#endif
 		if (pointer)
 			return pointer;
 		if (arena_squeeze > 0)
@@ -21527,6 +21546,9 @@ static void seelet_print(void)
 			seeask_rows[k].wall, seeask_rows[k].count, seeask_rows[k].victims_bake,
 			seeask_rows[k].first, seeask_rows[k].last, seeask_rows[k].need);
 	platform_log("seeask: %u askers, %u past the table", seeask_count, seeask_over);
+#if defined(PSP_DRAWBOX)
+	platform_log("seeask: %lu let-go loops stopped at a copy due this frame", spared_due);
+#endif
 	for (k = 0; k < seesite_count; k++)
 	{
 		const unsigned int *b = seesite_rows[k].built, *h = seesite_rows[k].hits;
@@ -23842,6 +23864,14 @@ static int level_stream_let_go_oldest(void)
 	}
 	if (oldest < 0)
 		return 0;
+#if defined(PSP_DRAWBOX)
+	/* the oldest drawn last frame: so is every other candidate */
+	if (let_go_spare_due && level_streams[oldest].last_frame + 1 == ge_hot.stream_frame)
+	{
+		spared_due++;
+		return 0;
+	}
+#endif
 	psp_ge_show3_reuse(SHOW3_LEVEL, level_streams[oldest].last_frame);
 	level_stream_let_go(&level_streams[oldest]);
 	return 1;
