@@ -4401,6 +4401,15 @@ static void gebusy_finish(int id)
 	gebusy_finishes++;
 }
 
+/* "bustoll" (psp/profile/main.c): the GE's running bit the profiler's timer
+reads is gebusy2's own word, 1 from a list's first SIGNAL to its finish. Only
+the main CPU writes it (the GE's callbacks run there, the ME's chunks too), so
+the timer, also on the main CPU, reads it cached. 0 throughout without gebusy2 */
+volatile unsigned int *psp_ge_busy_word(void)
+{
+	return &gebusy_in_list;
+}
+
 /* geshow3: the GE reached a list's finish (a shown frame's carries its id) */
 static void show3_finish_callback(int id)
 {

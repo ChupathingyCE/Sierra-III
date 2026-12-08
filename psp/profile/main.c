@@ -75,6 +75,18 @@ struct totals
 	/* "framepic" (docs/frame_picture.md): the game's struct framepic_block,
 	0 without it; read at each halo_profile_box call */
 	volatile unsigned int framepic_block;
+	/* "bustoll" (task bt-toll): the bus's toll a KB with the GE busy and
+	idle. The game sets toll_wanted, toll_period (system timer counts) and
+	toll_ge_word (the address of its gebusy_in_list, psp_ge.c: 1 while the
+	GE runs a list it has signalled in, a word only the main CPU writes) before
+	the module starts; a system timer's interrupt here (pcsample's own, at its
+	period, when that is on) then adds the CPU cycles (1), memory wait (3),
+	D-cache misses (13) and writebacks (14) since its last beat into
+	toll[phase][GE idle 0, busy 1], and counts the beats. toll_period is the
+	period used */
+	volatile unsigned int toll_wanted, toll_period, toll_ge_word, toll_timer;
+	volatile unsigned int toll_samples[PHASES][2];
+	volatile unsigned long long toll[PHASES][2][4];
 };
 
 static struct totals *table = 0;
@@ -401,6 +413,37 @@ int halo_profile_totals(unsigned long long *out)
 	return 0;
 }
 
+/* "bustoll": the counters since the last beat, to the phase running now and
+the GE's state now (the beat before's state is unknown at a 100 us period;
+the error is a beat's share at each change, and averages out). Interrupt
+context: no calls */
+static const unsigned char toll_registers[4] = { 1, 3, 13, 14 };
+static unsigned int toll_last[4];
+static int toll_started = 0;
+
+static void toll_sample(void)
+{
+	unsigned int ge = *(volatile unsigned int *)table->toll_ge_word != 0, phase = phase_current & (PHASES - 1), k;
+
+	for (k = 0; k < 4; k++)
+	{
+		unsigned int now = PROFILER[1 + toll_registers[k]];
+
+		if (toll_started)
+			table->toll[phase][ge][k] += now - toll_last[k];
+		toll_last[k] = now;
+	}
+	if (toll_started)
+		table->toll_samples[phase][ge]++;
+	toll_started = 1;
+}
+
+static int toll_handler(void)
+{
+	toll_sample();
+	return -1;
+}
+
 /* the PC sampler's interrupt: the interrupted PC is still in cop0's EPC
 while the handler runs (the dispatcher returns through it); on the PSP the
 samples land in the game's known hot code, the kernel's share small */
@@ -408,6 +451,8 @@ static int pc_handler(void)
 {
 	unsigned int epc, offset;
 
+	if (table->toll_wanted)
+		toll_sample();
 	__asm__ volatile ("mfc0 %0, $14" : "=r"(epc));
 	table->pc_samples++;
 	offset = epc - table->pc_base;
@@ -519,18 +564,41 @@ int module_start(SceSize args, void *argp)
 		clock_last = sceKernelGetSystemTimeWide();
 		system_clocks(&idle_last, &switches_last);
 	}
+	/* "bustoll": its word in the game's memory, or no toll */
+	if (table->toll_wanted && ((table->toll_ge_word & 0x1FFFFFFFu) < 0x08800000u ||
+		(table->toll_ge_word & 0x1FFFFFFFu) + 4 > 0x0A000000u || (table->toll_ge_word & 3)))
+		table->toll_wanted = 0;
 	if (table->pc_wanted && table->pc_counts >= 0x08800000 && table->pc_bins && table->pc_shift < 16 &&
 		table->pc_counts + table->pc_bins * 4 * (table->pc_tables >= 4 ? 4 : table->pc_tables >= 3 ? 3 : 2) <= 0x0A000000)
 	{
 		SceSysTimerId timer = sceSTimerAlloc();
 
 		table->pc_timer = (unsigned int)timer;
+		table->toll_timer = (unsigned int)timer;
 		if (timer >= 0)
 		{
 			/* at least ~0.1 ms between samples (~48 counts a microsecond): a
 			shorter period starves the game and the PSP restarts */
-			sceSTimerSetHandler(timer, table->pc_period >= 4194 ? (int)table->pc_period : 41943, pc_handler, 0);
+			int period = table->pc_period >= 4194 ? (int)table->pc_period : 41943;
+
+			sceSTimerSetHandler(timer, period, pc_handler, 0);
 			sceSTimerStartCount(timer);
+			table->toll_period = (unsigned int)period;
+		}
+	}
+	else if (table->toll_wanted)
+	{
+		/* "bustoll" without pcsample: a timer of its own, the same floor */
+		SceSysTimerId timer = sceSTimerAlloc();
+
+		table->toll_timer = (unsigned int)timer;
+		if (timer >= 0)
+		{
+			int period = table->toll_period >= 4194 ? (int)table->toll_period : 41943;
+
+			sceSTimerSetHandler(timer, period, toll_handler, 0);
+			sceSTimerStartCount(timer);
+			table->toll_period = (unsigned int)period;
 		}
 	}
 	thread = sceKernelCreateThread("halo profiler", sampler, 0x10, 0x800, 0, 0);
@@ -547,6 +615,11 @@ int module_stop(SceSize args, void *argp)
 	{
 		sceSTimerStopCount((SceSysTimerId)table->pc_timer);
 		sceSTimerFree((SceSysTimerId)table->pc_timer);
+	}
+	else if (table && table->toll_wanted && (int)table->toll_timer >= 0 && table->toll_timer)
+	{
+		sceSTimerStopCount((SceSysTimerId)table->toll_timer);
+		sceSTimerFree((SceSysTimerId)table->toll_timer);
 	}
 	return 0;
 }

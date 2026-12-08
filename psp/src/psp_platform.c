@@ -4098,6 +4098,12 @@ static struct
 	volatile unsigned int pc_tables, pc_kernel_by_phase[HW_PHASES];
 	/* "framepic": its block (psp_framepic.c), 0 without it */
 	volatile unsigned int framepic_block;
+	/* "bustoll" (psp/profile/main.c): per phase, with the GE idle (0) and
+	busy (1), CPU cycles, memory wait, D-cache misses, writebacks, and the
+	timer's beats that added them */
+	volatile unsigned int toll_wanted, toll_period, toll_ge_word, toll_timer;
+	volatile unsigned int toll_samples[HW_PHASES][2];
+	volatile unsigned long long toll[HW_PHASES][2][4];
 } hwprofile __attribute__((aligned(64)));
 /* "pcsample": 512-byte bins over the program's code, the tick's and the
 drawing's (~54 KB for 3.5 MB of code); written to log/pcsample.txt every
@@ -4204,6 +4210,20 @@ static void hwprofile_start(const char *eboot_path)
 		}
 		platform_log("pcsample: %s (%u bins of %u bytes from %08x, %u KB)", counts ? "on" : "no room",
 			bins, 1u << PC_SHIFT, (unsigned int)_ftext, bins * (hwprofile.pc_tables ? hwprofile.pc_tables : 2) * 4 / 1024);
+	}
+	if (psp_keep("bustoll"))
+	{
+		/* the bus's toll a KB, GE busy against idle (task bt-toll): the
+		module's timer reads gebusy2's word (psp_ge.c), so without gebusy2 every
+		beat counts as idle. 4800 counts, ~100 us (~48 a microsecond, pcsample's
+		reading); with pcsample on, its timer and period serve both */
+		extern volatile unsigned int *psp_ge_busy_word(void);
+
+		hwprofile.toll_ge_word = (unsigned int)psp_ge_busy_word();
+		hwprofile.toll_period = (unsigned int)psp_keep_number("tollperiod", 4800);
+		hwprofile.toll_wanted = 1;
+		platform_log("bustoll: on (period %u counts asked, GE word %08x, gebusy %s)", hwprofile.toll_period,
+			hwprofile.toll_ge_word, psp_keep("gebusy2") || psp_keep("gebusy") ? "on" : "off: every beat idle");
 	}
 #ifdef PSP_FRAMEPIC
 	{
@@ -4445,6 +4465,43 @@ static void hwprofile_report(void)
 			}
 		}
 		platform_log("hardware by phase, continued:%s", line);
+	}
+	if (hwprofile.toll_wanted)
+	{
+		/* "bustoll": the tick's and the drawing's toll since the last
+		heartbeat, GE busy against idle. A line moved is a D-cache miss or a
+		writeback, 64 bytes, 16 a KB; wait cycles a line at 333 MHz give
+		microseconds a KB (x * 16 / 333). The raw wait cycles and lines are
+		printed too, so toolbox/bustoll.py sums windows before dividing */
+		static const char *const toll_names[3] = { "other", "tick", "drawing" };
+		static unsigned long long toll_last[3][2][4];
+		static unsigned int toll_samples_last[3][2];
+		int phase, ge;
+
+		for (phase = 1; phase <= 2; phase++)
+		{
+			unsigned long long t[2][4];
+			unsigned int n[2];
+			double x[2];
+
+			for (ge = 0; ge < 2; ge++)
+			{
+				for (k = 0; k < 4; k++)
+				{
+					unsigned long long now = hwprofile.toll[phase][ge][k];
+
+					t[ge][k] = now - toll_last[phase][ge][k];
+					toll_last[phase][ge][k] = now;
+				}
+				n[ge] = hwprofile.toll_samples[phase][ge] - toll_samples_last[phase][ge];
+				toll_samples_last[phase][ge] = hwprofile.toll_samples[phase][ge];
+				x[ge] = t[ge][2] + t[ge][3] ? (double)t[ge][1] / (double)(t[ge][2] + t[ge][3]) : 0.0;
+			}
+			platform_log("bustoll: %s: cycles M GE busy %.2f idle %.2f; wait cycles a line busy %.1f idle %.1f; us a KB busy %.3f idle %.3f; samples %u (busy %u idle %u); wait M busy %.3f idle %.3f; lines busy %u idle %u; period %u timer %d",
+				toll_names[phase], t[1][0] / 1e6, t[0][0] / 1e6, x[1], x[0], x[1] * 16.0 / 333.0, x[0] * 16.0 / 333.0,
+				n[0] + n[1], n[1], n[0], t[1][1] / 1e6, t[0][1] / 1e6, (unsigned int)(t[1][2] + t[1][3]), (unsigned int)(t[0][2] + t[0][3]),
+				hwprofile.toll_period, (int)hwprofile.toll_timer);
+		}
 	}
 	{
 		/* Each phase's share of the clock: the system counter (0) runs at
