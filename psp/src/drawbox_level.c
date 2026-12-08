@@ -32,7 +32,7 @@ struct structure_bsp;
 void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index) { (void)bsp; (void)bsp_index; }
 void drawbox_level_free(void) {}
 void drawbox_level_pass(short const *clusters, long cluster_count) { (void)clusters; (void)cluster_count; }
-void drawbox_level_pass_counts(unsigned long counts[6]) { counts[0] = counts[1] = counts[2] = counts[3] = counts[4] = counts[5] = 0; }
+void drawbox_level_pass_counts(unsigned long counts[7]) { counts[0] = counts[1] = counts[2] = counts[3] = counts[4] = counts[5] = counts[6] = 0; }
 #else
 
 #include "cseries.h"
@@ -418,8 +418,9 @@ static unsigned int bake_list(struct drawbox_chunk *chunk, unsigned int *w, unsi
 		w = emit_address(w, GE_CALL, level.fog_slot);
 		*w++ = GE_CMD(GE_DEPTH_MASK, 0);
 		*w++ = GE_CMD(GE_DEPTH_FUNC, GE_GEQUAL);
-		/* off until the level pass binds the page (TODO d1-pass): the old
-		 * path skips pass 2 when psp_tex_bind_lightmap fails */
+		/* off until the level pass binds the page (lightmap_switch_set: its
+		 * target is the list's five tail words below): the old path skips
+		 * pass 2 when psp_tex_bind_lightmap fails */
 		emit_address(jump, GE_JUMP, w);
 		list_parts.r2_switch += 2;
 		list_parts.r3_calls += 4; /* the lightmap slot's and the fog slot's CALLs */
@@ -492,11 +493,12 @@ void drawbox_level_free(void)
  * sceGuCallList without its stall update). A chunk with no list (its material
  * has no pool) is drawn by the old path's floats; fog-plane and see-through
  * chunks go to the transparent queue (a later step). Step 2: the bind slots a
- * chunk CALLs are brought up to date before its CALL (slot_refresh). Not yet
- * set here (later steps of d1-pass): the fog slot's words, the lightmap
- * switch, the frame's per-frame passes, and gu_states after the CALLs; a
+ * chunk CALLs are brought up to date before its CALL (slot_refresh), and
+ * step 2b its lightmap pass switched to match its lightmap slot
+ * (lightmap_switch_set). Not yet set here (later steps of d1-pass): the fog
+ * slot's words, the frame's per-frame passes, and gu_states after the CALLs; a
  * cluster index outside LEVEL's table is skipped and counted */
-static struct { unsigned long frames, clusters, calls, skipped, binds, unbound; } pass_counts;
+static struct { unsigned long frames, clusters, calls, skipped, binds, unbound, switches; } pass_counts;
 
 /* a bind slot (its offset into the block) brought up to date, once a frame:
  * its texture asked for (psp_tex_slot_words: brought in, counted used this
@@ -556,6 +558,47 @@ static void slot_refresh(unsigned int slot_offset)
 	pass_counts.binds++;
 }
 
+/* d1-pass step 2b: a chunk's lightmap pass switched on when its lightmap slot
+ * binds a page (the slot record's word 2), off when it doesn't, as the old
+ * path skips pass 2 when psp_tex_bind_lightmap fails. Off is bake_list's BASE
+ * and JUMP past the pass, to the list's five tail words (TEX_SCALE_U and V,
+ * TEXTURE, CULL, RET); on is two NOPs. Written only when it flips, in the
+ * order that keeps every middle state whole for a list the GE may still be
+ * drawing: on, the JUMP first (a lone BASE is harmless, every address word
+ * after it sets its own); off, the BASE first, then the JUMP */
+static void lightmap_switch_set(struct drawbox_chunk const *chunk, unsigned int slot_offset)
+{
+	unsigned int *list, *at, *keys, off[2];
+	long k;
+	int on, is_on;
+
+	if (chunk->lightmap_switch == 0 || slot_offset == DRAWBOX_NONE)
+		return;
+	k = (long)((slot_offset - (unsigned int)((char *)level.slots - level.block)) / (DRAWBOX_SLOT_WORDS * 4));
+	keys = level.slot_keys + DRAWBOX_SLOT_KEY_WORDS * k;
+	on = keys[2] != 0;
+	list = (unsigned int *)(level.block + chunk->list_at);
+	at = list + chunk->lightmap_switch;
+	is_on = at[1] == GE_CMD(GE_NOP, 0);
+	if (on == is_on)
+		return;
+	if (on)
+	{
+		at[1] = GE_CMD(GE_NOP, 0);
+		sceKernelDcacheWritebackRange(at, 8);
+		at[0] = GE_CMD(GE_NOP, 0);
+	}
+	else
+	{
+		emit_address(off, GE_JUMP, list + chunk->list_words - 5);
+		at[0] = off[0];
+		sceKernelDcacheWritebackRange(at, 8);
+		at[1] = off[1];
+	}
+	sceKernelDcacheWritebackRange(at, 8);
+	pass_counts.switches++;
+}
+
 void drawbox_level_pass(short const *clusters, long cluster_count)
 {
 	long i;
@@ -587,8 +630,11 @@ void drawbox_level_pass(short const *clusters, long cluster_count)
 			material = &level.materials[chunk->material];
 			slot_refresh(material->base_slot_at);
 			if (material->lightmap_at != DRAWBOX_NONE)
+			{
 				slot_refresh(material->lightmap_slot_at);
-			at = (unsigned int)(level.block + chunk->list_at);
+				lightmap_switch_set(chunk, material->lightmap_slot_at);
+			}
+			at =(unsigned int)(level.block + chunk->list_at);
 			sceGuSendCommandi(GE_BASE, (int)((at >> 8) & 0xf0000u));
 			sceGuSendCommandi(GE_CALL, (int)(at & 0xffffffu));
 			pass_counts.calls++;
@@ -598,9 +644,10 @@ void drawbox_level_pass(short const *clusters, long cluster_count)
 
 /* the pass's counts since the map began (frames, clusters drawn, list CALLs,
  * clusters skipped, slots rewritten bound, slot asks that found the texture
- * not resident), for a log line */
-void drawbox_level_pass_counts(unsigned long counts[6])
+ * not resident, lightmap switches flipped), for a log line */
+void drawbox_level_pass_counts(unsigned long counts[7])
 {
+	counts[6] = pass_counts.switches;
 	counts[0] = pass_counts.frames;
 	counts[1] = pass_counts.clusters;
 	counts[2] = pass_counts.calls;

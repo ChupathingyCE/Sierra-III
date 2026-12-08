@@ -40,7 +40,8 @@ unsigned long drawbox_level_hop_count(void);
  * baked lists of the frame's visible clusters (rendered_clusters' indices) */
 void drawbox_level_pass(short const *clusters, long cluster_count);
 /* frames, clusters drawn, list CALLs, clusters skipped, slots rewritten bound,
- * slot asks finding the texture not resident, since the map began */
-void drawbox_level_pass_counts(unsigned long counts[6]);
+ * slot asks finding the texture not resident, lightmap switches flipped,
+ * since the map began */
+void drawbox_level_pass_counts(unsigned long counts[7]);
 
 #endif
