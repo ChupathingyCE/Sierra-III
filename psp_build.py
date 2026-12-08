@@ -695,7 +695,16 @@ COLD_PORT_UNITS = ("port/linux/src/port_config.c", "port/linux/src/xiso.c", "por
                    "psp/src/psp_chupa_platform.c", "psp/src/psp_tag_layouts.c", "psp/src/psp_bakecheck.c",
                    # mpb1: internet play runs on its own threads, a join's
                    # keys once; the ONLINE GAMES screen only in the menus
-                   "psp/src/psp_online.c", "psp/src/psp_internet.c") + INTERNET_UNITS
+                   "psp/src/psp_online.c", "psp/src/psp_internet.c",
+                   # up-heap9 (lead 2026-12-08 14:4x, heap cut (5)): objects grown in
+                   # the v0.9.1a rebase, none of them in the main CPU's profile rows
+                   # (b30 sierra-hw 48007559056, c20 48010719528). Not here, as frame
+                   # code: render_device_d3d8.c (rd_draw's replay: rasterizer_decals_draw,
+                   # 395 calls/s on b30) and d3d8_resources.c (D3DVertexBuffer_Lock a draw)
+                   "psp/src/psp_memory.c", "source/camera/camera_scripting.c", "source/cseries/errors.c",
+                   "port/linux/game/latency_meter.c", "port/linux/game/console_shell.c",
+                   "port/linux/game/stats_log.c", "port/linux/game/map_kind.c",
+                   "port/linux/game/spv3_mode.c") + INTERNET_UNITS
 def float_stubs(names):
     """the names among these declared anywhere in the mirror (a prototype or a
     definition) with a floating-point result (real, float, double): name to
