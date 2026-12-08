@@ -584,6 +584,7 @@ CPU's words for it: publish each stall address, and serve the ring's jobs
 between records (geinflight) */
 static int replay_inflight = 0;
 static PSP_MAIN_SIDE int replay_kinds_on = 0; /* "mekinds" (see defer_replay) */
+static PSP_MAIN_SIDE int emit_count_on = 0; /* "emitcount", with mekinds (task e-count; see emit_count_open) */
 static PSP_MAIN_SIDE int light_ring_look = 0; /* "lightringlook" (psp_ge_light_draw_body; psp_me.c) */
 static PSP_MAIN_SIDE int light_view_cull = 0; /* "lviewcull" (light_split_draws_nothing) */
 /* The flashlight's piece size as keep-word numbers (LSPLITCOARSE, the lab's
@@ -912,6 +913,9 @@ static void defer_frame_begin(void)
 					platform_log("GE: texpretouch: each recorded draw's textures read in as it is written down, for the replay's binds%s",
 						pretouch_all ? " (txptall: every texture a record names)" : "");
 				replay_kinds_on = psp_keep("mekinds") != 0;
+				emit_count_on = replay_kinds_on && psp_keep("emitcount") != 0;
+				if (emit_count_on)
+					platform_log("GE: emitcount: each effect kind's records, items and own time in the replay, beside mekinds");
 				light_ring_look = psp_keep("lightringlook") != 0;
 				light_view_cull = psp_keep("lviewcull") != 0;
 				light_piece_factor = psp_keep_number("lightpiece", 60) / 100.0f;
@@ -1587,6 +1591,32 @@ struct replay_kind_times
 	unsigned int runs[2];
 } __attribute__((aligned(64))); /* a line of its own: the ME writes it while the main CPU runs on */
 static struct replay_kind_times replay_kinds;
+
+/* emitcount (task e-count, with mekinds): per effect kind, the records, the
+items they carry (sprites, contrail vertices, decal quads, level triangles)
+and the record's own time, the see-through flush inside it taken out as
+mekinds takes it; each side apart. Written where mekinds' counts are */
+enum
+{
+	EMIT_CONTRAIL, EMIT_SPRITES, EMIT_DECAL, EMIT_QUEUED, EMIT_LEVEL_QUEUED, EMIT_TINT, EMIT_KINDS
+};
+struct emit_count_times
+{
+	unsigned long long queue[2][EMIT_KINDS]; /* [0] main CPU, us; [1] ME, cycles */
+	unsigned int records[2][EMIT_KINDS], items[2][EMIT_KINDS];
+	unsigned int mark, flush_before;
+	int open;                                /* the record being timed, or -1 */
+} __attribute__((aligned(64)));
+static struct emit_count_times emit_counts = { .open = -1 };
+static const char *const emit_kind_names[EMIT_KINDS] =
+{
+	"contrails", "sprites", "decals", "see-through queued", "see-through level queued", "tint"
+};
+static const char *const emit_item_names[EMIT_KINDS] =
+{
+	"vertices", "sprites", "quads", "items", "triangles", "items"
+};
+
 static const char *const replay_kind_names[REPLAY_KINDS] =
 {
 	[0] = "unknown", [DEFER_MODEL_BEGIN] = "model begin", [DEFER_MODEL_SHAPE] = "model shape",
@@ -1633,6 +1663,41 @@ static inline void replay_kinds_add(int side, int kind, unsigned int *mark)
 	*mark = now;
 }
 
+/* emitcount: a record of an effect kind begins (w its words); others leave
+nothing open */
+static __attribute__((noinline)) void emit_count_open(int side, int kind, const defer_word *w)
+{
+	int emit, items;
+
+	switch (kind)
+	{
+	case DEFER_CONTRAIL: emit = EMIT_CONTRAIL; items = w[0].i; break;
+	case DEFER_SPRITES: emit = EMIT_SPRITES; items = w[0].i; break;
+	case DEFER_DECAL: emit = EMIT_DECAL; items = w[1].i; break;
+	case DEFER_QUEUE_TRANSPARENT: emit = EMIT_QUEUED; items = 1; break;
+	case DEFER_QUEUE_LEVEL_TRANSPARENT: emit = EMIT_LEVEL_QUEUED; items = w[3].i; break;
+	case DEFER_SEETHROUGH_TINT: emit = EMIT_TINT; items = 1; break;
+	default: emit_counts.open = -1; return;
+	}
+	emit_counts.records[side][emit]++;
+	emit_counts.items[side][emit] += items > 0 ? (unsigned int)items : 0;
+	emit_counts.open = emit;
+	emit_counts.flush_before = (unsigned int)replay_kinds.ticks[side][REPLAY_FLUSH];
+	emit_counts.mark = replay_clock(side);
+}
+
+/* emitcount: the open record's time, less the see-through flush run inside it */
+static __attribute__((noinline)) void emit_count_close(int side)
+{
+	unsigned int now = replay_clock(side), flushed;
+
+	if (emit_counts.open < 0)
+		return;
+	flushed = (unsigned int)replay_kinds.ticks[side][REPLAY_FLUSH] - emit_counts.flush_before;
+	emit_counts.queue[side][emit_counts.open] += (now - emit_counts.mark) - flushed;
+	emit_counts.open = -1;
+}
+
 static void me_memo_keeps(void);
 static void me_memo_run_start(int job);
 /* 1 while psp_ge_me_replay runs its job: a run outside one forgets the
@@ -1672,7 +1737,11 @@ static void defer_replay(const defer_word *buffer, unsigned int used, int on_me)
 		which waits on both audio and the ring's jobs (perception's rays, the
 		poses), so they're served every record */
 		if (timed && kind_before >= 0)
+		{
+			if (emit_count_on)
+				emit_count_close(side);
 			replay_kinds_add(side, kind_before, &replay_timing_mark);
+		}
 		if (replay_inflight)
 			inflight_serve();
 		else if (on_me && (++records & 31) == 0)
@@ -1693,6 +1762,8 @@ static void defer_replay(const defer_word *buffer, unsigned int used, int on_me)
 			replay_timing = 1;
 			replay_timing_side = side;
 			replay_timing_kind = kind_before;
+			if (emit_count_on)
+				emit_count_open(side, kind, w);
 		}
 		switch (kind)
 		{
@@ -1874,8 +1945,29 @@ static void defer_replay(const defer_word *buffer, unsigned int used, int on_me)
 		}
 	}
 	if (timed && kind_before >= 0)
+	{
+		if (emit_count_on)
+			emit_count_close(side);
 		replay_kinds_add(side, kind_before, &replay_timing_mark);
+	}
 	replay_timing = timing_was;
+}
+
+/* emitcount: one line a side, each effect kind's records, items and own us a
+frame, beside mekinds' (under the log's 512) */
+static void emit_count_report(int side, float rate, unsigned int frames)
+{
+	char line[480];
+	int length, k;
+
+	length = snprintf(line, sizeof(line), "GE: emitcount, %s, a frame over %u frames (records/items, us):",
+		side ? "the ME" : "the main CPU", frames);
+	for (k = 0; k < EMIT_KINDS && length < (int)sizeof(line); k++)
+		length += snprintf(line + length, sizeof(line) - length, " %s %.1f/%.1f %s %.0f us;",
+			emit_kind_names[k], (float)emit_counts.records[side][k] / frames,
+			(float)emit_counts.items[side][k] / frames, emit_item_names[k],
+			(float)emit_counts.queue[side][k] / rate / frames);
+	platform_log("%s", line);
 }
 
 /* mekinds: the frames since the last report by kind, the largest first, each
@@ -1940,8 +2032,13 @@ static void replay_kinds_report(unsigned int frames)
 			length += size;
 		}
 		platform_log("%s", line);
+		if (emit_count_on)
+			emit_count_report(side, rate, frames);
 	}
 	memset(&replay_kinds, 0, sizeof(replay_kinds));
+	memset(emit_counts.queue, 0, sizeof(emit_counts.queue));
+	memset(emit_counts.records, 0, sizeof(emit_counts.records));
+	memset(emit_counts.items, 0, sizeof(emit_counts.items));
 }
 
 /* build 112: "gemeon" (with gedefer): the run carried out as the Media
