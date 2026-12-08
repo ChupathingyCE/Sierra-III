@@ -105,8 +105,14 @@ def nocoop():
 # - the bgfx renderer (HALO_BGFX, v0.9.0d): the PSP draws through its own GE
 #   path, and the GL device it never makes (psp_fixups.py, gl_never)
 # psp/src/psp_chupa.c answers what the game still calls in them
+# - v0.9.2c's Jolt Physics, Lua scripting and mods (HALO_JOLT, HALO_LUA,
+#   HALO_MODS: tools/linux_build.py:185, :127, :387 set them; nothing in
+#   halo_port_features.h does). Each is tested by #ifdef (lua_twiddlings.c:43,
+#   mod_sounds.c:47, lua_scripting.h:18, halo_port_features.h:388's
+#   ragdolls), so a -D...=0 as HALO_MCC's would leave them on: dropped here
 CHUPA_FLAGS_DROPPED = ("-DHALO_CUSTOM_EDITION", "-DHALO_GAME_BROWSER", "-DHALO_MAP_LIST",
-                       "-DHALO_COMPRESSED_MAPS", "-DHALO_BINK_FFMPEG", "-DHALO_BGFX")
+                       "-DHALO_COMPRESSED_MAPS", "-DHALO_BINK_FFMPEG", "-DHALO_BGFX",
+                       "-DHALO_JOLT", "-DHALO_LUA", "-DHALO_MODS")
 CHUPA_DESKTOP_UNITS = ("port/linux/game/ce_", "port/linux/game/browser_screen.c", "port/linux/game/server_browser.c",
                        "port/linux/game/game_events.c", "port/linux/game/game_list_claims.c",
                        "port/linux/game/game_stats.c", "port/linux/game/moderation_screen.c",
@@ -115,6 +121,9 @@ CHUPA_DESKTOP_UNITS = ("port/linux/game/ce_", "port/linux/game/browser_screen.c"
                        "port/linux/game/tag_schema_", "port/linux/game/tag_validate",
                        "port/linux/game/touch_game.c", "port/linux/game/hud_hires_tags.c",
                        "port/linux/game/structure_culling.c", "port/linux/game/object_bounds_cache.c",
+                       # (v0.9.2c's Jolt face, a C++ unit the Linux build's ninja lists
+                       # among the game's: no HALO_JOLT here, above)
+                       "port/linux/game/physics_jolt",
                        # (the 0.9.1 test build's CPU-made Xbox loading screen, 2.4 MB of
                        # .bss: the PSP's progress bar draws as before, psp_fixups.py)
                        "port/linux/game/loading_screen.c",
@@ -517,6 +526,10 @@ PSP = ["psp-gcc", "-G%d" % SMALLDATA, GAME_OPT, "-march=allegrex", "-ffp-contrac
        # upstream's virtual test gamepads (debug.test_gamepads), off as on the
        # consoles (halo_port_features.h): the PSP's tests drive psp_pad.c
        "-DHALO_CONSOLE_NO_TEST_GAMEPADS=1",
+       # v0.9.2c's draw-stream hash and GPU frame trace, developer tools that
+       # halo_port_features.h:164-174 turns off only under HALO_CONSOLE (the
+       # PSP builds as HALO_ANDROID): off, as on the consoles
+       "-DHALO_CONSOLE_NO_DRAW_HASH=1", "-DHALO_CONSOLE_NO_GPU_TRACE=1",
        ] + (["-DPSP_NO_INTERPOLATION=1"] if not INTERPOLATION else []) + [
        ] + (["-DPSP_MULTIPLAYER=1"] if MULTIPLAYER else []) + (["-DPSP_CONFIGFILE=1"] if os.environ.get("PSP_CONFIGFILE", "") == "1" else []) + (["-DPSP_MUSIC=1"] if MUSIC else []) + (["-DPSP_PADPATH=1"] if PADPATH else []) + (["-DPSP_FRAMEPIC=1"] if FRAMEPIC else []) + (["-DPSP_SNDSTREAM=1"] if SNDSTREAM else []) + (["-DPSP_CLAIMFILL=1"] if CLAIMFILL else []) + CAPTURE_DEFINES + (["-DPSP_MP_COOP=1"] if MULTIPLAYER and MP_COOP else []) + (["-DPSP_MP_HOST=1"] if MULTIPLAYER and MP_HOST else []) + (["-DPSP_MAP_CHECKS=1"] if MAP_CHECKS else []) + (["-DPSP_POOLS_XBOX=1"] if POOLS_XBOX else []) + (["-DPSP_RECON_64MB=1"] if BIG_RAM else []) + (["-DPSP_DEBUG_TOOLS=1"] if DEBUG_TOOLS else []) + (["-DHALO_CONSOLE_NO_DEBUG_TOOLS=1"] if DEADDEBUG else []) + (["-DPSP_TICK_STEPS=1"] if TICK_STEPS else []) + (["-DPSP_RECON=1"] if RECON else []) + (["-DPSP_MEPROBE=1"] if MEPROBE else []) + (["-DPSP_METRICS=1"] if METRICS else []) + (["-DPSP_STACKHOT=2"] if os.environ.get("PSP_STACKHOT", "2") == "2" else []) + (["-DPSP_PGO_GENERATE=1"] if PGO == "generate" else []) + os.environ.get("PSP_CFLAGS", "").split() + [
        # The fatal asserts are compiled out, unevaluated (X10): their checks

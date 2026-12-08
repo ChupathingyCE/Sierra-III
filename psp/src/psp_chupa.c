@@ -130,6 +130,16 @@ objects' bounding spheres for collision's object loops (psp_object_spheres,
 psp_fixups.py), and the engine's copy is never read; the game state's
 replace hook still names this */
 void object_bounds_cache_invalidate(void) {}
+/* v0.9.2c: HALO_PORT_CLUSTER_OBJECT_LISTS is on for any non-console
+(halo_port_features.h:331-335, the PSP builds as HALO_ANDROID), and
+collision_vector's cluster loop asks for the cluster's kept list
+(collisions.c:1377). No list, as a console's macro answers (collisions.c's
+#else, NULL): the loop walks the cluster's own references, as before */
+long const *object_bounds_cache_cluster_objects(short cluster_index, unsigned long flags, long *count)
+{
+	(void)cluster_index; (void)flags; (void)count;
+	return 0;
+}
 
 /* ---------- from the 0.9.1 test build (docs/chupa_rebase.md) */
 
