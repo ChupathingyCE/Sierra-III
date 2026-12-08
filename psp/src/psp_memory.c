@@ -510,7 +510,18 @@ void *platform_contiguous_alloc(unsigned long size, unsigned long alignment,
 		if (!result)
 			platform_log("XPhysicalAlloc: no %lu KB on the heap", size / 1024);
 		else if (extra)
+		{
+			static int vbguard_said;
+
 			guard_fill((unsigned long)result + size, (unsigned long)result, (unsigned long)result + size, creator);
+			/* the expect line: the first 4 guarded vertex buffers */
+			if (vbguard_said < 4)
+			{
+				vbguard_said++;
+				platform_log("vbguard: guarding 0x%08lx-0x%08lx, %lu B after it, made by %p", (unsigned long)result,
+					(unsigned long)result + size, (unsigned long)GUARD_BYTES, creator);
+			}
+		}
 	}
 	if (result)
 	{
