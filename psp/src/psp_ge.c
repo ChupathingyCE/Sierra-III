@@ -11960,6 +11960,133 @@ int psp_ge_box_crosses(const float low[3], const float high[3])
 	}
 	return far_cut_active && box_far > far_cut_at && box_near <= far_cut_at;
 }
+
+/* d1-pass round 3 (2b): the crossing chunks the pass cut, their triangles
+kept whole, the pieces' corners, and the chunks sent whole for want of list
+room; written where the pass runs (psp_ge's data, the replay's), read by the
+300-frame line */
+static unsigned long pass_cut_chunks = 0, pass_cut_kept = 0, pass_cut_corners = 0, pass_cut_full = 0;
+
+/* d1-pass round 3 (2b), the foreman's cut in the pass: a crossing chunk's
+triangles as the level draw takes them (psp_ge_draw_level_body's loop):
+kept whole, left out when wholly past one plane or the far clip, else cut
+(clip_triangle, clip_at_far). Run where the pass runs (the replay, maybe the
+ME), into the frame's display list memory (list_take, as that draw's kept
+copy and cut vertices), so nothing outlives the frame or is shared between
+windows. In: the chunk's run of indices, its material's two compact pools
+(lightmap_pool NULL: none) and lattice origin (world). Out: the kept indices
+(*kept_count of them) and the pieces as float vertices (u, v, x, y, z) for
+each pool, *corner_count each: positions and coordinates q / 32768, as the GE
+reads the 16-bit ones, so drawn through the material's own matrix and texture
+scales a corner the cut keeps lands on its kept neighbours' very point.
+Returns 0 when the list has no room (the caller CALLs the baked list whole) */
+int psp_ge_level_chunk_cut(const unsigned short *indices, unsigned int index_count, const void *base_pool,
+	const void *lightmap_pool, const float compact_origin[3], unsigned short **kept_out, unsigned int *kept_count,
+	void *corners_out[2], unsigned int *corner_count)
+{
+	const struct compact_vertex *base = (const struct compact_vertex *)base_pool;
+	const struct compact_vertex *lightmap = (const struct compact_vertex *)lightmap_pool;
+	const float q = 1.0f / 32768.0f;
+	struct cut_store pieces_store;
+	unsigned short *kept;
+	unsigned int index, kept_n = 0;
+	int cut_count = 0, which, k;
+
+	corners_out[0] = corners_out[1] = NULL;
+	*kept_out = NULL;
+	*kept_count = *corner_count = 0;
+	kept = (unsigned short *)list_take((int)(index_count * sizeof(unsigned short) + 3) & ~3);
+	if (!kept)
+	{
+		pass_cut_full++;
+		return 0;
+	}
+	far_cut_begin();
+	cut_store_begin(&pieces_store, cut_corners, MAXIMUM_CUT_CORNERS, CUT_LEVEL);
+	for (index = 0; index + 2 < index_count; index += 3)
+	{
+		const unsigned short *triangle = indices + index;
+		float corners[3][CORNER_FLOATS] = { { 0.0f } };
+		int bits[3], corner, planes, split;
+
+		for (corner = 0; corner < 3; corner++)
+		{
+			const struct compact_vertex *v = &base[triangle[corner]];
+			float world[3] = { compact_origin[0] + (float)v->x * COMPACT_STEP,
+				compact_origin[1] + (float)v->y * COMPACT_STEP, compact_origin[2] + (float)v->z * COMPACT_STEP };
+
+			to_camera(world, corners[corner]);
+			bits[corner] = outside(corners[corner]) | far_cut_code(corners[corner][2]);
+		}
+		planes = (bits[0] | bits[1] | bits[2]) & CODE_PLANES;
+		split = ((bits[0] | bits[1] | bits[2]) & CODE_FAR) == CODE_FAR;
+		if (!planes && !split)
+		{
+			kept[kept_n] = triangle[0];
+			kept[kept_n + 1] = triangle[1];
+			kept[kept_n + 2] = triangle[2];
+			kept_n += 3;
+			continue;
+		}
+		if (bits[0] & bits[1] & bits[2] & (CODE_PLANES | CODE_PAST))
+		{
+			culled_this_frame++;
+			if (!(bits[0] & bits[1] & bits[2] & CODE_PLANES))
+				far_cut_dropped++;
+			continue;
+		}
+		for (corner = 0; corner < 3; corner++)
+		{
+			const struct compact_vertex *v = &base[triangle[corner]];
+
+			corners[corner][3] = (float)v->u * q;
+			corners[corner][4] = (float)v->v * q;
+			corners[corner][5] = lightmap ? (float)lightmap[triangle[corner]].u * q : 0.0f;
+			corners[corner][6] = lightmap ? (float)lightmap[triangle[corner]].v * q : 0.0f;
+			corners[corner][7] = (float)v->x * q;
+			corners[corner][8] = (float)v->y * q;
+			corners[corner][9] = (float)v->z * q;
+		}
+		cut_count += split ? clip_at_far(corners, planes, &pieces_store) : clip_triangle(corners, planes, &pieces_store);
+	}
+	if (cut_count > 0)
+	{
+		for (which = 0; which < (lightmap ? 2 : 1); which++)
+		{
+			struct ge_vertex *out = (struct ge_vertex *)list_take(cut_count * (int)sizeof(struct ge_vertex));
+
+			if (!out)
+			{
+				pass_cut_full++;
+				return 0;
+			}
+			for (k = 0; k < cut_count; k++)
+			{
+				const float *c = cut_at(&pieces_store, k);
+
+				out[k].u = c[which ? 5 : 3];
+				out[k].v = c[which ? 6 : 4];
+				out[k].x = c[7];
+				out[k].y = c[8];
+				out[k].z = c[9];
+			}
+			corners_out[which] = out;
+		}
+	}
+	*kept_out = kept;
+	*kept_count = kept_n;
+	*corner_count = (unsigned int)cut_count;
+	pass_cut_chunks++;
+	pass_cut_kept += kept_n / 3;
+	pass_cut_corners += (unsigned int)cut_count;
+	return 1;
+}
+
+/* the frame's list memory for a crossing chunk's scratch list (drawbox_level_pass) */
+void *psp_ge_list_take(int bytes)
+{
+	return list_take(bytes);
+}
 #endif
 
 /* ---------- objects: a model's parts, each drawn with one node's matrix
@@ -14454,8 +14581,9 @@ void psp_ge_pcv_report(void)
 
 		drawbox_level_pass_counts(counts);
 		if (counts[0])
-			platform_log("GE: drawbox: level pass frames %lu clusters %lu calls %lu skipped %lu binds %lu unbound %lu switches %lu crossing %lu crossing_most %lu",
-				counts[0], counts[1], counts[2], counts[3], counts[4], counts[5], counts[6], counts[7], counts[8]);
+			platform_log("GE: drawbox: level pass frames %lu clusters %lu calls %lu skipped %lu binds %lu unbound %lu switches %lu crossing %lu crossing_most %lu cut %lu kept %lu corners %lu full %lu",
+				counts[0], counts[1], counts[2], counts[3], counts[4], counts[5], counts[6], counts[7], counts[8],
+				pass_cut_chunks, pass_cut_kept, pass_cut_corners, pass_cut_full);
 	}
 #elif defined(PSP_DRAWLIST)
 	if (origin_held > 0 && origin_held_frames)

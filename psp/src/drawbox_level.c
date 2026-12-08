@@ -399,6 +399,12 @@ static int bake_noalpha, bake_nodepth;
  * the GE's distance fog on LEVEL's own triangles can */
 static int bake_nofog;
 #define GE_FOG 0x1f
+/* round 3 (2b): "passnocut" sends every crossing chunk whole, as before (2b),
+ * for an A/B side; read at bake, on the main CPU (the pass may be the ME's) */
+static int pass_nocut;
+/* GU_TEXTURE_32BITF | GU_VERTEX_32BITF | GU_TRANSFORM_3D: struct ge_vertex,
+ * the cut's pieces, drawn without indices */
+#define GE_FLOAT_VTYPE ((3u << 0) | (3u << 7))
 
 /* a chunk's GE list at w, as the old path's lightmap draw sends a material
  * (psp_ge.c's level draw, build 20 on: cull, pass 1 the base map, pass 2 the
@@ -755,6 +761,68 @@ static int chunk_crosses(struct drawbox_chunk const *chunk, struct drawbox_mater
 	return psp_ge_box_crosses(low, high);
 }
 
+/* round 3 (2b): a crossing chunk's scratch list for this window, CALLed in
+ * place of its baked one. The cut (psp_ge_level_chunk_cut) and the list are
+ * both made where the pass runs, in the frame's display list memory: nothing
+ * of this unit is written (the pass may be the ME's replay), nothing outlives
+ * the frame, and two windows each get their own. The baked words are copied,
+ * read through the uncached view (the main CPU wrote the lightmap switch; the
+ * reader may be the ME), with each pass's index address and PRIMs replaced by
+ * the kept triangles', then the pieces drawn (float vertices, no indices)
+ * through the same matrix and texture state, and VTYPE put back. The
+ * lightmap switch's JUMP (off) still lands on the baked list's tail, which
+ * RETs to the pass as the copy's would. Its address, or the baked list's when
+ * the list has no room */
+static unsigned int scratch_list(struct drawbox_chunk const *chunk, struct drawbox_material const *material)
+{
+	unsigned int baked = (unsigned int)(level.block + chunk->list_at);
+	unsigned int const *src = (unsigned int const *)(baked | 0x40000000u);
+	unsigned short *kept;
+	unsigned int kept_count, corner_count, i, pass = 0, room;
+	void *corners[2];
+	unsigned int *list, *w;
+
+	if (!psp_ge_level_chunk_cut((unsigned short const *)(level.block + chunk->index_at), chunk->index_count,
+			level.block + material->base_at, material->lightmap_at != DRAWBOX_NONE ? level.block + material->lightmap_at : NULL,
+			material->compact_origin, &kept, &kept_count, corners, &corner_count))
+		return baked;
+	/* each pass: BASE and IADDR, PRIMs no more than the baked ones (kept is a
+	 * subset), and the pieces' VTYPE, BASE and VADDR, PRIMs, VTYPE */
+	room = chunk->list_words + 2 * (4 + prim_words(corner_count));
+	list = (unsigned int *)psp_ge_list_take((int)(room * 4));
+	if (!list)
+		return baked;
+	w = list;
+	for (i = 0; i < chunk->list_words; i++)
+	{
+		unsigned int word = src[i], op = word >> 24;
+
+		if (op == GE_BASE && i + 1 < chunk->list_words && (src[i + 1] >> 24) == GE_IADDR)
+		{
+			w = emit_address(w, GE_IADDR, kept);
+			i++;
+			continue;
+		}
+		if (op == GE_PRIM)
+		{
+			while (i + 1 < chunk->list_words && (src[i + 1] >> 24) == GE_PRIM)
+				i++;
+			w = emit_prims(w, kept_count);
+			if (corner_count > 0 && pass < 2 && corners[pass])
+			{
+				*w++ = GE_CMD(GE_VTYPE, GE_FLOAT_VTYPE);
+				w = emit_address(w, GE_VADDR, corners[pass]);
+				w = emit_prims(w, corner_count);
+				*w++ = GE_CMD(GE_VTYPE, GE_COMPACT_VTYPE);
+			}
+			pass++;
+			continue;
+		}
+		*w++ = word;
+	}
+	return (unsigned int)list;
+}
+
 void drawbox_level_pass_prepare(short const *clusters, long cluster_count)
 {
 	long i;
@@ -793,8 +861,8 @@ void drawbox_level_pass_prepare(short const *clusters, long cluster_count)
 				slot_refresh(material->lightmap_slot_at);
 				lightmap_switch_set(chunk, material->lightmap_slot_at);
 			}
-			/* round 3 (2a): counted only; (2b) gives a crossing chunk a
-			 * scratch copy of its list with the cut's pieces */
+			/* round 3 (2a): counted here; the pass cuts it (2b, scratch_list),
+			 * testing again where it runs */
 			if (level.boxes && chunk_crosses(chunk, material))
 				crossing++;
 		}
@@ -842,6 +910,10 @@ void drawbox_level_pass(short const *clusters, long cluster_count)
 			if (calls == 0)
 				sceGumUpdateMatrix();
 			at = (unsigned int)(level.block + chunk->list_at);
+			/* round 3 (2b): a chunk whose box needs the near, guard-band or far
+			 * cut this window draws its scratch list (scratch_list) */
+			if (!pass_nocut && level.boxes && chunk_crosses(chunk, material))
+				at = scratch_list(chunk, material);
 			sceGuSendCommandi(GE_BASE, (int)((at >> 8) & 0xf0000u));
 			sceGuSendCommandi(GE_CALL, (int)(at & 0xffffffu));
 			calls++;
@@ -1514,6 +1586,7 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 	bake_noalpha = psp_keep("passnoalpha");
 	bake_nodepth = psp_keep("passnodepth");
 	bake_nofog = psp_keep("passnofog");
+	pass_nocut = psp_keep("passnocut");
 	for (k = 0; k < level.chunk_count; k++)
 	{
 		struct drawbox_chunk *chunk = &level.chunks[k];

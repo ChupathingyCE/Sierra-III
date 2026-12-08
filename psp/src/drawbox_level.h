@@ -50,6 +50,15 @@ void drawbox_level_pass_counts(unsigned long counts[9]);
 /* psp_ge.c: build 66's box test on a world box, 1 when it needs the near,
  * guard-band or far cut (d1-pass round 3) */
 int psp_ge_box_crosses(const float low[3], const float high[3]);
+/* psp_ge.c: a crossing chunk cut as the level draw cuts (d1-pass round 3
+ * (2b)), where the pass runs, into the frame's list memory: the kept indices
+ * and the pieces' float vertices (u, v, x, y, z) for the base pool and the
+ * lightmap pool (NULL: none); 0 when the list has no room */
+int psp_ge_level_chunk_cut(const unsigned short *indices, unsigned int index_count, const void *base_pool,
+	const void *lightmap_pool, const float compact_origin[3], unsigned short **kept_out, unsigned int *kept_count,
+	void *corners_out[2], unsigned int *corner_count);
+/* psp_ge.c: display list memory for the frame (list_take), NULL when full */
+void *psp_ge_list_take(int bytes);
 /* 1 when the level pass draws the material whose vertex buffer this is (the
  * old lightmap draw's &material->vertices), so the old draw skips it (d1-pass
  * step 4b) */
