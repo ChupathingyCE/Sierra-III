@@ -25789,10 +25789,73 @@ static unsigned long drawbox_light_calls, drawbox_light_found, drawbox_light_mis
 static float drawbox_light_position_worst, drawbox_light_uv_worst;
 static unsigned int drawbox_light_window;
 
+/* d1-lightlist: the light copies' display-list room. Per frame, the bytes
+the three list_take calls took (header + vertices * 24 + vertices * 4) and,
+for a copy refused, the bytes of the take refused and of the takes after it
+(taken + refused is the copies' whole demand); at a frame's first refusal,
+the list in use, kind_limit and list_limit. The window's worst frame by
+taken + refused, printed once a window by drawbox_light_line. Counting only */
+struct drawbox_lightlist_frame
+{
+	unsigned int frame, taken, refused, refusals, used, kind_limit, list_limit, light_reserve;
+};
+static struct drawbox_lightlist_frame drawbox_lightlist_now, drawbox_lightlist_worst;
+static unsigned long drawbox_lightlist_window_refused, drawbox_lightlist_window_refusals;
+
+static void drawbox_lightlist_close(void)
+{
+	if (drawbox_lightlist_now.taken + drawbox_lightlist_now.refused >
+		drawbox_lightlist_worst.taken + drawbox_lightlist_worst.refused)
+		drawbox_lightlist_worst = drawbox_lightlist_now;
+	memset(&drawbox_lightlist_now, 0, sizeof(drawbox_lightlist_now));
+}
+
+static void drawbox_lightlist_note(unsigned int vertices, int copy_ok, int room_ok, int normals_ok)
+{
+	unsigned int header = (unsigned int)((sizeof(struct level_stream) + 15) & ~15),
+		room = vertices * (unsigned int)sizeof(struct ge_vertex), normals = vertices * (unsigned int)sizeof(unsigned int),
+		taken = (copy_ok ? header : 0) + (room_ok ? room : 0) + (normals_ok ? normals : 0);
+
+	if (drawbox_lightlist_now.frame != ge_hot.stream_frame)
+	{
+		drawbox_lightlist_close();
+		drawbox_lightlist_now.frame = ge_hot.stream_frame;
+	}
+	drawbox_lightlist_now.taken += taken;
+	if (normals_ok)
+		return;
+	if (!drawbox_lightlist_now.refusals)
+	{
+		drawbox_lightlist_now.used = (unsigned int)sceGuCheckList();
+		drawbox_lightlist_now.kind_limit = (unsigned int)kind_limit();
+		drawbox_lightlist_now.list_limit = (unsigned int)list_limit;
+		drawbox_lightlist_now.light_reserve = light_reserve_on > 0;
+	}
+	drawbox_lightlist_now.refused += header + room + normals - taken;
+	drawbox_lightlist_now.refusals++;
+	drawbox_lightlist_window_refused += header + room + normals - taken;
+	drawbox_lightlist_window_refusals++;
+}
+
+static void drawbox_lightlist_line(unsigned int first, unsigned int last)
+{
+	struct drawbox_lightlist_frame const *w = &drawbox_lightlist_worst;
+
+	drawbox_lightlist_close();
+	platform_log("drawbox lightlist: frames %u-%u: frame %u taken %u B, refused %u B in %u calls, list at first refusal "
+		"%u of kind_limit %u (list_limit %u, LIGHT_RESERVE %s), list size %d; window refused %lu B in %lu calls",
+		first, last, w->frame, w->taken, w->refused, w->refusals, w->used, w->kind_limit, w->list_limit,
+		w->refusals ? (w->light_reserve ? "on" : "off") : "-", list_bytes, drawbox_lightlist_window_refused,
+		drawbox_lightlist_window_refusals);
+	memset(&drawbox_lightlist_worst, 0, sizeof(drawbox_lightlist_worst));
+	drawbox_lightlist_window_refused = drawbox_lightlist_window_refusals = 0;
+}
+
 static void drawbox_light_line(void)
 {
 	if (!drawbox_light_calls)
 		return;
+	drawbox_lightlist_line(drawbox_light_window, ge_hot.stream_frame);
 	platform_log("drawbox light: frames %u-%u: %lu calls, %lu found on LEVEL, %lu not found, %lu past the pool, "
 		"%lu no room, %lu baked; mode 1 %lu compact, %lu unheld; cmp %lu vertices, %lu no copy, worst position %.6f "
 		"uv %.6f, %lu normal mismatches",
@@ -25878,6 +25941,7 @@ static struct level_stream *drawbox_light_stream(const void *vertices, const uns
 	copy = (struct level_stream *)list_take((int)(sizeof(struct level_stream) + 15) & ~15);
 	room = copy ? (struct ge_vertex *)list_take((int)((highest - lowest + 1) * sizeof(struct ge_vertex))) : NULL;
 	normals = room ? (unsigned int *)list_take((int)((highest - lowest + 1) * sizeof(unsigned int))) : NULL;
+	drawbox_lightlist_note(highest - lowest + 1, copy != NULL, room != NULL, normals != NULL);
 	if (!normals)
 	{
 		drawbox_light_no_room++;
