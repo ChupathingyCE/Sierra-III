@@ -20719,6 +20719,10 @@ struct seedump_row
 	short blend;
 	char path;
 	float u_scale, v_scale, origin[3], first[5];
+	/* the first draw's model matrix translation as queued (origin less the
+	eye) and the eye it was made against: d1rdsee7's 06:23 read asks whether
+	a path-L row's matrix carries its own origin */
+	float matrix_w[3], eye[3];
 	unsigned char level[SEEDUMP_DRAWS], compact[SEEDUMP_DRAWS];
 	int index_count[SEEDUMP_DRAWS];
 	short depth[SEEDUMP_DRAWS];
@@ -20757,7 +20761,9 @@ static void seedump_get(unsigned int n, struct seedump_row *r)
 /* the main CPU's, as frame f begins: arm the dump for it when it is 301 or 601 */
 static void seedump_arm(unsigned int f)
 {
-	SEEDUMP_WORD[0] = f == 301 || f == 601 ? f : 0;
+	/* 62: c20 shot 29's stream frame, the beams' blue blocks (d1rdsee7-emu);
+	61 too, as the shot shows the frame before the one being built */
+	SEEDUMP_WORD[0] = f == 61 || f == 62 || f == 301 || f == 601 ? f : 0;
 }
 static const struct level_stream *seedump_stream = NULL;
 static int seedump_from_level = 0;
@@ -20810,6 +20816,15 @@ static void seedump_note(const void *vertices, int vertex_count, const unsigned 
 	{
 		const struct transparent_draw *d = &transparent[first_draw + k];
 
+		if (k == 0)
+		{
+			r->matrix_w[0] = d->matrix.w.x;
+			r->matrix_w[1] = d->matrix.w.y;
+			r->matrix_w[2] = d->matrix.w.z;
+			r->eye[0] = ge_eye[0];
+			r->eye[1] = ge_eye[1];
+			r->eye[2] = ge_eye[2];
+		}
 		r->level[k] = d->level;
 		r->index_count[k] = d->index_count;
 		r->depth[k] = d->depth_units;
@@ -20832,7 +20847,7 @@ static void seedump_print(void)
 		struct seedump_row known, back;
 
 		/* proof the switch reached this unit, whatever the frames do */
-		platform_log("seedump: on in psp_ge.c, frames 301 and 601, %d rows of %u bytes", SEEDUMP_ROWS,
+		platform_log("seedump: on in psp_ge.c, frames 61, 62, 301 and 601, %d rows of %u bytes", SEEDUMP_ROWS,
 			(unsigned int)sizeof(struct seedump_row));
 		/* and the copy's proof: a known row through row 0 and back (no frame
 		is armed this early, so the ME writes none); expect verts 0x8804000
@@ -20865,10 +20880,12 @@ static void seedump_print(void)
 			at += snprintf(draws + at, sizeof(draws) - at, " L%d i%d d%d c%d", r->level[k], r->index_count[k],
 				r->depth[k], r->compact[k]);
 		platform_log("seedump: frame %u #%d key %08x blend %d verts %p n %d tris %ld idx %u-%u scale %.3f %.3f "
-			"path %c origin %.2f %.2f %.2f low uv %.4f %.4f at %.3f %.3f %.3f; %d draws:%s",
+			"path %c origin %.2f %.2f %.2f low uv %.4f %.4f at %.3f %.3f %.3f mw %.2f %.2f %.2f eye %.2f %.2f %.2f; "
+			"%d draws:%s",
 			r->frame, n, r->key, r->blend, r->vertices, r->vertex_count, r->triangles, r->lowest, r->highest,
 			r->u_scale, r->v_scale, r->path, r->origin[0], r->origin[1], r->origin[2], r->first[0], r->first[1],
-			r->first[2], r->first[3], r->first[4], r->draws, draws);
+			r->first[2], r->first[3], r->first[4], r->matrix_w[0], r->matrix_w[1], r->matrix_w[2], r->eye[0],
+			r->eye[1], r->eye[2], r->draws, draws);
 	}
 	/* every armed frame says its count, 0 too */
 	if (frame)
