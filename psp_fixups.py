@@ -56138,8 +56138,11 @@ static long psp_ws_parent[PSP_BIPEDSTAGE_MAXIMUM];
 # with the count of accesses it rewrites, so a moved upstream fails the build
 # rather than leaving an access on the datum.
 # The intent (1b): bipeds.c, pointer `biped`.
+# (a count may be a tuple: each pin's, v0.9.1a's first. v0.9.2c: biped_update
+# 49, bipeds.c:5088 at 23a3d432 reads the parent's index twice, vehicle_get's
+# or unit_get's for an OpenSauce biped seat, a read like its neighbours)
 BIPEDMOVE_FUNCTIONS = {
-    "biped_update": 48,
+    "biped_update": (48, 49),
     "biped_snap_facing": 1,
     "biped_snap_facing_with": 35,
     "biped_update_turning": 61,
@@ -56171,7 +56174,9 @@ BIPEDMOVE_WINDOW = {
         "biped_jump": 23,
     }),
     "source/units/units.c": (("unit", "biped", "interpolated_unit"), {
-        "unit_update_animation": 47,
+        # (v0.9.2c 49: units.c:10816 and :10929 at 23a3d432, the
+        # animation state read before OpenSauce's key frames, reads)
+        "unit_update_animation": (47, 49),
         "unit_animation_set_state": 17,
         "unit_set_or_test_seat_and_weapon_label": 8,
         "unit_animation_start_action": 9,
@@ -56205,7 +56210,22 @@ BIPEDMOVE_SYNC = {
     "object_translate": ("n0", False, 1),
     "object_start_interpolation": ("n1", False, 3),
     "object_delete": ("d", False, 2),
+    # v0.9.2c's OpenSauce calls in the window (none at v0.9.1a), each reading
+    # the biped's datum by its index and some writing it: bipeds.c:5085
+    # (rides_biped) and :5295 (seated melee, writes player_melee_ticks);
+    # units.c:10793 (seated grenade), :10799 and :10828 (transform's key
+    # frames), :10817 and :10930 (OpenSauce states' key frames; one can exit
+    # the seat), at 23a3d432. Each returns at once off an OpenSauce map
+    "opensauce_units_rides_biped": ("w", True, (0, 1)),
+    "opensauce_units_biped_seated_melee": ("w", False, (0, 1)),
+    "opensauce_units_seated_grenade_release": ("w", True, (0, 1)),
+    "opensauce_transforms_unit_animation_event": ("w", False, (0, 2)),
+    "opensauce_units_animation_key_frame": ("w", False, (0, 2)),
 }
+
+def _bipedmove_count_ok(n, expected):
+    """expected: a count, or a tuple of each pin's"""
+    return n in expected if isinstance(expected, tuple) else n == expected
 BIPEDMOVE_PRELUDE = """#include "psp_bipedmove.h" /* psp_fixups.py (BIPEDMOVE) steps 1b and 1c */
 static int psp_bms_on = -1, psp_bms_check = 0;
 /* the intent's start: the record filled, in the slot of its bipedstage3 record */
@@ -56341,8 +56361,8 @@ def _bipedmove_file(tree, path, functions, pointers, prelude, counts):
         body, n = _bipedmove_rewrite(text[start:end], pointers)
         body = _bipedmove_sync(body, counts)
         counts[name] = n
-        if expected is not None and n != expected:
-            check_fail("psp_fixups: BIPEDMOVE: %s: expected %d datum accesses, found %d" % (name, expected, n))
+        if expected is not None and not _bipedmove_count_ok(n, expected):
+            check_fail("psp_fixups: BIPEDMOVE: %s: expected %s datum accesses, found %d" % (name, expected, n))
         text = text[:start] + body + text[end:]
     # units.c includes again below the window's functions, so its prelude
     # (the accessor only: nothing of the engine's) goes at the top
@@ -56363,8 +56383,8 @@ def biped_move_store(tree):
     path = "source/units/units.c"
     _bipedmove_file(tree, path, BIPEDMOVE_WINDOW[path][1], BIPEDMOVE_WINDOW[path][0], BIPEDMOVE_UNITS_PRELUDE, counts)
     for helper, (_, _, expected) in BIPEDMOVE_SYNC.items():
-        if expected is not None and counts.get(helper, 0) != expected:
-            check_fail("psp_fixups: BIPEDMOVE: expected %d calls of %s in the window, found %d" % (expected, helper, counts.get(helper, 0)))
+        if expected is not None and not _bipedmove_count_ok(counts.get(helper, 0), expected):
+            check_fail("psp_fixups: BIPEDMOVE: expected %s calls of %s in the window, found %d" % (expected, helper, counts.get(helper, 0)))
     print("psp_fixups: BIPEDMOVE: datum accesses by function: " + ", ".join(
         "%s %d" % (k, v) for k, v in counts.items() if k not in BIPEDMOVE_SYNC))
     print("psp_fixups: BIPEDMOVE: calls synced: " + ", ".join(
