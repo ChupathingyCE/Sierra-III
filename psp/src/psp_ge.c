@@ -20698,12 +20698,19 @@ static int level_transparent_angle(const struct level_stream *stream, const unsi
 its texture key, blend, vertices, counts, the copy it took (L LEVEL's, O the
 old copy, - none: dropped or wanted), the copy's origin and its lowest
 vertex in the world, and the draws it made (level, indices, depth nudge,
-compact). Written where the call is carried out (the ME's under gemeon:
-ordinary statics, as the queue's counters), logged by the main CPU at the
-frame's end (seedump_print). Off and on builds give rows to set side by side */
+compact). Written where the call is carried out (the ME's under gemeon),
+logged by the main CPU at the frame's end (seedump_print). Off and on builds
+give rows to set side by side.
+d1rdsee4-emu wrote no row on any side: the ME's writes stayed in its own
+cache and its read of ge_hot.stream_frame wasn't the main CPU's. So the main
+CPU arms the frame in a word (seedump_arm, as the frame begins), and the arm,
+the counts and the rows go through the uncached view on lines of their own */
 #define SEEDUMP_ROWS 48
 #define SEEDUMP_DRAWS 4
-static struct seedump_row
+static unsigned int seedump_words[16] __attribute__((aligned(64))); /* [0] the armed frame or 0, [1] rows, [2] past the table */
+#define SEEDUMP_WORD ((volatile unsigned int *)(0x40000000u | (unsigned int)seedump_words))
+static int seedump_said = 0;
+struct seedump_row
 {
 	unsigned int frame, key, lowest, highest;
 	const void *vertices;
@@ -20715,29 +20722,41 @@ static struct seedump_row
 	unsigned char level[SEEDUMP_DRAWS], compact[SEEDUMP_DRAWS];
 	int index_count[SEEDUMP_DRAWS];
 	short depth[SEEDUMP_DRAWS];
-} seedump_rows[SEEDUMP_ROWS];
-static int seedump_count = 0;
-static unsigned long seedump_over = 0;
+};
+/* whole lines, so no neighbour's cached write-back lands on a row */
+static union
+{
+	struct seedump_row rows[SEEDUMP_ROWS];
+	unsigned char lines[(sizeof(struct seedump_row) * SEEDUMP_ROWS + 63) & ~63u];
+} seedump_table __attribute__((aligned(64)));
+#define SEEDUMP_ROW(n) ((volatile unsigned int *)(0x40000000u | (unsigned int)&seedump_table.rows[n]))
+#define SEEDUMP_ROW_WORDS (sizeof(struct seedump_row) / 4)
+
+/* the main CPU's, as frame f begins: arm the dump for it when it is 301 or 601 */
+static void seedump_arm(unsigned int f)
+{
+	SEEDUMP_WORD[0] = f == 301 || f == 601 ? f : 0;
+}
 static const struct level_stream *seedump_stream = NULL;
 static int seedump_from_level = 0;
 
 static void seedump_note(const void *vertices, int vertex_count, const unsigned short *indices, long triangle_count,
 	unsigned int key, float u_scale, float v_scale, short blend, int first_draw)
 {
-	struct seedump_row *r;
+	struct seedump_row row, *r = &row;
+	unsigned int frame = SEEDUMP_WORD[0], n = SEEDUMP_WORD[1], w;
 	long i;
 	int k, axis;
 
-	if (ge_hot.stream_frame != 301 && ge_hot.stream_frame != 601)
+	if (frame == 0)
 		return;
-	if (seedump_count >= SEEDUMP_ROWS)
+	if (n >= SEEDUMP_ROWS)
 	{
-		seedump_over++;
+		SEEDUMP_WORD[2] = SEEDUMP_WORD[2] + 1;
 		return;
 	}
-	r = &seedump_rows[seedump_count++];
 	memset(r, 0, sizeof(*r));
-	r->frame = ge_hot.stream_frame;
+	r->frame = frame;
 	r->key = key;
 	r->vertices = vertices;
 	r->vertex_count = vertex_count;
@@ -20776,19 +20795,35 @@ static void seedump_note(const void *vertices, int vertex_count, const unsigned 
 		r->compact[k] = d->drawbox_compact;
 #endif
 	}
+	for (w = 0; w < SEEDUMP_ROW_WORDS; w++)
+		SEEDUMP_ROW(n)[w] = ((const unsigned int *)r)[w];
+	SEEDUMP_WORD[1] = n + 1;
 }
 
 /* the main CPU's, at the frame's end once the ME's work is done */
 static void seedump_print(void)
 {
+	unsigned int frame = SEEDUMP_WORD[0], count = SEEDUMP_WORD[1], over = SEEDUMP_WORD[2], w;
 	int n, k;
 
-	for (n = 0; n < seedump_count; n++)
+	if (!seedump_said)
 	{
-		const struct seedump_row *r = &seedump_rows[n];
+		/* proof the switch reached this unit, whatever the frames do */
+		platform_log("seedump: on in psp_ge.c, frames 301 and 601, %d rows of %u bytes", SEEDUMP_ROWS,
+			(unsigned int)sizeof(struct seedump_row));
+		seedump_said = 1;
+	}
+	if (count > SEEDUMP_ROWS)
+		count = SEEDUMP_ROWS;
+	for (n = 0; n < (int)count; n++)
+	{
+		struct seedump_row row;
+		const struct seedump_row *r = &row;
 		char draws[96];
 		int at = 0;
 
+		for (w = 0; w < SEEDUMP_ROW_WORDS; w++)
+			((unsigned int *)&row)[w] = SEEDUMP_ROW(n)[w];
 		draws[0] = 0;
 		for (k = 0; k < r->draws && k < SEEDUMP_DRAWS && at < (int)sizeof(draws) - 24; k++)
 			at += snprintf(draws + at, sizeof(draws) - at, " L%d i%d d%d c%d", r->level[k], r->index_count[k],
@@ -20799,10 +20834,11 @@ static void seedump_print(void)
 			r->u_scale, r->v_scale, r->path, r->origin[0], r->origin[1], r->origin[2], r->first[0], r->first[1],
 			r->first[2], r->first[3], r->first[4], r->draws, draws);
 	}
-	if (seedump_count || seedump_over)
-		platform_log("seedump: %d rows, %lu calls past the table", seedump_count, seedump_over);
-	seedump_count = 0;
-	seedump_over = 0;
+	/* every armed frame says its count, 0 too */
+	if (frame)
+		platform_log("seedump: frame %u: %u rows, %u calls past the table", frame, count, over);
+	SEEDUMP_WORD[1] = 0;
+	SEEDUMP_WORD[2] = 0;
 }
 #endif
 
@@ -27520,6 +27556,9 @@ static void frame_end_show(void)
 		if (stream_room > 0)
 			stream_room_frame_end(); /* after the move: a copy built now takes level_origin */
 		ge_hot.stream_frame++;
+#if defined(PSP_SEEDUMP)
+		seedump_arm(ge_hot.stream_frame); /* before the frame's calls are recorded, so before the ME replays them */
+#endif
 		frame_end_us[2] += sceKernelGetSystemTimeLow() - mark;
 		win_after_us += sceKernelGetSystemTimeLow() - mark;
 	}
