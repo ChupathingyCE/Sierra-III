@@ -17407,6 +17407,7 @@ static void psp_ge_draw_model_body(void *vertices, int vertex_count, int uncompr
 	goes out under, off vs step 3, for b30's tree specks (opaque and alpha
 	tested, not in the see-through list). Main CPU only (gemeonoff) */
 	{
+		extern volatile int psp_screenshot_requested; /* defined below; the file-scope one is PSP_DEBUG_TOOLS only */
 		static int mdump = -1, mdump_frame = -1, mdump_index = 0;
 
 		if (mdump < 0)
