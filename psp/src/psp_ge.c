@@ -17401,6 +17401,39 @@ static void psp_ge_draw_model_body(void *vertices, int vertex_count, int uncompr
 		((unsigned int)PSP_CLAMP_255((int)(shine[1] * reflection_words.specular_gain * 255.0f)) << 8) |
 		(unsigned int)PSP_CLAMP_255((int)(shine[0] * reflection_words.specular_gain * 255.0f)) : 0xFF000000u;
 	model_lighting(1);
+#if defined(PSP_SEEDUMP)
+	/* d1-rd-see (d1rdsee20, foreman 08:42): "mdump": each world model part of
+	the frame a screenshot is asked for (tdump's frame), with the state it
+	goes out under, off vs step 3, for b30's tree specks (opaque and alpha
+	tested, not in the see-through list). Main CPU only (gemeonoff) */
+	{
+		static int mdump = -1, mdump_frame = -1, mdump_index = 0;
+
+		if (mdump < 0)
+			mdump = psp_keep("mdump");
+		if (mdump && psp_screenshot_requested && !PSP_ME_WORK() && !in_sky && !model_first_person)
+		{
+			extern char const *psp_bitmap_tag_name(void const *bitmap); /* hud_draw.c (psp_fixups.py) */
+			char const *name = psp_bitmap_tag_name((void const *)base_key);
+
+			if (mdump_frame != (int)ge_hot.stream_frame)
+			{
+				mdump_frame = (int)ge_hot.stream_frame;
+				mdump_index = 0;
+				platform_log("mdump: frame %d eye %.3f %.3f %.3f fog %.1f %.1f %08x", mdump_frame,
+					ge_eye[0], ge_eye[1], ge_eye[2], fog_near, fog_far, fog_color);
+			}
+			if (mdump_index < 160)
+				platform_log("mdump: %d key %08x (%s) tx %d ba %d at %d 2s %d skin %d k14 %.4g v %d i %ld cut %d w %.3f %.3f %.3f col %08x uv %.3f %.3f amb %08x pts %d det %08x atest %u",
+					mdump_index, base_key, name ? name : "-", textured, base_alpha, alpha_tested, two_sided, skin != NULL,
+					part_k14, vertex_count, index_count, model_cut_count,
+					skin ? 0.0f : model.w.x, skin ? 0.0f : model.w.y, skin ? 0.0f : model.w.z, color,
+					model_u_scale * (u_scale != 0.0f ? u_scale : 1.0f), model_v_scale * (v_scale != 0.0f ? v_scale : 1.0f),
+					model_ambient, model_point_count, model_detail_key, sceGuGetStatus(GU_ALPHA_TEST));
+			mdump_index++;
+		}
+	}
+#endif
 	if (camo_shimmer < 0)
 		camo_shimmer = psp_keep("camoshimmer");
 	if (model_camouflage > 0.0f && camo_shimmer > 0 && textured)
