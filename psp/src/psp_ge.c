@@ -4039,6 +4039,10 @@ static unsigned long list_lines_back = 0;
 static void seege_frame_start(void);
 /* seelet: who lets a level copy go (set at each call site), and the bytes it needed */
 static unsigned int seelet_who = 0, seelet_need = 0;
+/* the field copy_alloc fills (a level copy's: which copy asked) */
+static void **seelet_owner = NULL;
+static void seelayer_note(int layer, int wall, unsigned int key, unsigned int tris, unsigned int skipped,
+	unsigned int kept, unsigned int cut);
 #endif
 static void list_cached_frame_start(int in_vram)
 {
@@ -8094,6 +8098,7 @@ static void *copy_alloc(unsigned int bytes, void **owner)
 #if defined(PSP_SEEDUMP)
 		seelet_who = 1;
 		seelet_need = size;
+		seelet_owner = owner;
 #endif
 		while (!(pointer = rooms_take(size, owner)) && level_stream_let_go_oldest())
 			arena_let_go++;
@@ -20516,6 +20521,9 @@ static void bake_queue_layers(unsigned int stencil_key, unsigned int key, float 
 		long t, kept_count = 0;
 		int cut_count = 0;
 		struct cut_store pieces_store;
+#if defined(PSP_SEEDUMP)
+		unsigned int seelayer_skipped = 0;
+#endif
 
 		if (l->stencil_key != stencil_key || !l->wall || !l->wall->drawn_frame)
 			continue;
@@ -20538,6 +20546,7 @@ static void bake_queue_layers(unsigned int stencil_key, unsigned int key, float 
 #if defined(PSP_SEEDUMP)
 				if (SEEDUMP_WORD[0])
 					SEEDUMP_WORD[6] = SEEDUMP_WORD[6] + 1;
+				seelayer_skipped++;
 #endif
 				continue;
 			}
@@ -20570,6 +20579,10 @@ static void bake_queue_layers(unsigned int stencil_key, unsigned int key, float 
 				cut_count += clip_triangle(corners, bits[0] | bits[1] | bits[2], &pieces_store);
 			}
 		}
+#if defined(PSP_SEEDUMP)
+		seelayer_note(k, (int)(l->wall - bake.walls), key, (unsigned int)l->tri_count, seelayer_skipped,
+			(unsigned int)kept_count, (unsigned int)cut_count);
+#endif
 		if (kept_count && (draw = transparent_slot(key, u_scale, v_scale, u_offset, v_offset, blend, centroid)) != NULL)
 		{
 			level_matrix(&draw->matrix, l->placed ? l->origin : world_origin);
@@ -21310,10 +21323,78 @@ walls 60 and 2 first. Let-goes of other copies counted by who */
 #define SEELET_ROWS 512
 static struct
 {
-	unsigned int frame, who, need, last_frame, bytes;
-	int wall;
+	unsigned int frame, who, need, last_frame, bytes, asker_key, asker_field;
+	int wall, asker_wall;
 } seelet_rows[SEELET_ROWS];
 static unsigned int seelet_count, seelet_over, seelet_other[5];
+
+/* (d1rdsee12's read, foreman 07:25: who on L allocs 4576/4816 B nearly every
+frame): copy_alloc's asker, from the field it fills: a level copy's source key,
+the field's offset in struct level_stream, and its bake wall (-1 none); key 0
+with the field's address when the field isn't a level copy's. Tallied over
+every let-go by alloc (bake copies or not), per asker and field */
+#define SEEASK_ROWS 48
+static struct
+{
+	unsigned int key, field, need, count, first, last, victims_bake;
+	int wall;
+} seeask_rows[SEEASK_ROWS];
+static unsigned int seeask_count, seeask_over;
+
+static void seeask_of(unsigned int *key, unsigned int *field, int *wall)
+{
+	unsigned int at = (unsigned int)seelet_owner, low = (unsigned int)level_streams;
+	struct bake_wall *w;
+
+	*key = 0;
+	*field = at;
+	*wall = -1;
+	if (at < low || at >= low + sizeof(level_streams))
+		return;
+	*key = (unsigned int)level_streams[(at - low) / sizeof(struct level_stream)].source;
+	*field = (at - low) % sizeof(struct level_stream);
+	w = bake_wall_of(*key);
+	*wall = w ? (int)(w - bake.walls) : -1;
+}
+
+static const char *seeask_field_name(unsigned int key, unsigned int field)
+{
+	if (!key)
+		return "other";
+	return field == offsetof(struct level_stream, base) ? "base" :
+		field == offsetof(struct level_stream, lightmap) ? "lightmap" :
+		field == offsetof(struct level_stream, normals) ? "normals" :
+		field == offsetof(struct level_stream, radiosity) ? "radiosity" :
+		field == offsetof(struct level_stream, compact_base) ? "compact_base" :
+		field == offsetof(struct level_stream, compact_lightmap) ? "compact_lightmap" : "?";
+}
+
+static void seeask_note(int victim_bake)
+{
+	unsigned int key, field, k, f = ge_hot.stream_frame;
+	int wall;
+
+	seeask_of(&key, &field, &wall);
+	for (k = 0; k < seeask_count && (seeask_rows[k].key != key || seeask_rows[k].field != field); k++)
+		;
+	if (k == seeask_count)
+	{
+		if (k == SEEASK_ROWS)
+		{
+			seeask_over++;
+			return;
+		}
+		seeask_rows[k].key = key;
+		seeask_rows[k].field = field;
+		seeask_rows[k].wall = wall;
+		seeask_rows[k].first = f;
+		seeask_count++;
+	}
+	seeask_rows[k].need = seelet_need;
+	seeask_rows[k].count++;
+	seeask_rows[k].last = f;
+	seeask_rows[k].victims_bake += victim_bake ? 1u : 0u;
+}
 
 static void seelet_note(const struct level_stream *stream)
 {
@@ -21323,6 +21404,8 @@ static void seelet_note(const struct level_stream *stream)
 	if (f > 300)
 		return;
 	w = bake_wall_of((unsigned int)stream->source);
+	if (who == 1)
+		seeask_note(w != NULL);
 	if (!w)
 	{
 		seelet_other[who]++;
@@ -21339,6 +21422,12 @@ static void seelet_note(const struct level_stream *stream)
 	seelet_rows[seelet_count].last_frame = stream->last_frame;
 	seelet_rows[seelet_count].bytes = (unsigned int)stream_bytes;
 	seelet_rows[seelet_count].wall = (int)(w - bake.walls);
+	seelet_rows[seelet_count].asker_key = 0;
+	seelet_rows[seelet_count].asker_field = 0;
+	seelet_rows[seelet_count].asker_wall = -1;
+	if (who == 1)
+		seeask_of(&seelet_rows[seelet_count].asker_key, &seelet_rows[seelet_count].asker_field,
+			&seelet_rows[seelet_count].asker_wall);
 	seelet_count++;
 }
 
@@ -21356,9 +21445,18 @@ static void seelet_print(void)
 
 			if (pass == 0 ? wall != 60 : pass == 1 ? wall != 2 : wall == 60 || wall == 2)
 				continue;
-			platform_log("seelet: wall %d frame %u by %s need %u last drawn %u bytes %u", wall, seelet_rows[k].frame,
-				names[seelet_rows[k].who], seelet_rows[k].need, seelet_rows[k].last_frame, seelet_rows[k].bytes);
+			platform_log("seelet: wall %d frame %u by %s need %u last drawn %u bytes %u asker %08x %s wall %d", wall,
+				seelet_rows[k].frame, names[seelet_rows[k].who], seelet_rows[k].need, seelet_rows[k].last_frame,
+				seelet_rows[k].bytes, seelet_rows[k].asker_key,
+				seelet_rows[k].who == 1 ? seeask_field_name(seelet_rows[k].asker_key, seelet_rows[k].asker_field) : "-",
+				seelet_rows[k].asker_wall);
 		}
+	for (k = 0; k < seeask_count; k++)
+		platform_log("seeask: asker %08x %s (%x) wall %d let %u copies go (%u bake) frames %u-%u, last need %u",
+			seeask_rows[k].key, seeask_field_name(seeask_rows[k].key, seeask_rows[k].field), seeask_rows[k].field,
+			seeask_rows[k].wall, seeask_rows[k].count, seeask_rows[k].victims_bake,
+			seeask_rows[k].first, seeask_rows[k].last, seeask_rows[k].need);
+	platform_log("seeask: %u askers, %u past the table", seeask_count, seeask_over);
 	platform_log("seelet: %u bake copies let go to frame 300, %u past the table; other copies: alloc %u carve %u room %u trim %u ? %u",
 		seelet_count, seelet_over, seelet_other[1], seelet_other[2], seelet_other[3], seelet_other[4], seelet_other[0]);
 }
@@ -21406,6 +21504,53 @@ static void seedraw_end(void)
 	if (SEEDUMP_WORD[0] != 61 || n == 0 || n > SEEDRAW_MARKS)
 		return;
 	SEEDRAW_MARK(n - 1)[1] = (unsigned int)gu_list->current & 0x0FFFFFFFu;
+}
+
+/* seelayer (same read: L lacks O's two L3 draws of key 0987f854 at 61): each
+bake layer bake_queue_layers takes at frame 61 (its stencil matched, its wall
+drawn some frame): layer, wall, key, triangles, those skipped as their wall
+triangle wasn't drawn this frame, kept, cut. An uncached table (the queue may
+be replayed on the ME), printed at the frame's end; seedraw_words [2] rows, [3]
+past the table */
+#define SEELAYER_ROWS 64
+static unsigned int seelayer_table[SEELAYER_ROWS][7] __attribute__((aligned(64)));
+#define SEELAYER_ROW(n) ((volatile unsigned int *)(0x40000000u | (unsigned int)seelayer_table[n]))
+
+static void seelayer_note(int layer, int wall, unsigned int key, unsigned int tris, unsigned int skipped,
+	unsigned int kept, unsigned int cut)
+{
+	unsigned int n = SEEDRAW_WORD[2];
+
+	if (SEEDUMP_WORD[0] != 61)
+		return;
+	if (n >= SEELAYER_ROWS)
+	{
+		SEEDRAW_WORD[3] = SEEDRAW_WORD[3] + 1;
+		return;
+	}
+	SEELAYER_ROW(n)[0] = (unsigned int)layer;
+	SEELAYER_ROW(n)[1] = (unsigned int)wall;
+	SEELAYER_ROW(n)[2] = key;
+	SEELAYER_ROW(n)[3] = tris;
+	SEELAYER_ROW(n)[4] = skipped;
+	SEELAYER_ROW(n)[5] = kept;
+	SEELAYER_ROW(n)[6] = cut;
+	SEEDRAW_WORD[2] = n + 1;
+}
+
+static void seelayer_print(void)
+{
+	unsigned int n, count = SEEDRAW_WORD[2];
+
+	if (SEEDUMP_WORD[0] != 61)
+		return;
+	for (n = 0; n < count && n < SEELAYER_ROWS; n++)
+		platform_log("seelayer: 61 layer %u wall %d key %08x tris %u skipped (wall not drawn) %u kept %u cut %u",
+			SEELAYER_ROW(n)[0], (int)SEELAYER_ROW(n)[1], SEELAYER_ROW(n)[2], SEELAYER_ROW(n)[3], SEELAYER_ROW(n)[4],
+			SEELAYER_ROW(n)[5], SEELAYER_ROW(n)[6]);
+	platform_log("seelayer: frame 61 %u layers, %u past the table", count, SEEDRAW_WORD[3]);
+	SEEDRAW_WORD[2] = 0;
+	SEEDRAW_WORD[3] = 0;
 }
 
 /* the main CPU's, at frame 61's end (the list is finished) */
@@ -28302,6 +28447,7 @@ static void frame_end_show(void)
 #if defined(PSP_SEEDUMP)
 			seedump_print();
 			seeflush_print();
+			seelayer_print();
 			seedraw_print(); /* before seege_print: it reads seege's frame start */
 			seege_print();
 			seecopy_print();
