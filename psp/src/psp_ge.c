@@ -25856,10 +25856,14 @@ origin LEVEL's held one. So the cone test, the split, the reach memo, the
 corners and mode 2's pieces read material + index as they read a copy.
 "drawboxcmp": each decoded vertex and normal word against the old copy's
 (positions in the world). One line a report window, printed by the main
-CPU's report, as the draw may be the ME's */
+CPU's report, as the draw may be the ME's.
+d1-lightpack (packed B): only the header goes in the display list, base and
+normals NULL; every corner the body reads comes from light_corner, which
+decodes material + index from LEVEL's pool in place */
 static unsigned long drawbox_light_calls, drawbox_light_found, drawbox_light_missed, drawbox_light_past,
 	drawbox_light_no_room, drawbox_light_baked, drawbox_light_compact, drawbox_light_unheld,
-	drawbox_light_corners, drawbox_light_nocopy, drawbox_light_normal_mismatches;
+	drawbox_light_corners, drawbox_light_nocopy, drawbox_light_normal_mismatches,
+	drawbox_lightpack_corners, drawbox_lightpack_mismatches;
 static float drawbox_light_position_worst, drawbox_light_uv_worst;
 static unsigned int drawbox_light_window;
 
@@ -25892,24 +25896,21 @@ static void drawbox_lightlist_close(void)
 	memset(&drawbox_lightlist_now, 0, sizeof(drawbox_lightlist_now));
 }
 
-static void drawbox_lightlist_note(unsigned int vertices, int copy_ok, int room_ok, int normals_ok)
+/* d1-lightpack: one take a call, the header (copies 1, vertices 0) or mode 1's
+float fallback (copies 0, its decoded vertices); copies and vertices count
+every take asked, taken or refused */
+static void drawbox_lightlist_note(unsigned int copies, unsigned int vertices, unsigned int bytes, int ok)
 {
-	unsigned int header = (unsigned int)((sizeof(struct level_stream) + 15) & ~15),
-		room = vertices * (unsigned int)sizeof(struct ge_vertex), normals = vertices * (unsigned int)sizeof(unsigned int),
-		taken = (copy_ok ? header : 0) + (room_ok ? room : 0) + (normals_ok ? normals : 0);
-
 	if (drawbox_lightlist_now.frame != ge_hot.stream_frame)
 	{
 		drawbox_lightlist_close();
 		drawbox_lightlist_now.frame = ge_hot.stream_frame;
 	}
-	drawbox_lightlist_now.taken += taken;
-	/* every copy asked, taken or refused (as taken + refused); the overhead of the takes made */
-	drawbox_lightlist_now.copies++;
+	drawbox_lightlist_now.taken += ok ? bytes : 0;
+	drawbox_lightlist_now.copies += copies;
 	drawbox_lightlist_now.vertices += vertices;
-	drawbox_lightlist_now.overhead += (copy_ok ? drawbox_take_overhead(header) : 0) +
-		(room_ok ? drawbox_take_overhead(room) : 0) + (normals_ok ? drawbox_take_overhead(normals) : 0);
-	if (normals_ok)
+	drawbox_lightlist_now.overhead += ok ? drawbox_take_overhead(bytes) : 0;
+	if (ok)
 		return;
 	if (!drawbox_lightlist_now.refusals)
 	{
@@ -25918,9 +25919,9 @@ static void drawbox_lightlist_note(unsigned int vertices, int copy_ok, int room_
 		drawbox_lightlist_now.list_limit = (unsigned int)list_limit;
 		drawbox_lightlist_now.light_reserve = light_reserve_on > 0;
 	}
-	drawbox_lightlist_now.refused += header + room + normals - taken;
+	drawbox_lightlist_now.refused += bytes;
 	drawbox_lightlist_now.refusals++;
-	drawbox_lightlist_window_refused += header + room + normals - taken;
+	drawbox_lightlist_window_refused += bytes;
 	drawbox_lightlist_window_refusals++;
 }
 
@@ -25946,25 +25947,65 @@ static void drawbox_light_line(void)
 	drawbox_lightlist_line(drawbox_light_window, ge_hot.stream_frame);
 	platform_log("drawbox light: frames %u-%u: %lu calls, %lu found on LEVEL, %lu not found, %lu past the pool, "
 		"%lu no room, %lu baked; mode 1 %lu compact, %lu unheld; cmp %lu vertices, %lu no copy, worst position %.6f "
-		"uv %.6f, %lu normal mismatches",
+		"uv %.6f, %lu normal mismatches; lightpack corners %lu, mismatches %lu",
 		drawbox_light_window, ge_hot.stream_frame, drawbox_light_calls, drawbox_light_found, drawbox_light_missed,
 		drawbox_light_past, drawbox_light_no_room, drawbox_light_baked, drawbox_light_compact, drawbox_light_unheld,
 		drawbox_light_corners, drawbox_light_nocopy, (double)drawbox_light_position_worst,
-		(double)drawbox_light_uv_worst, drawbox_light_normal_mismatches);
+		(double)drawbox_light_uv_worst, drawbox_light_normal_mismatches, drawbox_lightpack_corners,
+		drawbox_lightpack_mismatches);
 	drawbox_light_calls = drawbox_light_found = drawbox_light_missed = drawbox_light_past = 0;
 	drawbox_light_no_room = drawbox_light_baked = drawbox_light_compact = drawbox_light_unheld = 0;
 	drawbox_light_corners = drawbox_light_nocopy = drawbox_light_normal_mismatches = 0;
+	drawbox_lightpack_corners = drawbox_lightpack_mismatches = 0;
 	drawbox_light_position_worst = drawbox_light_uv_worst = 0.0f;
 	drawbox_light_window = ge_hot.stream_frame;
 }
 
+/* d1-lightpack: corner i of a light copy, read from LEVEL's pool in place:
+u v x y z (drawbox_level_decode, as drawbox_see_fill's copy held them) and
+its normal word. Reads only the pool, the material record and LEVEL's held
+origin, the reads drawbox_see_fill made in the same body before (ME-safe as
+that was) */
+static inline void light_corner(const struct level_stream *stream, unsigned int i, float v[5], unsigned int *normal)
+{
+	drawbox_level_decode((struct drawbox_material const *)stream->source, (int)i, v);
+	*normal = drawbox_level_normal((struct drawbox_material const *)stream->source, (int)i);
+}
+
+/* "drawboxcmp": per vertex, the old float copy (decoded into a ge_vertex as
+drawbox_see_fill wrote it, the normal word as its loop did) against what
+light_corner returns, bit for bit; then that copy against the engine's own
+(level_stream_find, positions in the world), as before */
 static void drawbox_light_compare(const void *vertices, const struct level_stream *copy, unsigned int lowest,
 	unsigned int highest)
 {
+	struct drawbox_material const *material = (struct drawbox_material const *)copy->source;
 	const struct level_stream *old = level_stream_find(vertices);
 	unsigned int i;
 	int axis;
 
+	for (i = lowest; i <= highest; i++)
+	{
+		struct ge_vertex held;
+		float v[5], corner[5];
+		unsigned int normal;
+
+		memset(&held, 0, sizeof(held));
+		if (drawbox_level_decode(material, (int)i, v))
+		{
+			held.u = v[0];
+			held.v = v[1];
+			held.x = v[2];
+			held.y = v[3];
+			held.z = v[4];
+		}
+		light_corner(copy, i, corner, &normal);
+		if (memcmp(&corner[0], &held.u, sizeof(float)) || memcmp(&corner[1], &held.v, sizeof(float)) ||
+			memcmp(&corner[2], &held.x, sizeof(float)) || memcmp(&corner[3], &held.y, sizeof(float)) ||
+			memcmp(&corner[4], &held.z, sizeof(float)) || normal != drawbox_level_normal(material, (int)i))
+			drawbox_lightpack_mismatches++;
+		drawbox_lightpack_corners++;
+	}
 	if (!old)
 	{
 		drawbox_light_nocopy++;
@@ -25972,8 +26013,19 @@ static void drawbox_light_compare(const void *vertices, const struct level_strea
 	}
 	for (i = lowest; i <= highest && (int)i < old->count; i++)
 	{
-		const struct ge_vertex *a = &copy->base[i], *b = &old->base[i];
-		float du = fabsf(a->u - b->u), dv = fabsf(a->v - b->v);
+		struct ge_vertex held;
+		const struct ge_vertex *a = &held, *b = &old->base[i];
+		float corner[5], du, dv;
+		unsigned int normal;
+
+		light_corner(copy, i, corner, &normal);
+		held.u = corner[0];
+		held.v = corner[1];
+		held.x = corner[2];
+		held.y = corner[3];
+		held.z = corner[4];
+		du = fabsf(a->u - b->u);
+		dv = fabsf(a->v - b->v);
 
 		for (axis = 0; axis < 3; axis++)
 		{
@@ -25984,7 +26036,7 @@ static void drawbox_light_compare(const void *vertices, const struct level_strea
 		}
 		if (du > drawbox_light_uv_worst) drawbox_light_uv_worst = du;
 		if (dv > drawbox_light_uv_worst) drawbox_light_uv_worst = dv;
-		if (old->normals && copy->normals[i] != old->normals[i])
+		if (old->normals && normal != old->normals[i])
 			drawbox_light_normal_mismatches++;
 		drawbox_light_corners++;
 	}
@@ -25995,8 +26047,7 @@ static struct level_stream *drawbox_light_stream(const void *vertices, const uns
 {
 	struct drawbox_material const *material = drawbox_level_find(vertices);
 	struct level_stream swap, *copy;
-	struct ge_vertex *room;
-	unsigned int *normals, lowest, highest, i;
+	unsigned int header = (unsigned int)((sizeof(struct level_stream) + 15) & ~15), lowest, highest;
 	const void *pool;
 	const unsigned int *matrix_words;
 	float uv_scale[2];
@@ -26026,21 +26077,25 @@ static struct level_stream *drawbox_light_stream(const void *vertices, const uns
 	drawbox_see_range(*indices, *triangle_count, &lowest, &highest);
 	if (highest < lowest)
 		return NULL;
-	copy = (struct level_stream *)list_take((int)(sizeof(struct level_stream) + 15) & ~15);
-	room = copy ? (struct ge_vertex *)list_take((int)((highest - lowest + 1) * sizeof(struct ge_vertex))) : NULL;
-	normals = room ? (unsigned int *)list_take((int)((highest - lowest + 1) * sizeof(unsigned int))) : NULL;
-	drawbox_lightlist_note(highest - lowest + 1, copy != NULL, room != NULL, normals != NULL);
-	if (!normals)
+	/* past the pool (or not pooled): drawbox_see_fill's decode refused these */
+	if (highest >= (unsigned int)pooled)
+	{
+		drawbox_light_past++;
+		return NULL;
+	}
+	/* d1-lightpack: the header only, in the list as the body may run later
+	(on the ME); its corners are read in place (light_corner) */
+	copy = (struct level_stream *)list_take((int)header);
+	drawbox_lightlist_note(1, 0, header, copy != NULL);
+	if (!copy)
 	{
 		drawbox_light_no_room++;
 		return NULL;
 	}
-	copy = drawbox_see_fill(material, lowest, highest, room, copy, &drawbox_light_past);
-	if (!copy)
-		return NULL;
-	for (i = lowest; i <= highest; i++)
-		normals[i - lowest] = drawbox_level_normal(material, (int)i);
-	copy->normals = normals - lowest;
+	memset(copy, 0, sizeof(*copy));
+	copy->source = material;
+	copy->count = (int)highest + 1;
+	drawbox_level_origin(copy->origin);
 	if (drawboxcmp_on < 0)
 		drawboxcmp_on = psp_keep("drawboxcmp") != 0;
 	if (drawboxcmp_on)
@@ -26217,6 +26272,11 @@ static void psp_ge_light_draw_body(const void *vertices, int vertex_count, const
 		float corners[3][CORNER_FLOATS], reach[3];
 		int corner;
 		const float *source[3];
+#if defined(PSP_DRAWBOX)
+		/* d1-lightpack: the triangle's corners from LEVEL's pool (u v x y z) and their normal words */
+		float pack[3][5];
+		unsigned int pack_normal[3];
+#endif
 
 		if (triangle[0] >= vertex_count || triangle[1] >= vertex_count || triangle[2] >= vertex_count)
 		{
@@ -26225,8 +26285,13 @@ static void psp_ge_light_draw_body(const void *vertices, int vertex_count, const
 		}
 		/* build 68: from the copies (position, and the packed normal kept
 		beside them), not the map's vertices, which may be in the pack */
+#if defined(PSP_DRAWBOX)
+		for (corner = 0; corner < 3; corner++)
+			light_corner(stream, triangle[corner], pack[corner], &pack_normal[corner]), source[corner] = &pack[corner][2];
+#else
 		for (corner = 0; corner < 3; corner++)
 			source[corner] = &stream->base[triangle[corner]].x;
+#endif
 		if (spot && outside_cone(source[0], source[1], source[2], tangent))
 		{
 			light_cone_skipped++;
@@ -26248,9 +26313,15 @@ static void psp_ge_light_draw_body(const void *vertices, int vertex_count, const
 					p[corner][0] = source[corner][0];
 					p[corner][1] = source[corner][1];
 					p[corner][2] = source[corner][2];
+#if defined(PSP_DRAWBOX)
+					uv[corner][0] = pack[corner][0];
+					uv[corner][1] = pack[corner][1];
+					normal[corner] = pack_normal[corner];
+#else
 					uv[corner][0] = stream->base[triangle[corner]].u;
 					uv[corner][1] = stream->base[triangle[corner]].v;
 					normal[corner] = stream->normals[triangle[corner]];
+#endif
 				}
 				for (corner = 0; corner < 3; corner++)
 				{
@@ -26328,14 +26399,22 @@ static void psp_ge_light_draw_body(const void *vertices, int vertex_count, const
 			if (memo->tag != tag)
 			{
 				memo->tag = tag;
+#if defined(PSP_DRAWBOX)
+				memo->reach = light_reach(source[corner], pack_normal[corner], !cone_tex);
+#else
 				memo->reach = light_reach(source[corner], stream->normals[vertex], !cone_tex);
+#endif
 				memo->camera_known = 0;
 			}
 			reach[corner] = memo->reach;
 			if (light_memo_check)
 			{
 				/* "lightmemocheck": worked out again and compared, bit for bit */
+#if defined(PSP_DRAWBOX)
+				float again = light_reach(source[corner], pack_normal[corner], !cone_tex);
+#else
 				float again = light_reach(source[corner], stream->normals[vertex], !cone_tex);
+#endif
 
 				if (memcmp(&again, &memo->reach, sizeof(again)))
 					light_memo_mismatches++;
@@ -26379,19 +26458,31 @@ static void psp_ge_light_draw_body(const void *vertices, int vertex_count, const
 			here instead (lightmemocheck found it on d20) */
 			if (memo->tag != ((light_memo_draw << 16) | triangle[corner]))
 			{
+#if defined(PSP_DRAWBOX)
+				level_to_camera(source[corner], direct);
+#else
 				level_to_camera(&stream->base[triangle[corner]].x, direct);
+#endif
 				memo = NULL;
 			}
 			else if (!memo->camera_known)
 			{
+#if defined(PSP_DRAWBOX)
+				level_to_camera(source[corner], memo->camera);
+#else
 				level_to_camera(&stream->base[triangle[corner]].x, memo->camera);
+#endif
 				memo->camera_known = 1;
 			}
 			else if (light_memo_check)
 			{
 				float again[3];
 
+#if defined(PSP_DRAWBOX)
+				level_to_camera(source[corner], again);
+#else
 				level_to_camera(&stream->base[triangle[corner]].x, again);
+#endif
 				if (memcmp(again, memo->camera, sizeof(again)))
 					light_memo_mismatches++;
 				light_memo_checks++;
@@ -26399,11 +26490,19 @@ static void psp_ge_light_draw_body(const void *vertices, int vertex_count, const
 			corners[corner][0] = memo ? memo->camera[0] : direct[0];
 			corners[corner][1] = memo ? memo->camera[1] : direct[1];
 			corners[corner][2] = memo ? memo->camera[2] : direct[2];
+#if defined(PSP_DRAWBOX)
+			corners[corner][7] = pack[corner][2];
+			corners[corner][8] = pack[corner][3];
+			corners[corner][9] = pack[corner][4];
+			corners[corner][3] = pack[corner][0];
+			corners[corner][4] = pack[corner][1];
+#else
 			corners[corner][7] = stream->base[triangle[corner]].x;
 			corners[corner][8] = stream->base[triangle[corner]].y;
 			corners[corner][9] = stream->base[triangle[corner]].z;
 			corners[corner][3] = stream->base[triangle[corner]].u;
 			corners[corner][4] = stream->base[triangle[corner]].v;
+#endif
 			corners[corner][5] = reach[corner];
 			corners[corner][6] = 0.0f;
 			corners[corner][10] = 0.0f;
@@ -26583,8 +26682,36 @@ static void psp_ge_light_draw_body(const void *vertices, int vertex_count, const
 					sceGuSetMatrix(GU_TEXTURE, &cone_projection);
 			}
 			else
-				sceGumDrawArray(GU_TRIANGLES, GU_TEXTURE_32BITF | GU_VERTEX_32BITF | GU_INDEX_16BIT | GU_TRANSFORM_3D,
-					(int)whole_count * 3, whole, stream->base);
+			{
+				/* d1-lightpack: no float copy to point at; the drawn range
+				decoded into one take, as the copy was, counted on the
+				lightlist line */
+				unsigned int lowest, highest, i, bytes;
+				struct ge_vertex *room;
+
+				drawbox_see_range(whole, whole_count, &lowest, &highest);
+				bytes = highest < lowest ? 0 : (highest - lowest + 1) * (unsigned int)sizeof(struct ge_vertex);
+				room = bytes ? (struct ge_vertex *)list_take((int)bytes) : NULL;
+				if (bytes)
+					drawbox_lightlist_note(0, highest - lowest + 1, bytes, room != NULL);
+				if (room)
+				{
+					for (i = lowest; i <= highest; i++)
+					{
+						float v[5];
+						unsigned int normal;
+
+						light_corner(stream, i, v, &normal);
+						room[i - lowest].u = v[0];
+						room[i - lowest].v = v[1];
+						room[i - lowest].x = v[2];
+						room[i - lowest].y = v[3];
+						room[i - lowest].z = v[4];
+					}
+					sceGumDrawArray(GU_TRIANGLES, GU_TEXTURE_32BITF | GU_VERTEX_32BITF | GU_INDEX_16BIT |
+						GU_TRANSFORM_3D, (int)whole_count * 3, whole, room - lowest);
+				}
+			}
 		}
 #else
 		sceGumDrawArray(GU_TRIANGLES, GU_TEXTURE_32BITF | GU_VERTEX_32BITF | GU_INDEX_16BIT | GU_TRANSFORM_3D,
