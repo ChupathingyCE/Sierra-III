@@ -382,6 +382,12 @@ static unsigned int slot_at(unsigned int key, unsigned int kind)
  * over a BSP's lists; the slots' own words are slot_count x DRAWBOX_SLOT_WORDS */
 static struct { unsigned int r1, r2_switch, r2_pass, r3_calls; } list_parts;
 
+/* d1-pass fault 6 round 2, for an A/B side each: "passnoalpha" bakes pass 1's
+ * alpha test off, "passnodepth" the depth test off for the whole list (on
+ * again by pass_switches_restore) */
+static int bake_noalpha, bake_nodepth;
+#define GE_DEPTH_TEST 0x23
+
 /* a chunk's GE list at w, as the old path's lightmap draw sends a material
  * (psp_ge.c's level draw, build 20 on: cull, pass 1 the base map, pass 2 the
  * lightmap multiplied in where pass 1 drew; draw_pass's compact form through
@@ -400,6 +406,8 @@ static unsigned int bake_list(struct drawbox_chunk *chunk, unsigned int *w, unsi
 	if (material->base_at == DRAWBOX_NONE || chunk->index_count == 0)
 		return 0;
 	*w++ = GE_CMD(GE_LIGHTING, 0);
+	if (bake_nodepth)
+		*w++ = GE_CMD(GE_DEPTH_TEST, 0);
 	*w++ = GE_CMD(GE_FRONT_FACE, front);
 	*w++ = GE_CMD(GE_CULL, cull);
 	*w++ = GE_CMD(GE_AMBIENT_COLOR, chunk->color); /* the flat colour when the base slot is unbound */
@@ -412,7 +420,7 @@ static unsigned int bake_list(struct drawbox_chunk *chunk, unsigned int *w, unsi
 	*w++ = GE_CMD(GE_TEX_FUNC, ((chunk->alpha_tested ? GE_TCC_RGBA : GE_TCC_RGB) << 8) | GE_TFX_REPLACE);
 	*w++ = GE_CMD(GE_TEX_WRAP, (GE_REPEAT << 8) | GE_REPEAT);
 	*w++ = GE_CMD(GE_ALPHA_FUNC, GE_GREATER | (0x7f << 8) | (0xff << 16));
-	*w++ = GE_CMD(GE_ALPHA_TEST, chunk->alpha_tested ? 1 : 0);
+	*w++ = GE_CMD(GE_ALPHA_TEST, chunk->alpha_tested && !bake_noalpha ? 1 : 0);
 	w = emit_address(w, GE_CALL, level.block + material->base_slot_at);
 	*w++ = GE_CMD(GE_TEX_SCALE_U, ge_float(material->uv_scale[0]));
 	*w++ = GE_CMD(GE_TEX_SCALE_V, ge_float(material->uv_scale[1]));
@@ -665,6 +673,7 @@ static void fog_slot_refresh(void)
  * gu_states and their command words (psp_ge.c's gu_state_command) */
 static const unsigned char pass_switches[][2] = {
 	{10, GE_LIGHTING}, {5, GE_CULL}, {9, GE_TEXTURE}, {0, GE_ALPHA_TEST}, {4, GE_BLEND},
+	{1, GE_DEPTH_TEST}, /* "passnodepth"'s (fault 6 round 2) */
 };
 
 /* d1-pass step 2c: after the CALLs, each switch a list touched sent back to
@@ -1414,6 +1423,8 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 	 * other face, else LEVEL_FRONT, GU_CW) */
 	cull = psp_keep("nocull") ? 0 : 1;
 	front = cull && psp_keep("cullflip") ? 1 : 0;
+	bake_noalpha = psp_keep("passnoalpha");
+	bake_nodepth = psp_keep("passnodepth");
 	for (k = 0; k < level.chunk_count; k++)
 	{
 		struct drawbox_chunk *chunk = &level.chunks[k];

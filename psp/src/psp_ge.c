@@ -11020,6 +11020,10 @@ static unsigned char vertex_codes[65536];
 sort has its own timer, angle_us) */
 static unsigned long level_uv_us = 0, level_base_us = 0, level_lightmap_us = 0, level_detail_us = 0, level_probe_draws = 0;
 static int box_test = -1;
+/* d1-pass fault 6 round 2: "levelnocut" sends every level draw whole, as
+   LEVEL's pass does (no near or guard-band cut), to see whether the GE drops
+   the same surfaces the pass leaves as holes */
+static int level_nocut = -1;
 static unsigned long budget_renderer_us = 0, budget_wait_us = 0;
 /* build 87: the same over the heartbeat's own window (benchrun's results
 need the window they name; the 300-frame figures lag it) */
@@ -11372,6 +11376,10 @@ static void psp_ge_draw_level_body(const void *vertices, const void *lightmap_ve
 			far_cut_boxes++;
 		}
 	}
+	if (level_nocut < 0)
+		level_nocut = psp_keep("levelnocut");
+	if (level_nocut)
+		all_inside = 1;
 	if (all_inside)
 	{
 		kept_count = triangle_count;
