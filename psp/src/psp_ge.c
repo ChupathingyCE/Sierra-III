@@ -20008,7 +20008,7 @@ static void drawbox_see_range(const unsigned short *indices, long triangle_count
 }
 
 static struct level_stream *drawbox_see_fill(struct drawbox_material const *material, unsigned int lowest,
-	unsigned int highest, struct ge_vertex *room, struct level_stream *copy)
+	unsigned int highest, struct ge_vertex *room, struct level_stream *copy, unsigned long *past)
 {
 	unsigned int i;
 
@@ -20018,7 +20018,7 @@ static struct level_stream *drawbox_see_fill(struct drawbox_material const *mate
 
 		if (!drawbox_level_decode(material, (int)i, v))
 		{
-			drawbox_see_past++;
+			(*past)++;
 			return NULL;
 		}
 		room[i - lowest].u = v[0];
@@ -20061,7 +20061,7 @@ static struct level_stream *drawbox_see_stream(const void *vertices, const unsig
 		drawbox_see_no_room++;
 		return NULL;
 	}
-	return drawbox_see_fill(material, lowest, highest, room, copy);
+	return drawbox_see_fill(material, lowest, highest, room, copy, &drawbox_see_past);
 }
 
 /* a level-1 draw of such a copy: its material's compact vertices, texture
@@ -20090,7 +20090,8 @@ copy isn't kept; a list wider than it gives 0 (the carrying out asks or
 wants, as before) */
 #define DRAWBOX_SEE_ANSWER_VERTICES 512
 static PSP_MAIN_SIDE struct ge_vertex drawbox_see_answer_room[DRAWBOX_SEE_ANSWER_VERTICES];
-static unsigned long drawbox_see_answer_wide = 0;
+/* (written by the main CPU while the ME works: PSP_MAIN_SIDE, psp_me.h) */
+static PSP_MAIN_SIDE unsigned long drawbox_see_answer_wide = 0, drawbox_see_answer_past = 0;
 
 static struct level_stream *drawbox_see_answer_stream(const void *vertices, const unsigned short *indices,
 	long triangle_count, struct level_stream *copy)
@@ -20108,7 +20109,7 @@ static struct level_stream *drawbox_see_answer_stream(const void *vertices, cons
 		drawbox_see_answer_wide++;
 		return NULL;
 	}
-	return drawbox_see_fill(material, lowest, highest, drawbox_see_answer_room, copy);
+	return drawbox_see_fill(material, lowest, highest, drawbox_see_answer_room, copy, &drawbox_see_answer_past);
 }
 #endif
 
@@ -27683,11 +27684,13 @@ static void frame_end_show(void)
 						walls_wanted_total, walls_wanted_dropped);
 #if defined(PSP_DRAWBOX)
 				/* d1-rd-see: see-through level lists LEVEL didn't hold (the check wants 0 missed) */
-				if (drawbox_see_missed || drawbox_see_past || drawbox_see_no_room || drawbox_see_answer_wide)
-					platform_log("drawbox see: %lu see-through lists not LEVEL's material, %lu past its pool, %lu without list room; %lu answer lists wider than %d vertices",
+				if (drawbox_see_missed || drawbox_see_past || drawbox_see_no_room || drawbox_see_answer_wide ||
+					drawbox_see_answer_past)
+					platform_log("drawbox see: %lu see-through lists not LEVEL's material, %lu past its pool, %lu without list room; answers: %lu lists wider than %d vertices, %lu past the pool",
 						drawbox_see_missed, drawbox_see_past, drawbox_see_no_room, drawbox_see_answer_wide,
-						DRAWBOX_SEE_ANSWER_VERTICES);
-				drawbox_see_missed = drawbox_see_past = drawbox_see_no_room = drawbox_see_answer_wide = 0;
+						DRAWBOX_SEE_ANSWER_VERTICES, drawbox_see_answer_past);
+				drawbox_see_missed = drawbox_see_past = drawbox_see_no_room = 0;
+				drawbox_see_answer_wide = drawbox_see_answer_past = 0;
 #endif
 				if (level_pretouches)
 					platform_log("GE: levelpretouch: %lu level copies built as their draws were written down, %lu without room",
