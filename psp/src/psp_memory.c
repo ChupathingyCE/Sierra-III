@@ -78,7 +78,13 @@ extern int sce_newlib_heap_kb_size;
 #define GUARD_BYTES 0x100UL
 #define GUARD_WORD(address) (0x6A7D0000UL ^ ((unsigned long)(address) >> 2 & 0xFFFFUL))
 static int memstamp_word = -1, guardw_word = -1, vbstamp_word = -1, vbguard_word = -1;
+/* up-heap5 (lead 2026-12-08 13:0x, heap cut (3)): vbstamp and vbguard, their
+table and their guard slots (26,752 B .bss) only in a PSP_VBWATCH=1 build */
+#ifdef PSP_VBWATCH
 #define VB_GUARDS 512
+#else
+#define VB_GUARDS 0
+#endif
 static struct
 {
 	unsigned long address, block_start, block_end; /* the block between the guards */
@@ -104,16 +110,41 @@ int psp_guardw_on(void)
 	return keep_word(&guardw_word, "guardw");
 }
 
+#ifndef PSP_VBWATCH
+/* off: a keep word asking for one says so once, and nothing more */
+static int vbwatch_off(int *word, const char *name)
+{
+	void platform_log(const char *format, ...);
+
+	if (*word < 0 && psp_keep_loaded())
+	{
+		*word = 0;
+		if (psp_keep(name))
+			platform_log("%s: needs PSP_VBWATCH=1 in the build; off", name);
+	}
+	return 0;
+}
+#endif
+
 int psp_vbstamp_on(void)
 {
+#ifdef PSP_VBWATCH
 	return keep_word(&vbstamp_word, "vbstamp");
+#else
+	return vbwatch_off(&vbstamp_word, "vbstamp");
+#endif
 }
 
 int psp_vbguard_on(void)
 {
+#ifdef PSP_VBWATCH
 	return keep_word(&vbguard_word, "vbguard");
+#else
+	return vbwatch_off(&vbguard_word, "vbguard");
+#endif
 }
 
+#ifdef PSP_VBWATCH
 /* vbstamp's table: each vertex buffer's storage (virtual), length, maker */
 #define VB_TABLE 1024
 static struct
@@ -198,7 +229,27 @@ void psp_vb_locked(unsigned long storage, unsigned long offset, unsigned long si
 	if (said_unknown++ < 8)
 		platform_log("vbstamp: lock of storage 0x%08lx not in the table +%lu, %lu B, by %p", storage, offset, size, caller);
 }
+#else
+/* off: psp_fixups.py's d3d8_resources.c still calls these */
+void psp_vb_making(void *creator)
+{
+	(void)creator;
+	psp_vbguard_on();
+}
 
+void psp_vb_made(unsigned long storage, unsigned long length, unsigned long usage, unsigned long fvf, void *creator)
+{
+	(void)storage, (void)length, (void)usage, (void)fvf, (void)creator;
+	psp_vbstamp_on();
+}
+
+void psp_vb_locked(unsigned long storage, unsigned long offset, unsigned long size, unsigned long flags, void *caller)
+{
+	(void)storage, (void)offset, (void)size, (void)flags, (void)caller;
+}
+#endif
+
+#ifdef PSP_VBWATCH
 /* (platform_contiguous_free, under memory_lock) */
 static void vb_forget(unsigned long address)
 {
@@ -215,6 +266,7 @@ static void vb_forget(unsigned long address)
 			guards[k].broken = 2;
 		}
 }
+#endif
 
 /* what [start, end) runs into, for a memstamp line; skip: a placed block's
 own index, or -1 */
@@ -496,6 +548,7 @@ void *platform_contiguous_alloc(unsigned long size, unsigned long alignment,
 		/* vbguard (upb3-e6): a vertex buffer's storage, GUARD_BYTES longer
 		for the guard after it */
 		unsigned long extra = 0;
+#ifdef PSP_VBWATCH
 		void *creator = NULL;
 
 		if (vb_pending && pthread_equal(vb_pending_thread, pthread_self()))
@@ -504,11 +557,13 @@ void *platform_contiguous_alloc(unsigned long size, unsigned long alignment,
 			creator = vb_pending_creator;
 			vb_pending = 0;
 		}
+#endif
 		result = outside_alloc(size + extra, alignment);
 		if (!result)
 			result = memalign(alignment > 64 ? alignment : 64, size + extra);
 		if (!result)
 			platform_log("XPhysicalAlloc: no %lu KB on the heap", size / 1024);
+#ifdef PSP_VBWATCH
 		else if (extra)
 		{
 			static int vbguard_said;
@@ -522,6 +577,7 @@ void *platform_contiguous_alloc(unsigned long size, unsigned long alignment,
 					(unsigned long)result + size, (unsigned long)GUARD_BYTES, creator);
 			}
 		}
+#endif
 	}
 	if (result)
 	{
@@ -570,7 +626,9 @@ void platform_contiguous_free(void *address)
 	if (((unsigned long)address & 0x1FFFFFFF) >= 0x04000000 && ((unsigned long)address & 0x1FFFFFFF) < 0x04200000)
 		return;
 	pthread_mutex_lock(&memory_lock);
+#ifdef PSP_VBWATCH
 	vb_forget((unsigned long)address);
+#endif
 	for (index = 0; index < MAXIMUM_PLACED_BLOCKS; index++)
 	{
 		if (placed_blocks[index].address == (unsigned long)address)
