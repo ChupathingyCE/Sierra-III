@@ -13205,7 +13205,13 @@ FIXES_CHUPA["source/main/main.c#haltscreen"] = [
 ("""/* port: the halt screen's facts (halt_facts.h), gathered once as the game
 stops: no tag lookup, no allocation */
 static struct halt_facts halt_screen_facts;
-""", """#if !defined(HALO_PSP) || defined(PSP_HALTSCREEN) || defined(HALO_GUIDE)
+""", """#ifdef HALO_PSP
+/* (psp_fixups.py, FIXES_CHUPA #haltscreen: at file scope, outside the guard
+below: later PSP code in this file calls it, and the halt code's own
+block-scope declaration was the only one before it) */
+void platform_log(const char *format, ...);
+#endif
+#if !defined(HALO_PSP) || defined(PSP_HALTSCREEN) || defined(HALO_GUIDE)
 /* port: the halt screen's facts (halt_facts.h), gathered once as the game
 stops: no tag lookup, no allocation */
 static struct halt_facts halt_screen_facts;
