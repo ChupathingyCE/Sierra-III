@@ -45839,6 +45839,108 @@ FIXES_V091A["port/linux/src/xinput_sdl.c#testinput"] = [
 #endif
 		touch_input_gamepad(&state->Gamepad);"""),
 ]
+# up-heap7 (c) (the lead 2026-12-08 14:3x, heap cut (4)): upstream's [tuning]
+# presets and their log lines (config_tuning_apply, config_tuning_text,
+# config_look_say, config_look_text and the knobs' table, ~6 KB): the PSP sets
+# no preset and reads no config file, so the tuning.* rows keep their defaults
+# and render.c's render_tuning reads them as before. Only the ways in are
+# guarded; the statics behind them are then unreferenced and leave the link.
+# display.look stays (config_look_apply and config_look_value)
+FIXES_V091A["port/linux/src/port_config.c#tuning"] = [
+("""	config_look_apply(changed);
+	config_tuning_apply(changed);
+	config_look_say(changed);
+}""", """	config_look_apply(changed);
+#ifndef HALO_PSP
+	/* (psp_fixups.py up-heap7: no [tuning] presets on the PSP) */
+	config_tuning_apply(changed);
+	config_look_say(changed);
+#endif
+}"""),
+("""	config_value("display.look", _config_string);
+	pthread_mutex_lock(&config_lock);
+	length = config_look_text(text, size);
+	pthread_mutex_unlock(&config_lock);
+	return (int)length;""", """#ifdef HALO_PSP
+	(void)length;
+	if (size)
+		text[0] = 0;
+	return 0;
+#else
+	config_value("display.look", _config_string);
+	pthread_mutex_lock(&config_lock);
+	length = config_look_text(text, size);
+	pthread_mutex_unlock(&config_lock);
+	return (int)length;
+#endif"""),
+("""	config_value("tuning.preset", _config_string);
+	pthread_mutex_lock(&config_lock);
+	length = config_tuning_text(text, size, 0);
+	pthread_mutex_unlock(&config_lock);
+	return (int)length;""", """#ifdef HALO_PSP
+	(void)length;
+	if (size)
+		text[0] = 0;
+	return 0;
+#else
+	config_value("tuning.preset", _config_string);
+	pthread_mutex_lock(&config_lock);
+	length = config_tuning_text(text, size, 0);
+	pthread_mutex_unlock(&config_lock);
+	return (int)length;
+#endif"""),
+("""void config_tuning_log(const char *where)
+{
+#ifndef HALO_SERVER""", """void config_tuning_log(const char *where)
+{
+#if !defined(HALO_SERVER) && !defined(HALO_PSP)"""),
+("""	if (index < 0 || (size_t)index >= NUMBER_OF_TUNING_KNOBS)
+		return NULL;
+	setting = config_tuning_setting((size_t)index);
+	return setting < 0 ? "" : config_tuning_knobs[index].name;
+}""", """#ifdef HALO_PSP
+	(void)index;
+	(void)setting;
+	return NULL;
+#else
+	if (index < 0 || (size_t)index >= NUMBER_OF_TUNING_KNOBS)
+		return NULL;
+	setting = config_tuning_setting((size_t)index);
+	return setting < 0 ? "" : config_tuning_knobs[index].name;
+#endif
+}"""),
+("""	for (index = 0; index < NUMBER_OF_TUNING_PRESETS && strcmp(config_tuning_presets[index], preset); index++)
+	{
+	}
+	if (index == NUMBER_OF_TUNING_PRESETS)
+		return NULL;
+	for (knob = 0; knob < NUMBER_OF_TUNING_KNOBS; knob++)
+	{
+		if (!strcmp(config_tuning_knobs[knob].name, name))
+			return config_tuning_knob_preset(knob, index);
+	}
+	return NULL;
+}""", """#ifdef HALO_PSP
+	(void)knob;
+	(void)index;
+	(void)preset;
+	(void)name;
+	return NULL;
+#else
+	for (index = 0; index < NUMBER_OF_TUNING_PRESETS && strcmp(config_tuning_presets[index], preset); index++)
+	{
+	}
+	if (index == NUMBER_OF_TUNING_PRESETS)
+		return NULL;
+	for (knob = 0; knob < NUMBER_OF_TUNING_KNOBS; knob++)
+	{
+		if (!strcmp(config_tuning_knobs[knob].name, name))
+			return config_tuning_knob_preset(knob, index);
+	}
+	return NULL;
+#endif
+}"""),
+]
 
 
 # ---------- FIXES_AIDEBUGREC: the AI's debug record without its avoidance copy (memory_stones row 17)
