@@ -60,6 +60,7 @@ void platform_log(char const *format, ...);
 int psp_keep(const char *name);
 void sceGuSendCommandi(int cmd, int argument); /* pspgu: the level pass's BASE and CALL words */
 void sceKernelDcacheWritebackRange(const void *p, unsigned int size);
+void sceKernelDcacheWritebackInvalidateRange(const void *p, unsigned int size); /* the fog slot's line, at bake */
 unsigned int sceKernelMaxFreeMemSize(void);
 int psp_geo_external(unsigned int address);
 int psp_geo_pack_read(unsigned int address, void *to, unsigned int size);
@@ -185,8 +186,13 @@ struct drawbox_run
 #define DRAWBOX_SLOT_LIGHTMAP 1 /* a slot's kind: 0 a base map's psp_tex key, 1 a lightmap page's bitmap */
 /* the fog slot: the colour the lightmap pass puts back (the frame's fog
  * colour), FOG_COLOR and RET, written by the level pass when the colour
- * changes (fog_slot_refresh); baked as RET */
+ * changes (fog_slot_refresh); baked as RET. d1-pass ME replay: its words sit
+ * on a 64-byte line of their own (DRAWBOX_FOG_ROOM holds one wherever the
+ * room starts on a 16-byte step) and are written only through the uncached
+ * view, so no cache writes the line back over them: the replay may run on the
+ * ME, which can't make the cache's system calls */
 #define DRAWBOX_FOG_SLOT_WORDS 4
+#define DRAWBOX_FOG_ROOM 128
 
 /* a chunk's pass, as structure_render_lightmaps splits a material today
  * (structure_render.c: a shader not transparent is drawn, a transparent one
@@ -531,7 +537,11 @@ void drawbox_level_free(void)
  * gu_states' after them; step 2d pspgum's model matrix sent back after
  * them (pass_model_restore). Not yet set here (later steps of d1-pass): the
  * frame's per-frame passes; a
- * cluster index outside LEVEL's table is skipped and counted */
+ * cluster index outside LEVEL's table is skipped and counted. Every count is
+ * the main CPU's, kept by drawbox_level_pass_prepare: the pass itself may be
+ * the ME's replay, and writes none of this unit's variables (they share
+ * cache lines with the main CPU's, psp_build.py's me_objects being psp_ge,
+ * psp_tex, pspgu and pspgum only) */
 static struct { unsigned long frames, clusters, calls, skipped, binds, unbound, switches; } pass_counts;
 /* drawbox_level_pass_prepare's calls: a slot's once-a-pass stamp (its key
  * record's word 3) */
@@ -639,17 +649,20 @@ static void lightmap_switch_set(struct drawbox_chunk const *chunk, unsigned int 
 /* d1-pass step 2c: the fog slot brought to the frame's fog colour
  * (psp_ge_fog_color_now), once a frame, written only when it changes: the
  * RET past it first, then the FOG_COLOR word, so a list still drawn from
- * last frame reads RET or a whole slot */
+ * last frame reads RET or a whole slot. Through the uncached view (the slot's
+ * line is out of both caches): stores, a sync between them for their order,
+ * and no system call, so the ME's replay may run it */
 static void fog_slot_refresh(void)
 {
+	volatile unsigned int *slot = (volatile unsigned int *)((unsigned int)level.fog_slot | 0x40000000u);
 	unsigned int word = GE_CMD(GE_FOG_COLOR, psp_ge_fog_color_now());
 
-	if (level.fog_slot[0] == word)
+	if (slot[0] == word)
 		return;
-	level.fog_slot[1] = GE_CMD(GE_RET, 0);
-	sceKernelDcacheWritebackRange(level.fog_slot, DRAWBOX_FOG_SLOT_WORDS * 4);
-	level.fog_slot[0] = word;
-	sceKernelDcacheWritebackRange(level.fog_slot, DRAWBOX_FOG_SLOT_WORDS * 4);
+	slot[1] = GE_CMD(GE_RET, 0);
+	__asm__ __volatile__("sync" ::: "memory");
+	slot[0] = word;
+	__asm__ __volatile__("sync" ::: "memory");
 }
 
 /* the switches a chunk's list leaves off (LIGHTING, CULL, TEXTURE, ALPHA_TEST
@@ -710,44 +723,7 @@ void drawbox_level_pass_prepare(short const *clusters, long cluster_count)
 	if (!level.chunks || !clusters)
 		return;
 	prepares++;
-	for (i = 0; i < cluster_count; i++)
-	{
-		struct drawbox_cluster const *cluster;
-		struct drawbox_chunk const *chunk, *end;
-		struct drawbox_material const *material;
-
-		if (clusters[i] < 0 || clusters[i] >= level.cluster_count)
-			continue;
-		cluster = &level.clusters[clusters[i]];
-		chunk = level.chunks + cluster->first_chunk;
-		end = chunk + cluster->chunk_count;
-		for (; chunk < end; chunk++)
-		{
-			if (chunk->pass != DRAWBOX_PASS_OPAQUE || chunk->list_at == DRAWBOX_NONE || chunk->list_words == 0)
-				continue;
-			material = &level.materials[chunk->material];
-			if (!material->drawn)
-				continue;
-			slot_refresh(material->base_slot_at);
-			if (material->lightmap_at != DRAWBOX_NONE)
-			{
-				slot_refresh(material->lightmap_slot_at);
-				lightmap_switch_set(chunk, material->lightmap_slot_at);
-			}
-		}
-	}
-}
-
-void drawbox_level_pass(short const *clusters, long cluster_count)
-{
-	long i;
-	unsigned long calls;
-
-	if (!level.chunks)
-		return;
 	pass_counts.frames++;
-	calls = pass_counts.calls;
-	fog_slot_refresh();
 	for (i = 0; i < cluster_count; i++)
 	{
 		struct drawbox_cluster const *cluster;
@@ -765,6 +741,43 @@ void drawbox_level_pass(short const *clusters, long cluster_count)
 		end = chunk + cluster->chunk_count;
 		for (; chunk < end; chunk++)
 		{
+			if (chunk->pass != DRAWBOX_PASS_OPAQUE || chunk->list_at == DRAWBOX_NONE || chunk->list_words == 0)
+				continue;
+			material = &level.materials[chunk->material];
+			if (!material->drawn)
+				continue;
+			pass_counts.calls++;
+			slot_refresh(material->base_slot_at);
+			if (material->lightmap_at != DRAWBOX_NONE)
+			{
+				slot_refresh(material->lightmap_slot_at);
+				lightmap_switch_set(chunk, material->lightmap_slot_at);
+			}
+		}
+	}
+}
+
+void drawbox_level_pass(short const *clusters, long cluster_count)
+{
+	long i;
+	unsigned long calls = 0;
+
+	if (!level.chunks)
+		return;
+	fog_slot_refresh();
+	for (i = 0; i < cluster_count; i++)
+	{
+		struct drawbox_cluster const *cluster;
+		struct drawbox_chunk const *chunk, *end;
+		struct drawbox_material const *material;
+
+		if (clusters[i] < 0 || clusters[i] >= level.cluster_count)
+			continue;
+		cluster = &level.clusters[clusters[i]];
+		chunk = level.chunks + cluster->first_chunk;
+		end = chunk + cluster->chunk_count;
+		for (; chunk < end; chunk++)
+		{
 			unsigned int at;
 
 			if (chunk->pass != DRAWBOX_PASS_OPAQUE || chunk->list_at == DRAWBOX_NONE || chunk->list_words == 0)
@@ -777,10 +790,10 @@ void drawbox_level_pass(short const *clusters, long cluster_count)
 			at = (unsigned int)(level.block + chunk->list_at);
 			sceGuSendCommandi(GE_BASE, (int)((at >> 8) & 0xf0000u));
 			sceGuSendCommandi(GE_CALL, (int)(at & 0xffffffu));
-			pass_counts.calls++;
+			calls++;
 		}
 	}
-	if (pass_counts.calls != calls)
+	if (calls)
 	{
 		pass_switches_restore();
 		pass_model_restore();
@@ -1086,7 +1099,7 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 	record_bytes = DRAWBOX_ALIGN(materials * sizeof(struct drawbox_material)) +
 		DRAWBOX_ALIGN(bsp->clusters.count * sizeof(struct drawbox_cluster)) +
 		DRAWBOX_ALIGN(walk.chunks * sizeof(struct drawbox_chunk)) + materials * DRAWBOX_MATRIX_WORDS * 4 +
-		DRAWBOX_ALIGN(slots * DRAWBOX_SLOT_KEY_WORDS * 4) + slots * DRAWBOX_SLOT_WORDS * 4 + DRAWBOX_FOG_SLOT_WORDS * 4;
+		DRAWBOX_ALIGN(slots * DRAWBOX_SLOT_KEY_WORDS * 4) + slots * DRAWBOX_SLOT_WORDS * 4 + DRAWBOX_FOG_ROOM;
 	/* the lists' room: list_words_most a chunk, its PRIMs summed over the
 	 * chunks at most a chunk each more than the runs' whole */
 	list_room = (unsigned int)walk.chunks * (LIST_FIXED_WORDS + 2) + 2 * (walk.indices / GE_PRIM_MOST);
@@ -1140,10 +1153,13 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 	level.slots = (unsigned int *)(level.block + at);
 	level.slot_room = slots;
 	at += slots * DRAWBOX_SLOT_WORDS * 4;
-	level.fog_slot = (unsigned int *)(level.block + at);
+	/* the fog slot's own line: written here, then out of this CPU's cache
+	 * (written back and dropped), so only the uncached view touches it after */
+	level.fog_slot = (unsigned int *)(((unsigned int)(level.block + at) + 63u) & ~63u);
 	level.fog_slot[0] = GE_CMD(GE_RET, 0);
 	level.fog_slot[1] = level.fog_slot[2] = level.fog_slot[3] = 0;
-	at += DRAWBOX_FOG_SLOT_WORDS * 4;
+	sceKernelDcacheWritebackInvalidateRange(level.fog_slot, 64);
+	at += DRAWBOX_FOG_ROOM;
 	level.lists = (unsigned int *)(level.block + at);
 	level.list_room = list_room;
 	at += DRAWBOX_ALIGN(list_room * 4);
