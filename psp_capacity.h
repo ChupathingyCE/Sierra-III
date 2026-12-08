@@ -240,4 +240,14 @@ capacities: glow.c's own, psp_fixups.py's FIXES_POOLS */
 #define HALO_PORT_MAXIMUM_GAME_LOOPING_SOUNDS 1024
 #endif
 
+/* ---------- sound cache (v0.9.2c: physical_memory_map.h:44/:50 fall back to
+these names). The PSP's own: its sound memory chosen at start-up
+(PSP_SOUND_CACHE_SIZE, psp_fixups.py's sizes block, as the fixups'
+SOUND_CACHE_SIZE has it) and the Xbox's 512 sounds, never the engine's
+0x400000. Only fixed-up units read them on the PSP (physical_memory_map.c,
+xbox_sound_cache.c, sound_dsound_xbox.c); the desktop readers (tag_schema_,
+ce_resources) aren't built */
+#define HALO_PORT_XBOX_SOUND_CACHE_SIZE PSP_SOUND_CACHE_SIZE
+#define HALO_PORT_XBOX_SOUND_CACHE_SOUNDS 512
+
 #endif /* __HALO_PORT_CAPACITY_H */

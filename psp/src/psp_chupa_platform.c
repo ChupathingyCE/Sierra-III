@@ -271,10 +271,11 @@ The PSP runs d3d8_gl.c as the null renderer (the GE draws, psp_ge.c): no
 antialiasing pass, and no shader cache on the Memory Stick */
 
 BOOL xgpu_post_prepare(BOOL smaa) { (void)smaa; return FALSE; }
-BOOL xgpu_post_anti_alias(BOOL smaa, GLuint framebuffer, unsigned long width, unsigned long height,
-	const GLint corners[4])
+/* (v0.9.2c's form, port/linux/src/xgpu.h:460: the target's format third) */
+BOOL xgpu_post_anti_alias(BOOL smaa, GLuint framebuffer, GLenum format, unsigned long width,
+	unsigned long height, const GLint corners[4])
 {
-	(void)smaa; (void)framebuffer; (void)width; (void)height; (void)corners;
+	(void)smaa; (void)framebuffer; (void)format; (void)width; (void)height; (void)corners;
 	return FALSE;
 }
 /* the real one's answer when it can't keep a shader: compiled as it is */

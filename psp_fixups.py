@@ -5657,7 +5657,10 @@ FIXES_23["source/rasterizer/xbox/rasterizer_xbox_decals.c"] = [
 				psp_key_bitmap = decal->bitmap_index;
 				psp_key = psp_tex_bitmap_key(shader->map.index, decal->bitmap_index);
 			}
-			IDirect3DVertexBuffer8_Lock(local_d3d_vertex_buffer, 0, 0, &vertex_data, D3DLOCK_READONLY);
+			/* (v0.9.2c: the buffer is rasterizer_xbox_decals.c:281's rd_buffer
+			local_vertex_buffer; render_device_d3d8.h's map_as and unmap are
+			the same IDirect3DVertexBuffer8_Lock(0, 0, READONLY) and Unlock) */
+			rd_buffer_map_as(local_vertex_buffer, _rd_buffer_vertices, 0, 0, D3DLOCK_READONLY, (void **)&vertex_data);
 			/* psp_ge.c's psp_ge_decal_visible: a decal the view can't show
 			takes no record (box_draw_list.md §12.2) */
 			if (vertex_data && psp_ge_decal_visible(decal_index, (unsigned int)(unsigned short)decal->identifier,
@@ -5669,7 +5672,7 @@ FIXES_23["source/rasterizer/xbox/rasterizer_xbox_decals.c"] = [
 					TEST_FLAG(decal->flags, _decal_permanent_bit) ? 1 : 0);
 			else if (vertex_data)
 				psp_ge_decal_passed(psp_key);
-			IDirect3DVertexBuffer8_Unlock(local_d3d_vertex_buffer);
+			rd_buffer_unmap(local_vertex_buffer, _rd_buffer_vertices);
 			decal_index = decal->next_decal_index;
 			continue;
 		}
@@ -52293,9 +52296,12 @@ short cache_file_read(
 	__asm__ __volatile__("" ::: "memory");
 	request->pending = TRUE;
 #endif"""),
+# (v0.9.2c: HALO_CONSOLE_READ_PRIORITY's branch starts with the same three
+# lines; the PSP defines it not, so the anchor runs one line into the #else's)
 ("""				if (request->pending &&
 					!request->running &&
-					(!best_request ||""",
+					(!best_request ||
+						(best_request->blocking > request->blocking &&""",
  """#ifdef HALO_PSP
 				if (request->pending && !request->running && psp_cache_read_urgent[request_index])
 				{
@@ -52305,7 +52311,8 @@ short cache_file_read(
 #endif
 				if (request->pending &&
 					!request->running &&
-					(!best_request ||"""),
+					(!best_request ||
+						(best_request->blocking > request->blocking &&"""),
 ]
 
 # ---------- FIXES_DBLSOFT (recon; dsoft3): the tick's last software-double
