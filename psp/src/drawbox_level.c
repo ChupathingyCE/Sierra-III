@@ -387,6 +387,12 @@ static struct { unsigned int r1, r2_switch, r2_pass, r3_calls; } list_parts;
  * again by pass_switches_restore) */
 static int bake_noalpha, bake_nodepth;
 #define GE_DEPTH_TEST 0x23
+/* round 3, b30's pale cover: "passnofog" bakes the GE's fog off for the whole
+ * list (on again by pass_switches_restore). The fog plane can't be the cover:
+ * the PSP never draws it (psp_fixups.py SKIPPED_PASSES, structure_render_fog);
+ * the GE's distance fog on LEVEL's own triangles can */
+static int bake_nofog;
+#define GE_FOG 0x1f
 
 /* a chunk's GE list at w, as the old path's lightmap draw sends a material
  * (psp_ge.c's level draw, build 20 on: cull, pass 1 the base map, pass 2 the
@@ -408,6 +414,8 @@ static unsigned int bake_list(struct drawbox_chunk *chunk, unsigned int *w, unsi
 	*w++ = GE_CMD(GE_LIGHTING, 0);
 	if (bake_nodepth)
 		*w++ = GE_CMD(GE_DEPTH_TEST, 0);
+	if (bake_nofog)
+		*w++ = GE_CMD(GE_FOG, 0);
 	*w++ = GE_CMD(GE_FRONT_FACE, front);
 	*w++ = GE_CMD(GE_CULL, cull);
 	*w++ = GE_CMD(GE_AMBIENT_COLOR, chunk->color); /* the flat colour when the base slot is unbound */
@@ -674,6 +682,7 @@ static void fog_slot_refresh(void)
 static const unsigned char pass_switches[][2] = {
 	{10, GE_LIGHTING}, {5, GE_CULL}, {9, GE_TEXTURE}, {0, GE_ALPHA_TEST}, {4, GE_BLEND},
 	{1, GE_DEPTH_TEST}, /* "passnodepth"'s (fault 6 round 2) */
+	{7, GE_FOG}, /* "passnofog"'s (round 3) */
 };
 
 /* d1-pass step 2c: after the CALLs, each switch a list touched sent back to
@@ -1425,6 +1434,7 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 	front = cull && psp_keep("cullflip") ? 1 : 0;
 	bake_noalpha = psp_keep("passnoalpha");
 	bake_nodepth = psp_keep("passnodepth");
+	bake_nofog = psp_keep("passnofog");
 	for (k = 0; k < level.chunk_count; k++)
 	{
 		struct drawbox_chunk *chunk = &level.chunks[k];
