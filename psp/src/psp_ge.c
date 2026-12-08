@@ -4916,6 +4916,16 @@ void psp_ge_fog(const float *color, float minimum_distance, float maximum_distan
 		sceGuFog(fog_near, fog_far, fog_color);
 }
 
+#ifdef PSP_DRAWBOX
+/* d1-pass step 2c: the frame's fog colour as psp_ge_fog last set it, for the
+ * level pass's fog slot (drawbox_level.c: a chunk's lightmap pass fogs white
+ * and the slot puts this back, as the old path's sceGuFog after pass 2) */
+unsigned int psp_ge_fog_color_now(void)
+{
+	return fog_color;
+}
+#endif
+
 /* build 116: the window's planar fog (above), called just before psp_ge_fog
 each window: density is the fog's maximum density times how deep the eye is
 in it (0 to 1), 0 for none */

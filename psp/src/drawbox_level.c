@@ -62,6 +62,8 @@ int psp_geo_external(unsigned int address);
 int psp_geo_pack_read(unsigned int address, void *to, unsigned int size);
 unsigned int psp_geo_level_stride(void);
 int psp_tex_slot_words(unsigned int key, unsigned int *w, unsigned int *address, int *has_alpha);
+unsigned int psp_ge_fog_color_now(void);
+extern int gu_states; /* pspgu's (guInternal.h): the CPU's copy of the GE's switches */
 
 struct bitmap_data;
 struct bitmap_data *bitmap_group_try_and_get_bitmap(long bitmap_group_index, short bitmap_index);
@@ -160,7 +162,8 @@ struct drawbox_material
 #define DRAWBOX_SLOT_KEY_WORDS 4
 #define DRAWBOX_SLOT_LIGHTMAP 1 /* a slot's kind: 0 a base map's psp_tex key, 1 a lightmap page's bitmap */
 /* the fog slot: the colour the lightmap pass puts back (the frame's fog
- * colour), written each frame by the level pass (TODO d1-pass); baked as RET */
+ * colour), FOG_COLOR and RET, written by the level pass when the colour
+ * changes (fog_slot_refresh); baked as RET */
 #define DRAWBOX_FOG_SLOT_WORDS 4
 
 /* a chunk's pass, as structure_render_lightmaps splits a material today
@@ -495,8 +498,10 @@ void drawbox_level_free(void)
  * chunks go to the transparent queue (a later step). Step 2: the bind slots a
  * chunk CALLs are brought up to date before its CALL (slot_refresh), and
  * step 2b its lightmap pass switched to match its lightmap slot
- * (lightmap_switch_set). Not yet set here (later steps of d1-pass): the fog
- * slot's words, the frame's per-frame passes, and gu_states after the CALLs; a
+ * (lightmap_switch_set); step 2c the fog slot to the frame's fog colour
+ * before the CALLs and the switches the lists leave off sent back to
+ * gu_states' after them. Not yet set here (later steps of d1-pass): the
+ * frame's per-frame passes, the model matrix after the CALLs; a
  * cluster index outside LEVEL's table is skipped and counted */
 static struct { unsigned long frames, clusters, calls, skipped, binds, unbound, switches; } pass_counts;
 
@@ -599,13 +604,50 @@ static void lightmap_switch_set(struct drawbox_chunk const *chunk, unsigned int 
 	pass_counts.switches++;
 }
 
+/* d1-pass step 2c: the fog slot brought to the frame's fog colour
+ * (psp_ge_fog_color_now), once a frame, written only when it changes: the
+ * RET past it first, then the FOG_COLOR word, so a list still drawn from
+ * last frame reads RET or a whole slot */
+static void fog_slot_refresh(void)
+{
+	unsigned int word = GE_CMD(GE_FOG_COLOR, psp_ge_fog_color_now());
+
+	if (level.fog_slot[0] == word)
+		return;
+	level.fog_slot[1] = GE_CMD(GE_RET, 0);
+	sceKernelDcacheWritebackRange(level.fog_slot, DRAWBOX_FOG_SLOT_WORDS * 4);
+	level.fog_slot[0] = word;
+	sceKernelDcacheWritebackRange(level.fog_slot, DRAWBOX_FOG_SLOT_WORDS * 4);
+}
+
+/* the switches a chunk's list leaves off (LIGHTING, CULL, TEXTURE, ALPHA_TEST
+ * at its end; BLEND after its lightmap pass), as pspgu.h numbers them in
+ * gu_states and their command words (psp_ge.c's gu_state_command) */
+static const unsigned char pass_switches[][2] = {
+	{10, GE_LIGHTING}, {5, GE_CULL}, {9, GE_TEXTURE}, {0, GE_ALPHA_TEST}, {4, GE_BLEND},
+};
+
+/* d1-pass step 2c: after the CALLs, each switch a list touched sent back to
+ * what gu_states says it was before the pass, so the GE and the CPU's copy
+ * (sceGuGetStatus, gu_state_set's skips) agree again for the draws after */
+static void pass_switches_restore(void)
+{
+	unsigned int i;
+
+	for (i = 0; i < sizeof(pass_switches) / sizeof(pass_switches[0]); i++)
+		sceGuSendCommandi(pass_switches[i][1], (gu_states >> pass_switches[i][0]) & 1);
+}
+
 void drawbox_level_pass(short const *clusters, long cluster_count)
 {
 	long i;
+	unsigned long calls;
 
 	if (!level.chunks)
 		return;
 	pass_counts.frames++;
+	calls = pass_counts.calls;
+	fog_slot_refresh();
 	for (i = 0; i < cluster_count; i++)
 	{
 		struct drawbox_cluster const *cluster;
@@ -634,12 +676,14 @@ void drawbox_level_pass(short const *clusters, long cluster_count)
 				slot_refresh(material->lightmap_slot_at);
 				lightmap_switch_set(chunk, material->lightmap_slot_at);
 			}
-			at =(unsigned int)(level.block + chunk->list_at);
+			at = (unsigned int)(level.block + chunk->list_at);
 			sceGuSendCommandi(GE_BASE, (int)((at >> 8) & 0xf0000u));
 			sceGuSendCommandi(GE_CALL, (int)(at & 0xffffffu));
 			pass_counts.calls++;
 		}
 	}
+	if (pass_counts.calls != calls)
+		pass_switches_restore();
 }
 
 /* the pass's counts since the map began (frames, clusters drawn, list CALLs,
@@ -647,13 +691,13 @@ void drawbox_level_pass(short const *clusters, long cluster_count)
  * not resident, lightmap switches flipped), for a log line */
 void drawbox_level_pass_counts(unsigned long counts[7])
 {
-	counts[6] = pass_counts.switches;
 	counts[0] = pass_counts.frames;
 	counts[1] = pass_counts.clusters;
 	counts[2] = pass_counts.calls;
 	counts[3] = pass_counts.skipped;
 	counts[4] = pass_counts.binds;
 	counts[5] = pass_counts.unbound;
+	counts[6] = pass_counts.switches;
 }
 
 /* the material's pack address and whether its lightmap's vertices follow its
