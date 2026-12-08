@@ -12748,6 +12748,41 @@ void psp_stepdump_slice(int step, long tag)
 	psp_stepdump_count++;
 }
 
+/* step 8 (m-onetick): a guided projectile's steering inputs (projectiles.c),
+as onetick4-step10 (47976223949) had needles e6470393 and e64f039c part at
+tick 895 on translational_velocity (+0x18) alone, which the guided step sets
+from the target's sphere centre, the projectile's own and the target's "body"
+marker (its node matrices). Every guided projectile in stepdump's two ticks:
+kind 1 before the wander (own centre, target centre, body point, wander scale,
+velocity in), kind 2 after the steer (aim point, velocity out); floats as
+their bits, so a part in the last bit shows */
+void psp_stepdump_guide(int kind, long projectile_index, long target_index, real_point3d const *own,
+	real_point3d const *target, real_point3d const *point, real scale, real_vector3d const *velocity)
+{
+	static long first = -2;
+	extern int psp_keep_number(const char *prefix, int fallback); /* psp_platform.c */
+	unsigned long w[13];
+	long tick;
+
+	if (first == -2)
+		first = psp_keep_number("stepdump", -1);
+	tick = psp_stepdump_ended + 1;
+	if (first < 0 || psp_stepdump_ended < 0 || tick < first || tick > first + 1)
+		return;
+	csmemcpy(&w[0], own, sizeof(w[0]) * 3);
+	csmemcpy(&w[3], target, sizeof(w[0]) * 3);
+	csmemcpy(&w[6], point, sizeof(w[0]) * 3);
+	csmemcpy(&w[9], &scale, sizeof(w[0]));
+	csmemcpy(&w[10], velocity, sizeof(w[0]) * 3);
+	if (kind == 1)
+		platform_psp_log("stepguide: tick %ld proj %08lx target %08lx in: own %08lx %08lx %08lx tc %08lx %08lx %08lx"
+			" body %08lx %08lx %08lx ws %08lx vel %08lx %08lx %08lx", tick, (unsigned long)projectile_index,
+			(unsigned long)target_index, w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7], w[8], w[9], w[10], w[11], w[12]);
+	else
+		platform_psp_log("stepguide: tick %ld proj %08lx target %08lx out: aim %08lx %08lx %08lx vel %08lx %08lx %08lx",
+			tick, (unsigned long)projectile_index, (unsigned long)target_index, w[6], w[7], w[8], w[10], w[11], w[12]);
+}
+
 void psp_stepdump_think_bit(unsigned long bit)
 {
 	if (psp_stepdump_now != NONE && psp_stepdump_now == psp_stepdump_actor)
@@ -12933,6 +12968,42 @@ FIXES_112["source/main/main.c#fixedticks"] = [
 	}
 #endif
 	main_globals.seconds_elapsed = seconds_elapsed;"""),
+]
+# m-onetick step 8: the guided step's inputs and output, PSP_STEPDUMP=1 builds
+# only (psp_stepdump_guide, objects.c above); without it the text compiles away
+FIXES_112["source/items/projectiles.c#stepguide"] = [
+("""			point_from_line3d(&target_point, &wander_direction, wander_scale, &target_point);
+""",
+"""#ifdef PSP_STEPDUMP
+			{
+				void psp_stepdump_guide(int kind, long projectile_index, long target_index, real_point3d const *own,
+					real_point3d const *target, real_point3d const *point, real scale, real_vector3d const *velocity);
+
+				psp_stepdump_guide(1, projectile_index, projectile->projectile.target_object_index,
+					&projectile->object.bounding_sphere_center, &target->object.bounding_sphere_center, &target_point,
+					wander_scale, &projectile->object.translational_velocity);
+			}
+#endif
+			point_from_line3d(&target_point, &wander_direction, wander_scale, &target_point);
+"""),
+("""					sine(angular_velocity),
+					cosine(angular_velocity));
+			}
+""",
+"""					sine(angular_velocity),
+					cosine(angular_velocity));
+			}
+#ifdef PSP_STEPDUMP
+			{
+				void psp_stepdump_guide(int kind, long projectile_index, long target_index, real_point3d const *own,
+					real_point3d const *target, real_point3d const *point, real scale, real_vector3d const *velocity);
+
+				psp_stepdump_guide(2, projectile_index, projectile->projectile.target_object_index,
+					&projectile->object.bounding_sphere_center, &target->object.bounding_sphere_center, &target_point,
+					wander_scale, &new_velocity);
+			}
+#endif
+"""),
 ]
 FIXES_112["source/render/render.c#bench"] = [
 ("""#include "structures/structures.h"
