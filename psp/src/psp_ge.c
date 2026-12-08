@@ -11254,8 +11254,27 @@ static void psp_ge_draw_level_body(const void *vertices, const void *lightmap_ve
 	float base_slope = 0.0f, detail_pass_slope = 0.0f;
 	struct cut_store pieces_store;
 
+#if defined(PSP_SEEDUMP)
+	/* seemarks (d1rdsee9: L marks 87/89 wall pieces at 61/62, O 105/118):
+	why a bake wall's draw leaves this body unmarked. [9] calls, [10] of them
+	stopped at the first test (frame shut, list full), [11] a bake wall's draw
+	with no copy, [12] of those waiting for room, [13] of those wanted from
+	the ME, [14] their triangles, [15] a copy without its bake (count changed) */
+	struct bake_wall *seemarks_wall = SEEDUMP_WORD[0] && vertices ? bake_wall_of((unsigned int)stream_key(vertices)) : NULL;
+	unsigned long seemarks_skips = stream_room_skips;
+	int seemarks_wanted = streams_wanted_count;
+
+	if (SEEDUMP_WORD[0])
+		SEEDUMP_WORD[9] = SEEDUMP_WORD[9] + 1;
+#endif
 	if (!frame_open || triangle_count <= 0 || !vertices || !indices || vertex_count <= 0 || list_full())
+	{
+#if defined(PSP_SEEDUMP)
+		if (SEEDUMP_WORD[0])
+			SEEDUMP_WORD[10] = SEEDUMP_WORD[10] + 1;
+#endif
 		return;
+	}
 	part_start();
 	cut_vertices_count = 0;
 	cut_vertices_prepared[0] = cut_vertices_prepared[1] = NULL;
@@ -11263,6 +11282,19 @@ static void psp_ge_draw_level_body(const void *vertices, const void *lightmap_ve
 	far_cut_begin();
 	stream_asked_texture = base_key;
 	stream = level_stream_get(vertices, lightmap_vertices, vertex_count);
+#if defined(PSP_SEEDUMP)
+	if (seemarks_wall && !stream)
+	{
+		SEEDUMP_WORD[11] = SEEDUMP_WORD[11] + 1;
+		if (stream_room_skips != seemarks_skips)
+			SEEDUMP_WORD[12] = SEEDUMP_WORD[12] + 1;
+		if (streams_wanted_count != seemarks_wanted || PSP_ME_WORK())
+			SEEDUMP_WORD[13] = SEEDUMP_WORD[13] + 1;
+		SEEDUMP_WORD[14] = SEEDUMP_WORD[14] + (unsigned int)triangle_count;
+	}
+	if (seemarks_wall && stream && !stream->bake)
+		SEEDUMP_WORD[15] = SEEDUMP_WORD[15] + 1;
+#endif
 	if (!stream)
 		return;
 	level_frame(stream->origin);
@@ -21066,7 +21098,12 @@ static void seeflush_print(void)
 		platform_log("seeflush: frame %u: %u level-1 draws, %u past the table; bake layers asked %u, queued %u, "
 			"triangles unmarked %u, wall pieces marked %u", frame, count, over, SEEDUMP_WORD[5], SEEDUMP_WORD[7],
 			SEEDUMP_WORD[6], SEEDUMP_WORD[8]);
-	for (w = 3; w <= 8; w++)
+	if (frame)
+		platform_log("seemarks: frame %u: level draws %u, stopped first %u; bake wall draws without a copy %u "
+			"(waiting for room %u, wanted from the ME %u, %u triangles); copies without their bake %u", frame,
+			SEEDUMP_WORD[9], SEEDUMP_WORD[10], SEEDUMP_WORD[11], SEEDUMP_WORD[12], SEEDUMP_WORD[13], SEEDUMP_WORD[14],
+			SEEDUMP_WORD[15]);
+	for (w = 3; w <= 15; w++)
 		SEEDUMP_WORD[w] = 0;
 }
 #endif
