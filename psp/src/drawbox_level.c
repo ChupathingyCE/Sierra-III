@@ -1116,6 +1116,13 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 			if (material->vertices.count > most)
 				most = material->vertices.count;
 		}
+	{
+		/* d1-pass fault 4: the GE's 768 KB display list before this block, or
+		 * c20's block leaves no run that long and the list comes back NULL */
+		extern void psp_ge_display_list_take(void);
+
+		psp_ge_display_list_take();
+	}
 	level.allocated = malloc(bytes + 15);
 	level.block = level.allocated ? (char *)(((unsigned int)level.allocated + 15u) & ~15u) : NULL;
 	scratch = most > 0 ? (float *)malloc(most * 2 * DRAWBOX_GE_VERTEX_BYTES) : NULL;

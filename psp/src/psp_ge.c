@@ -4736,6 +4736,18 @@ static void display_list_report(void)
 		display_list_size / 1024, (unsigned int)display_list, display_list_where, display_list_free_kb,
 		display_list_largest_kb, sceKernelTotalFreeMemSize() / 1024, sceKernelMaxFreeMemSize() / 1024);
 }
+#ifdef PSP_DRAWBOX
+/* d1-pass fault 4 (the foreman's read of d1pbake-emu 48022158964): on c20 the
+level bake's block (1904 KB) left no 768 KB run in the heap, the list's memalign
+gave NULL and the first sceGuDrawBuffer wrote through it. The bake takes the list
+first (drawbox_level.c, before its block); ge_initialize's take then returns */
+void psp_ge_display_list_take(void)
+{
+	display_list_acquire();
+	platform_log("GE: display list taken before the level bake");
+	display_list_report();
+}
+#endif
 static int ge_ready = 0, frame_open = 0;
 /* the boot screen has the GE (psp_ge_boot_start, with the loading screen
 below); frozen: a crash report is on the screen, and it draws no more */
@@ -5183,6 +5195,17 @@ static void ge_initialize(void)
 	psp_profile_tables_take();
 	display_list_acquire();
 	display_list_report();
+#ifdef PSP_DRAWBOX
+	/* d1-pass fault 4: no list, no GE; stop with a line instead of a segv */
+	if (!display_list)
+	{
+		extern void psp_heap_report(const char *why);
+		extern void psp_exit_game(const char *why);
+
+		psp_heap_report("GE: no display list");
+		psp_exit_game("GE: no display list");
+	}
+#endif
 	/* (the boot screen started the GE already: a second start would register
 	its callbacks twice) */
 	if (!boot_up)
