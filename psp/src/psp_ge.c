@@ -9924,6 +9924,10 @@ static void level_copy_follow(struct level_stream *stream, const float *origin)
 	level_vertices_moved += (unsigned long)stream->count;
 }
 
+#if defined(PSP_DRAWBOX)
+static void drawboxcmp_normals(const void *key, const struct level_stream *stream);
+#endif
+
 static struct level_stream *level_stream_get(const void *vertices, const void *lightmap_vertices, int count)
 {
 	const void *key = stream_key(vertices);
@@ -10131,6 +10135,9 @@ static struct level_stream *level_stream_get(const void *vertices, const void *l
 		vm_level_note(stream->lightmap, count * sizeof(struct ge_vertex));
 	}
 	stream_bytes += stream_size(stream);
+#if defined(PSP_DRAWBOX)
+	drawboxcmp_normals(key, stream);
+#endif
 	return stream;
 }
 
@@ -22256,7 +22263,10 @@ static void drawboxcmp_find(const void *vertices, const struct level_stream *str
 
 	if (drawboxcmp_on < 0)
 		drawboxcmp_on = psp_keep("drawboxcmp") != 0;
-	if (!drawboxcmp_on || !stream)
+	if (!drawboxcmp_on)
+		return;
+	drawboxcmp_normals(NULL, NULL);
+	if (!stream)
 		return;
 	lookup_finds++;
 	material = drawbox_level_find(vertices);
@@ -22309,6 +22319,49 @@ static void drawboxcmp_find(const void *vertices, const struct level_stream *str
 	lookup_finds = lookup_missing = lookup_vertices = lookup_undecoded = 0;
 	lookup_position_worst = lookup_uv_worst = lookup_uv_steps_worst = 0.0f;
 	lookup_window = ge_hot.stream_frame;
+}
+
+/* d1-normals: "drawboxcmp" at each copy's build (level_stream_get): every one
+of the copy's own vertices' normal word (original_count; the stencil bake's
+added ones aren't LEVEL's) against LEVEL's (drawbox_level_normal), bit for
+bit. Totals since boot, one line when they've grown, at most one a 300-frame
+window (drawboxcmp_find calls it with no stream each find, so a burst of
+builds at load is logged once the window passes): a one-map run's last line
+is the map's (vertices, mismatches, and the vertices of copies whose material
+LEVEL hasn't found or pooled) */
+static unsigned int normals_window = 0;
+static unsigned long normals_vertices, normals_mismatches, normals_unpooled, normals_logged;
+
+static void drawboxcmp_normals(const void *key, const struct level_stream *stream)
+{
+	const struct drawbox_material *material;
+	int i;
+
+	if (drawboxcmp_on < 0)
+		drawboxcmp_on = psp_keep("drawboxcmp") != 0;
+	if (!drawboxcmp_on)
+		return;
+	material = stream && stream->normals ? drawbox_level_find(key) : NULL;
+	for (i = 0; stream && stream->normals && i < stream->original_count; i++)
+	{
+		float out[5];
+
+		if (!material || !drawbox_level_decode(material, i, out))
+		{
+			normals_unpooled++;
+			continue;
+		}
+		normals_vertices++;
+		if (drawbox_level_normal(material, i) != stream->normals[i])
+			normals_mismatches++;
+	}
+	if (normals_vertices + normals_unpooled == normals_logged ||
+		(normals_logged && ge_hot.stream_frame - normals_window < 300))
+		return;
+	platform_log("drawboxcmp: normals by frame %u: %lu vertices, %lu mismatches, %lu not pooled", ge_hot.stream_frame,
+		normals_vertices, normals_mismatches, normals_unpooled);
+	normals_logged = normals_vertices + normals_unpooled;
+	normals_window = ge_hot.stream_frame;
 }
 
 int psp_ge_level_vertex_texcoords(unsigned int key, int vertex_index, float *uv, float *lightmap_uv)

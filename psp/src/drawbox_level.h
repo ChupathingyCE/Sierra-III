@@ -40,5 +40,9 @@ int drawbox_level_get_vertex_lighting(unsigned int key, int vertex_index, unsign
 struct drawbox_material;
 struct drawbox_material const *drawbox_level_find(const void *vertices);
 int drawbox_level_decode(struct drawbox_material const *material, int index, float out[5]);
+/* d1-normals: a pooled vertex's normal, the pack's word as the copy keeps it
+ * (stream->normals, psp_ge.c's level_stream_get); 0 when the material isn't
+ * pooled or the index is past its pool */
+unsigned int drawbox_level_normal(struct drawbox_material const *material, int index);
 
 #endif

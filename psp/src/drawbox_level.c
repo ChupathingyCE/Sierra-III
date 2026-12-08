@@ -38,6 +38,7 @@ struct drawbox_material;
 struct drawbox_material const *drawbox_level_find(const void *vertices) { (void)vertices; return 0; }
 int drawbox_level_decode(struct drawbox_material const *material, int index, float out[5])
 { (void)material; (void)index; (void)out; return 0; }
+unsigned int drawbox_level_normal(struct drawbox_material const *material, int index) { (void)material; (void)index; return 0; }
 #else
 
 #include "cseries.h"
@@ -90,6 +91,9 @@ struct drawbox_material
 	unsigned int vertex_address;
 	long vertex_count;
 	unsigned int vertex_lit;
+	/* d1-normals: count words, the pack's normal word a vertex (its word 3,
+	 * as psp_ge.c's level_stream_get keeps it in stream->normals) */
+	unsigned int normals_at;
 };
 
 /* the material matrix table: per material its GE model matrix (lattice to
@@ -649,7 +653,7 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 	struct structure_lightmap *lightmap;
 	struct structure_material *material, **material_of = NULL;
 	long lightmap_index, material_index, k, materials = 0, pooled = 0, wide = 0, unpacked = 0, most = 0, sorted = 1;
-	unsigned int stride, bytes, at, vertex_bytes = 0, record_bytes, list_room = 0;
+	unsigned int stride, bytes, at, vertex_bytes = 0, normal_bytes = 0, record_bytes, list_room = 0;
 	unsigned int *keys = NULL, cull, front;
 	long key_count = 0, slots = 0, listed = 0;
 	float *scratch = NULL;
@@ -760,7 +764,8 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 	FOR_EACH_MATERIAL(bsp, k, material)
 		if (material_address(material, &lit))
 		{
-			bytes += DRAWBOX_ALIGN(material->vertices.count * DRAWBOX_COMPACT_BYTES) * (lit ? 2 : 1);
+			bytes += DRAWBOX_ALIGN(material->vertices.count * DRAWBOX_COMPACT_BYTES) * (lit ? 2 : 1) +
+				DRAWBOX_ALIGN(material->vertices.count * 4);
 			if (material->vertices.count > most)
 				most = material->vertices.count;
 		}
@@ -828,7 +833,7 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 		int got;
 
 		memset(pool, 0, sizeof(*pool));
-		pool->base_at = pool->lightmap_at = DRAWBOX_NONE;
+		pool->base_at = pool->lightmap_at = pool->normals_at = DRAWBOX_NONE;
 		pool->matrix_at = (unsigned int)((char *)(level.matrices + DRAWBOX_MATRIX_WORDS * k) - level.block);
 		pool->vertex_address = address;
 		pool->vertex_count = address ? count : 0;
@@ -887,6 +892,13 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 		psp_ge_compact_encode(base, lit ? lightmap_uv : NULL, (int)count, origin, pool->compact_origin, pool->uv_scale,
 			(short *)(level.block + pool->base_at), lit ? (short *)(level.block + pool->lightmap_at) : NULL);
 		vertex_bytes += DRAWBOX_ALIGN(count * DRAWBOX_COMPACT_BYTES) * (lit ? 2 : 1);
+		/* d1-normals: the normals beside the pool, 4 B a vertex, the word the
+		 * copy keeps (psp_ge.c's level_stream_get: ((const unsigned int *)vertex)[3]) */
+		pool->normals_at = at;
+		for (i = 0; i < count; i++)
+			((unsigned int *)(level.block + at))[i] = ((unsigned int const *)(raw + stride * i))[3];
+		at += DRAWBOX_ALIGN(count * 4);
+		normal_bytes += DRAWBOX_ALIGN(count * 4);
 		pooled++;
 	}
 	DRAWBOX_FREE(pack_bytes);
@@ -960,12 +972,12 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 		extern unsigned long psp_heap_room_kb(void);
 
 		platform_log("drawbox level: bsp %d: %ld clusters, %ld chunks (%ld opaque/%ld fog/%ld see-through, %ld listed), "
-			"%ld materials (%ld pooled, %ld too wide, %ld not in the pack), %ld bind slots, %u KB vertices, %u KB indices, "
+			"%ld materials (%ld pooled, %ld too wide, %ld not in the pack), %ld bind slots, %u KB vertices, %u KB normals, %u KB indices, "
 			"%u KB lists, %u KB records, %u KB block; list words %u (r1 light block %u, r2 switch %u pass %u, "
 			"r3 slot calls %u; slot words %lu, fog slot %u); sorted %ld; heap room after %lu KB inside, %u KB largest outside",
 			(int)bsp_index, level.cluster_count, level.chunk_count, walk.passes[DRAWBOX_PASS_OPAQUE],
 			walk.passes[DRAWBOX_PASS_FOG_PLANE], walk.passes[DRAWBOX_PASS_SEE_THROUGH], listed, materials, pooled, wide,
-			unpacked, level.slot_count, vertex_bytes / 1024, level.index_count * 2 / 1024, level.list_words * 4 / 1024,
+			unpacked, level.slot_count, vertex_bytes / 1024, normal_bytes / 1024, level.index_count * 2 / 1024, level.list_words * 4 / 1024,
 			record_bytes / 1024, level.bytes / 1024, level.list_words, list_parts.r1, list_parts.r2_switch,
 			list_parts.r2_pass, list_parts.r3_calls, (unsigned long)level.slot_count * DRAWBOX_SLOT_WORDS,
 			(unsigned int)DRAWBOX_FOG_SLOT_WORDS, sorted, psp_heap_room_kb(), sceKernelMaxFreeMemSize() / 1024);
@@ -1092,6 +1104,15 @@ int drawbox_level_decode(struct drawbox_material const *material, int index, flo
 	for (axis = 0; axis < 3; axis++)
 		out[2 + axis] = material->compact_origin[axis] + (float)c[2 + axis] * COMPACT_STEP - level.origin[axis];
 	return 1;
+}
+
+/* d1-normals: a pooled vertex's normal word; 0 when the material isn't pooled
+ * or the index is past its pool */
+unsigned int drawbox_level_normal(struct drawbox_material const *material, int index)
+{
+	if (!material || material->normals_at == DRAWBOX_NONE || index < 0 || index >= material->count)
+		return 0;
+	return ((unsigned int const *)(level.block + material->normals_at))[index];
 }
 
 #endif /* PSP_DRAWBOX_EMPTY */
