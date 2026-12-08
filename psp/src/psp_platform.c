@@ -826,6 +826,16 @@ void psp_step(const char *name)
 	42631841189 with timerson), and its time isn't the tick's */
 	if (PSP_ME_WORK())
 		return;
+#ifdef PSP_STEPDUMP
+	/* m-onetick: "stepdumpN", the watched object's datum after every step of
+	ticks N and N+1 (objects.c, psp_fixups.py FIXES_STEPDUMP); build switch
+	PSP_STEPDUMP=1 only, so no other build's psp_step changes */
+	{
+		extern void psp_stepdump(const char *name);
+
+		psp_stepdump(name);
+	}
+#endif
 	if (psp_timers_off)
 	{
 		/* the step is still kept for the crash report and the crumbs */

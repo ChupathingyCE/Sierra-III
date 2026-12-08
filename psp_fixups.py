@@ -12662,6 +12662,13 @@ void psp_objects_play_dump(long tick)
 	char line[512];
 	int length = 0;
 
+#ifdef PSP_STEPDUMP
+	{
+		extern long psp_stepdump_ended; /* below (m-onetick) */
+
+		psp_stepdump_ended = tick;
+	}
+#endif
 	if (first == -2)
 	{
 		extern int psp_keep_number(const char *prefix, int fallback); /* psp_platform.c */
@@ -12753,6 +12760,68 @@ void psp_objects_play_dump(long tick)
 		platform_psp_log("state: objects at tick %ld:%s", tick, line);
 	platform_psp_log("state: objects tally at tick %ld: %lu objects, play %08lx, whole %08lx", tick, tally_count,
 		tally_play, tally_whole);
+}
+#endif
+#if defined(HALO_PSP) && defined(PSP_STEPDUMP)
+/* m-onetick (onetick4): "stepdumpN" (with statecrc and statefullS), after
+every PSP_STEP of the ticks whose state dumps are N and N+1, object S's datum:
+an FNV hash of its words 0x0-0x6ff and its named words (findings
+onetick4_2026-12-07.md: bounding sphere centre, animation state, desired
+facing, throttle, unit animation, pathfinding stamp), so two runs show the
+step a word parts at. The tick is the one whose end dump the step leads to
+(psp_game_state_hash_tick's last tick + 1; no game_time_get, which a step
+during the load can't make). Build switch PSP_STEPDUMP=1 (psp_build.py) */
+long psp_stepdump_ended = -1; /* the last tick psp_game_state_hash_tick dumped */
+void psp_stepdump(const char *name)
+{
+	static long first = -2, slot = -1, tick = -1, steps = 0;
+	static const unsigned short named[] = {0x50, 0x54, 0x58, 0x80, 0x84, 0x1d4, 0x1d8, 0x228, 0x248, 0x250, 0x264,
+		0x444, 0x448};
+	struct object_iterator iterator;
+	struct object_datum *object;
+
+	if (first == -2)
+	{
+		extern int psp_keep_number(const char *prefix, int fallback); /* psp_platform.c */
+
+		first = psp_keep_number("stepdump", -1);
+		slot = psp_keep_number("statefull", -1);
+		if (first >= 0)
+			platform_psp_log("stepdump: object slot %ld's datum after every step of ticks %ld-%ld", slot, first, first + 1);
+	}
+	if (first < 0 || slot < 0 || psp_stepdump_ended < 0)
+		return;
+	if (psp_stepdump_ended + 1 != tick)
+	{
+		tick = psp_stepdump_ended + 1;
+		steps = 0;
+	}
+	if (tick < first || tick > first + 1)
+		return;
+	steps++;
+	object_iterator_new(&iterator, _object_mask_all, 0);
+	while ((object = (struct object_datum *)object_iterator_next(&iterator)) != NULL)
+	{
+		struct object_header_datum const *header;
+		unsigned long const *datum;
+		unsigned long hash = 2166136261UL;
+		long total, w;
+		char text[13 * 9 + 1];
+		int at = 0, k;
+
+		if ((iterator.index & 0xFFFF) != slot)
+			continue;
+		header = object_header_get(iterator.index);
+		datum = (unsigned long const *)header->datum;
+		total = header->data_size / 4;
+		for (w = 0; w < total && w < 0x700 / 4; w++)
+			hash = (hash ^ datum[w]) * 16777619UL;
+		for (k = 0; k < (int)(sizeof(named) / sizeof(named[0])); k++)
+			at += snprintf(text + at, sizeof(text) - at, " %08lx", named[k] / 4 < total ? datum[named[k] / 4] : 0UL);
+		platform_psp_log("stepdump: object %08lx tick %ld step %ld %.60s: hash %08lx words%s", (unsigned long)iterator.index,
+			tick, steps, name ? name : "?", hash, text);
+		break;
+	}
 }
 #endif
 
