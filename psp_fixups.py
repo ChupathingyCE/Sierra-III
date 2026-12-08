@@ -11588,10 +11588,12 @@ FIXES_107["source/sound/game_sound.c#stale"] = [
 	psp_obstruction_tests++;"""),
 ]
 FIXES_107["source/physics/collisions.c#spheres"] = [
-("""boolean collision_test_vector(
+("""#else
+boolean collision_test_vector(
 	unsigned long flags,
 	real_point3d const *point,""",
- """#ifdef HALO_PSP
+ """#else
+#ifdef HALO_PSP
 /* psp_fixups.py (build 107): the objects' sphere copies, first (FIXES_107
 objects.h#spheres). "spherecheck": each use compared with the datum */
 static int psp_sphere_check = -1;
@@ -13050,12 +13052,16 @@ FIXES_CHUPA["source/rasterizer/rasterizer_text.c#atlas"] = [
 # bsp3d_test_point (the point-in-level walk: 1.2-2.5% of the tick's
 # fetches on b30, a30, c20 and d20 [E census141b]) has the same per-node
 # check in its own loop; a trusted map skips it as the walks above do
+# (v0.9.2c, up-a3: bsp3d_test_point's, by its comment; upstream's copy in
+# bsp3d_test_point_nearest_planes is HALO_CONSOLE_COLLISION_CACHES's, off)
 FIXES_CHUPA["source/physics/bsp3d.c#trusted"] = [
-("""		if (node_index < 0 ||
+("""		MAXIMUM_BSP3D_TRAVERSAL_DEPTH, is solid */
+		if (node_index < 0 ||
 			node_index >= bsp->nodes.count ||
 			depth++ >= MAXIMUM_BSP3D_TRAVERSAL_DEPTH)
 		{""",
- """#if !defined(HALO_PSP) || defined(PSP_MAP_CHECKS)
+ """		MAXIMUM_BSP3D_TRAVERSAL_DEPTH, is solid */
+#if !defined(HALO_PSP) || defined(PSP_MAP_CHECKS)
 		if (node_index < 0 ||
 			node_index >= bsp->nodes.count ||
 			depth++ >= MAXIMUM_BSP3D_TRAVERSAL_DEPTH)
@@ -31649,14 +31655,16 @@ static void psp_sphere_compare(long object_index, struct psp_object_sphere const
 
 static struct psp_object_sphere const *psp_sphere_of(long object_index)
 {"""),
-("""				if (structure_cluster_mark(cluster_index))
-				{
-					long reference_index;
-					long object_index;
-
-					for (object_index = cluster_get_first_collideable_object(&reference_index, cluster_index);
+# v0.9.2c (up-a3): the vector's walk takes upstream's list of the cluster's
+# non-bipeds first (HALO_PORT_CLUSTER_OBJECT_LISTS, on for the PSP: no console
+# switch), the inline step only on the cluster's own list as before
+("""					for (object_index = cached ?
+							(cached_count > 0 ? cached[0] : NONE) :
+							cluster_get_first_collideable_object(&reference_index, cluster_index);
 						object_index != NONE;
-						object_index = cluster_get_next_collideable_object(&reference_index))
+						object_index = cached ?
+							(++cached_next < cached_count ? cached[cached_next] : NONE) :
+							cluster_get_next_collideable_object(&reference_index))
 					{
 						/* port: (the ones the vector misses passed over on a
 						packed copy of their bounding spheres, before they
@@ -31664,21 +31672,21 @@ static struct psp_object_sphere const *psp_sphere_of(long object_index)
 						if (
 #ifdef HALO_PSP
 							psp_sphere_may_cross(object_index, point, vector) &&
-#else""", """				if (structure_cluster_mark(cluster_index))
-				{
-					long reference_index;
-					long object_index;
-#ifdef HALO_PSP
+#else""", """#ifdef HALO_PSP
 					/* psp_fixups.py (FIXES_OBJWALK) */
 					boolean walk_inline = psp_objwalk_inline();
 
-					for (object_index = cluster_get_first_collideable_object(&reference_index, cluster_index);
+#endif
+					for (object_index = cached ?
+							(cached_count > 0 ? cached[0] : NONE) :
+							cluster_get_first_collideable_object(&reference_index, cluster_index);
 						object_index != NONE;
-						object_index = psp_next_collideable(walk_inline, &reference_index))
+						object_index = cached ?
+							(++cached_next < cached_count ? cached[cached_next] : NONE) :
+#ifdef HALO_PSP
+							psp_next_collideable(walk_inline, &reference_index))
 #else
-					for (object_index = cluster_get_first_collideable_object(&reference_index, cluster_index);
-						object_index != NONE;
-						object_index = cluster_get_next_collideable_object(&reference_index))
+							cluster_get_next_collideable_object(&reference_index))
 #endif
 					{
 						/* port: (the ones the vector misses passed over on a
@@ -31688,10 +31696,9 @@ static struct psp_object_sphere const *psp_sphere_of(long object_index)
 #ifdef HALO_PSP
 							psp_sphere_may_cross(walk_inline, object_index, point, vector) &&
 #else"""),
-("""				if (structure_cluster_mark(cluster_index))
-				{
-					long reference_index;
-					long object_index;
+# v0.9.2c (up-a3): upstream's HALO_CONSOLE_COLLISION_CACHES walk (off on the
+# PSP) now sits between the declarations and the loop
+("""#endif
 
 					for (object_index = cluster_get_first_collideable_object(
 							&reference_index,
@@ -31705,10 +31712,7 @@ static struct psp_object_sphere const *psp_sphere_of(long object_index)
 						again in another cluster is passed over again) */
 						if (
 #ifdef HALO_PSP
-							psp_sphere_may_touch(""", """				if (structure_cluster_mark(cluster_index))
-				{
-					long reference_index;
-					long object_index;
+							psp_sphere_may_touch(""", """#endif
 #ifdef HALO_PSP
 					/* psp_fixups.py (FIXES_OBJWALK) */
 					boolean walk_inline = psp_objwalk_inline();
@@ -32308,6 +32312,7 @@ FIXES_MEJOBS["source/physics/point_physics.c#mepoints"] = [
 # reads it, and a collision result leaves it unset): kept as the point had it,
 # so the ME's answers and the main CPU's leave the same bytes
 ("""			if (!collision_test_vector(collision_flags, position, &delta, NONE, &collision))
+#endif
 			{
 				if (collision.location.leaf_index != NONE)
 				{
@@ -32315,6 +32320,7 @@ FIXES_MEJOBS["source/physics/point_physics.c#mepoints"] = [
 				}
 """,
  """			if (!collision_test_vector(collision_flags, position, &delta, NONE, &collision))
+#endif
 			{
 				if (collision.location.leaf_index != NONE)
 				{
@@ -59119,6 +59125,14 @@ CARRY_MULTIPLAYER = os.environ.get("PSP_MULTIPLAYER", "") != "1"
 PERF_STRIP = ("source/objects/objects.c", "source/game/game.c", "source/physics/physics.c")
 PERF_LINE = re.compile(r'^[ \t]*(HALO_PERF_(BEGIN|END|COUNT)\([^;\n]*\);|#include "halo_perf_log\.h"[^\n]*)\n', re.M)
 PERF_LONE_IF = re.compile(r'^[ \t]*(else[ \t]+)?if[ \t]*\(.*\)[ \t]*$')
+# a line's trailing comment (// ... or one /* ... */), so 'if (x) // why' is
+# still seen as an if head (up-a3; the foreman's review of up-a2)
+PERF_TAIL_COMMENT = re.compile(r'[ \t]*(//.*|/\*(?:(?!\*/).)*\*/[ \t]*)$')
+
+
+def perf_code(line):
+    """A line's code without its trailing comment, stripped."""
+    return PERF_TAIL_COMMENT.sub("", line.rstrip("\n")).strip()
 
 
 def perf_strip(rel, text):
@@ -59129,9 +59143,9 @@ def perf_strip(rel, text):
         if not PERF_LINE.match(line if line.endswith("\n") else line + "\n"):
             continue
         p = i - 1
-        while p >= 0 and (not lines[p].strip() or p in drop):
+        while p >= 0 and (not perf_code(lines[p]) or p in drop):
             p -= 1
-        head = lines[p].strip() if p >= 0 else ""
+        head = perf_code(lines[p]) if p >= 0 else ""
         if head.startswith("#") or not (head.endswith(")") or head in ("else", "do")):
             drop.add(i)
             continue
@@ -59139,13 +59153,13 @@ def perf_strip(rel, text):
         while n < len(lines) and not lines[n].strip():
             n += 1
         after = lines[n].strip() if n < len(lines) else ""
-        if (PERF_LONE_IF.match(lines[p]) and not head.startswith("else")
+        if (PERF_LONE_IF.match(head) and not head.startswith("else")
                 and head.count("(") == head.count(")") and not after.startswith("else")):
             drop.update((p, i))
             continue
         sys.exit("psp_fixups: %s:%d: a perf line is the lone body of '%s', which PERF_STRIP can't take out "
                  "with it:\n%s" % (rel, i + 1, head, line))
-    return "".join(l for k, l in enumerate(lines) if k not in drop), sum(1 for k in drop if PERF_LONE_IF.match(lines[k]))
+    return "".join(l for k, l in enumerate(lines) if k not in drop), sum(1 for k in drop if PERF_LONE_IF.match(perf_code(lines[k])))
 carried = []
 dead_anchors = []
 failures = []
