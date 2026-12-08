@@ -161,6 +161,9 @@ boolean network_game_server_ban_player(char const *text) { (void)text; return FA
 /* (network_distributed.c, v0.9.1a: riders leave a vehicle whose up is
 below this; outside a network game it is 0, the Xbox's) */
 real network_distributed_rider_ejection_up(void) { return 0.0f; }
+/* (network_distributed.c, v0.9.2c: a client's round trip to its host in
+ticks, 0 before it is measured; never a client here, so never measured) */
+real distributed_own_round_trip_ticks(void) { return 0.0f; }
 void network_game_server_change_game_variant(struct network_game_server *server, struct game_variant *variant)
 {
 	(void)server; (void)variant;
