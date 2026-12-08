@@ -57775,7 +57775,13 @@ stages in us summed over a window, U I G M E, and the pass P on its own */
 unsigned int sceKernelGetSystemTimeLow(void);
 static int psp_st_on = -1;
 static unsigned int psp_st_mark[5], psp_st_us[6], psp_st_ticks, psp_st_bipeds;
-#define PSP_ST_KEEP() (psp_st_on < 0 ? (void)(psp_st_on = psp_keep("stagetime") != 0) : (void)0)
+/* stagem (keep word; the lab's task m-stagem): the M loop is the hardware
+profiler's phase 4, entered at the M edge and left (to the tick, 1) at the
+end edge (psp_platform.c's psp_phase) */
+void psp_phase(int phase);
+static int psp_sm_on = -1;
+#define PSP_ST_KEEP() (psp_st_on < 0 ? (void)(psp_st_on = psp_keep("stagetime") != 0, psp_sm_on = psp_keep("stagem") != 0) : (void)0)
+#define PSP_SM_PHASE(p) (psp_sm_on > 0 ? psp_phase(p) : (void)0)
 #define PSP_ST_MARK(k) (psp_st_on > 0 ? (void)(psp_st_mark[k] = sceKernelGetSystemTimeLow()) : (void)0)
 #define PSP_ST_BIPED() (psp_st_on > 0 ? (void)psp_st_bipeds++ : (void)0)
 #define PSP_ST_END() (psp_st_on > 0 ? psp_st_end(sceKernelGetSystemTimeLow()) : (void)0)
@@ -57819,7 +57825,7 @@ static __attribute__((noinline)) void psp_st_end(unsigned int now)
 	for (k = 0; k < psp_bipedstage_count; k++)
 """,
  """	psp_sweepme_end(); /* (FIXES_SWEEPME) */
-	for (PSP_ST_MARK(3), k = 0; k < psp_bipedstage_count; k++)
+	for (PSP_ST_MARK(3), PSP_SM_PHASE(4), k = 0; k < psp_bipedstage_count; k++)
 """),
 ("""			psp_object_count(header->type);
 """,
@@ -57828,7 +57834,7 @@ static __attribute__((noinline)) void psp_st_end(unsigned int now)
 ("""	psp_bipedstage2_end();
 	psp_bipedstage_phase = 0;
 """,
- """	PSP_ST_MARK(4), psp_bipedstage2_end();
+ """	PSP_SM_PHASE(1), PSP_ST_MARK(4), psp_bipedstage2_end();
 	PSP_ST_END(), psp_bipedstage_phase = 0;
 """),
 ]}
