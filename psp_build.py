@@ -1761,24 +1761,29 @@ def main():
     # a stubbed name that a psp/src unit defines is a unit left out of
     # PSP_FILES (or built without its switch's define): the link would run
     # with that unit's calls doing nothing (poseplan's first PSP pair did)
+    # the four stub refusals each add their message; the build stops once,
+    # naming them all (upstubdata-fail stopped at floats, data never ran)
+    refusals = []
     defined = port_definitions(stubs)
     if defined:
-        sys.exit("not linking: stubbed, though psp/src defines them (is the unit in PSP_FILES, and given its switch's "
-                 "define?): " + ", ".join("%s (%s)" % (n, f) for n, f in sorted(defined.items())[:20]))
+        refusals.append("not linking: stubbed, though psp/src defines them (is the unit in PSP_FILES, and given its switch's "
+                        "define?): " + ", ".join("%s (%s)" % (n, f) for n, f in sorted(defined.items())[:20]))
     macros = macro_stubs(stubs)
     if macros:
-        sys.exit("not linking: stubbed, though the tree defines them as macros (a unit calls one without its header): "
-                 + ", ".join("%s (%s)" % (n, f) for n, f in sorted(macros.items())[:20]))
+        refusals.append("not linking: stubbed, though the tree defines them as macros (a unit calls one without its header): "
+                        + ", ".join("%s (%s)" % (n, f) for n, f in sorted(macros.items())[:20]))
     floats = float_stubs(stubs)
     if floats:
-        sys.exit("not linking: stubbed, though they return a floating-point value (a stub answers garbage in $f0); "
-                 "answer them in psp/src: " + ", ".join("%s (%s)" % (n, f) for n, f in sorted(floats.items())[:20]))
+        refusals.append("not linking: stubbed, though they return a floating-point value (a stub answers garbage in $f0); "
+                        "answer them in psp/src: " + ", ".join("%s (%s)" % (n, f) for n, f in sorted(floats.items())[:20]))
     # an object stubbed as a function: its readers read the stub's code as data
     data = data_stubs(stubs)
     if data:
-        sys.exit("not linking: stubbed, though the tree declares them extern as objects, not functions (a stub is "
-                 "code, read as data); build the unit that defines them, or leave their readers out with it: "
-                 + ", ".join("%s (%s)" % (n, f) for n, f in sorted(data.items())[:20]))
+        refusals.append("not linking: stubbed, though the tree declares them extern as objects, not functions (a stub is "
+                        "code, read as data); build the unit that defines them, or leave their readers out with it: "
+                        + ", ".join("%s (%s)" % (n, f) for n, f in sorted(data.items())[:20]))
+    if refusals:
+        sys.exit("\n".join(refusals))
     open(os.path.join(OUT, "stubbed_symbols.txt"), "w").write("\n".join(sorted(stubs)) + "\n")
     # size the heap: from the program's end up to the game state
     size = subprocess.run(["psp-size", os.path.join(OUT, "halo.elf")], capture_output=True, text=True).stdout.splitlines()[1].split()
