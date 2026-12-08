@@ -13184,6 +13184,70 @@ FIXES_CHUPA["source/interface/terminal.c#pspheap"] = [
 #endif
 """),
 ]
+# up-heap5 (the lead 2026-12-08 13:0x, heap cut (3)): the console's history,
+# 64 commands of 255 B on the desktop, is the consoles' 8 on the PSP
+# (-14,280 B of console_globals' .bss): every index wraps by the constant
+FIXES_CHUPA["source/main/console.c#pspheap"] = [
+("""#if defined(HALO_XBOX_CONSOLE) || defined(HALO_CONSOLE)
+	MAXIMUM_NUMBER_OF_PREVIOUS_COMMANDS = 8,
+""", """#if defined(HALO_XBOX_CONSOLE) || defined(HALO_CONSOLE) || defined(HALO_PSP)
+	/* (psp_fixups.py, FIXES_CHUPA #pspheap: HALO_PSP too) */
+	MAXIMUM_NUMBER_OF_PREVIOUS_COMMANDS = 8,
+"""),
+]
+# up-heap5 (the lead 2026-12-08 13:0x, heap cut (3)): the halt screen's
+# statics (its facts 3,160 B, the log's end 8,192, its text 4,096: 15,448 B of
+# .bss) only in a PSP_HALTSCREEN=1 build. Off, a halt logs its reason, place
+# and map through platform_log (which psp_platform.c's exit hook flushes) and
+# stops as before, its screen left dark: halt_and_catch_fire's loop draws an
+# empty string. Not where the Guide's overlay is built (halt_screen_frame)
+FIXES_CHUPA["source/main/main.c#haltscreen"] = [
+("""/* port: the halt screen's facts (halt_facts.h), gathered once as the game
+stops: no tag lookup, no allocation */
+static struct halt_facts halt_screen_facts;
+""", """#if !defined(HALO_PSP) || defined(PSP_HALTSCREEN) || defined(HALO_GUIDE)
+/* port: the halt screen's facts (halt_facts.h), gathered once as the game
+stops: no tag lookup, no allocation */
+static struct halt_facts halt_screen_facts;
+"""),
+("""	exit(EXIT_FAILURE);
+}
+
+void halt_and_catch_fire(
+""", """	exit(EXIT_FAILURE);
+}
+#else
+/* psp_fixups.py (FIXES_CHUPA #haltscreen): no halt screen; the halt said in
+the log, the screen dark */
+static void halt_screen_gather(
+	void)
+{
+	void platform_log(const char *format, ...);
+	char const *reason;
+	char const *file;
+	char const *map;
+	long line;
+
+	reason = error_halt_place(&file, &line);
+	map = cache_file_loaded_map_name();
+	platform_log("halt: %s (%s line %ld, map %s); no halt screen (PSP_HALTSCREEN=1 builds it)",
+		reason[0] ? reason : "No reason given.", file[0] ? file : "no file", line, map && map[0] ? map : "none");
+}
+
+#define halt_screen_text_build() ((void)0)
+#define halt_screen_text ""
+
+static void halt_screen_exit(
+	boolean immediately)
+{
+	(void)immediately;
+	exit(EXIT_FAILURE);
+}
+#endif
+
+void halt_and_catch_fire(
+"""),
+]
 # The main menu's music faded and started over every 75 s (B2): the attract
 # mode's countdown stops the music before its movie, the PSP has no attract
 # movie to play, so the countdown restarts and the music starts again from
