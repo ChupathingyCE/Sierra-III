@@ -755,9 +755,15 @@ volatile unsigned long psp_heap_refusals = 0;
 static void heap_map_tag(void *pointer, size_t size, const char *kind, void *caller); /* below */
 void psp_heap_map(const char *label); /* below */
 static struct heap_map_space *heap_map; /* below */
+#if defined(PSP_HEAPWATCH)
+static void heap_chunk_note(const char *kind, void *pointer, size_t size, void *caller); /* below: "heapchunk" */
+#endif
 
 static void *heap_note(void *result, size_t size, const char *kind, void *caller)
 {
+#if defined(PSP_HEAPWATCH)
+	heap_chunk_note(kind, result, size, caller);
+#endif
 	if (result)
 		heap_caller_add(caller, size);
 	if (!result && !heap_failed_reported)
@@ -838,7 +844,19 @@ static void heap_me_check(void *caller, size_t size, const char *how)
 
 void *__wrap_malloc(size_t size) { heap_me_check(__builtin_return_address(0), size, "malloc"); return heap_note(__real_malloc(size), size, "malloc", __builtin_return_address(0)); }
 void *__wrap_calloc(size_t count, size_t size) { heap_me_check(__builtin_return_address(0), count * size, "calloc"); return heap_note(__real_calloc(count, size), count * size, "calloc", __builtin_return_address(0)); }
+#if defined(PSP_HEAPWATCH)
+/* heapchunk: the block realloc may move from is named before it goes */
+void *__wrap_realloc(void *pointer, size_t size)
+{
+	void *caller = __builtin_return_address(0);
+
+	heap_me_check(caller, size, "realloc");
+	heap_chunk_note("realloc from", pointer, 0, caller);
+	return heap_note(__real_realloc(pointer, size), size, "realloc", caller);
+}
+#else
 void *__wrap_realloc(void *pointer, size_t size) { heap_me_check(__builtin_return_address(0), size, "realloc"); return heap_note(__real_realloc(pointer, size), size, "realloc", __builtin_return_address(0)); }
+#endif
 void *__wrap_memalign(size_t alignment, size_t size) { heap_me_check(__builtin_return_address(0), size, "memalign"); return heap_note(__real_memalign(alignment, size), size, "memalign", __builtin_return_address(0)); }
 
 /* memalign for a caller that copes with a refusal. A success is booked as
@@ -1313,6 +1331,67 @@ void psp_heap_walk(const char *where)
 		platform_log("heapwalk: %lu walks, %lu chunks a walk, %lu found a bad header", heap_walks,
 			heap_walk_chunks / heap_walks, heap_walk_bad);
 }
+
+#if defined(PSP_HEAPWATCH)
+/* up-b3 round 6 H10 (upb3-e6), keep word "heapchunk", in a PSP_HEAPWATCH=1
+build only (it links with --wrap=free). upb3-d5's heapwalk found a free chunk
+at heap +0x28b5f8, size 0xc0010 (768 KB: 512 x 384 at 4 bytes), whose two bin
+links read 9c000000 9d000200, the GE's TBP0 and TBW0 (width 512): a block
+written after its free. The walker's rule holds for newlib's dlmalloc 2.6
+(mallocr.c: a chunk is free when the next one's PREV_INUSE bit is clear, and
+its fd and bk are bin heads, bin_at(i) = &av_[2i+2] - 8, or chunks). So each
+malloc, calloc, realloc, memalign and free of a block of 64 KB or more, or of
+any block covering heap +0x28b5f8-0x28b608, is logged with its address, heap
+offset, chunk header, caller and game time: the block's maker and the free
+before the write. Main CPU only, 512 lines at most */
+#define HEAP_CHUNK_AT 0x28b5f8ul
+#define HEAP_CHUNK_LINES 512
+static int heap_chunk_on = -1, heap_chunk_busy = 0, heap_chunk_lines = 0;
+
+static void heap_chunk_note(const char *kind, void *pointer, size_t size, void *caller)
+{
+	extern int psp_keep(const char *name);
+	extern int psp_keep_loaded(void);
+	extern long psp_game_time_peek(void);
+	char *base = __malloc_sbrk_base, *end;
+	struct heap_chunk *chunk;
+	unsigned long offset, chunk_size;
+
+	if (heap_chunk_on < 0)
+	{
+		if (!psp_keep_loaded())
+			return;
+		heap_chunk_on = psp_keep("heapchunk") != 0;
+		if (heap_chunk_on)
+			platform_log("heapchunk: on (blocks of 64 KB or more, and any covering heap +0x%lx, logged as made and freed)",
+				HEAP_CHUNK_AT);
+	}
+	if (!heap_chunk_on || !pointer || heap_chunk_busy || heap_chunk_lines >= HEAP_CHUNK_LINES || psp_cpu_is_me() ||
+		base == (char *)-1)
+		return;
+	end = base + (unsigned long)sce_newlib_heap_kb_size * 1024;
+	if ((char *)pointer < base + 8 || (char *)pointer >= end)
+		return;
+	chunk = (struct heap_chunk *)((char *)pointer - 8);
+	chunk_size = HEAP_CHUNK_SIZE(chunk);
+	offset = (unsigned long)((char *)chunk - base);
+	if (chunk_size < 0x10000 && (offset > HEAP_CHUNK_AT + 0x10 || offset + chunk_size <= HEAP_CHUNK_AT))
+		return;
+	heap_chunk_busy = 1;
+	heap_chunk_lines++;
+	platform_log("heapchunk: %s %p (heap +0x%lx) chunk size %08lx asked %u by %p, game time %ld%s", kind, pointer,
+		offset, chunk->size, (unsigned)size, caller, psp_game_time_peek(),
+		heap_chunk_lines == HEAP_CHUNK_LINES ? "; no more lines" : "");
+	heap_chunk_busy = 0;
+}
+
+void __real_free(void *pointer);
+void __wrap_free(void *pointer)
+{
+	heap_chunk_note("free", pointer, 0, __builtin_return_address(0));
+	__real_free(pointer);
+}
+#endif
 
 /* for the per-map heap figures (psp_metrics.c) and PSC's headroom guard
 (psp_fixups.py, FIXES_PSC), so in every build: the heap's free space and

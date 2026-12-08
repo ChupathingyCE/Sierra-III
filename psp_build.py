@@ -236,6 +236,9 @@ DRAWLIST = os.environ.get("PSP_DRAWLIST", "") == "1"
 # its reader is an engine function a tick's profile has no counts for and its
 # hook sits in the tick, so a default build leaves it out
 PADPATH = os.environ.get("PSP_PADPATH", "") == "1"
+# PSP_HEAPWATCH=1: up-b3's heapchunk (psp_libc.c, keep word heapchunk): the
+# link wraps free too, so a default build leaves it out
+HEAPWATCH = os.environ.get("PSP_HEAPWATCH", "") == "1"
 # PSP_FRAMEPIC=1: the frame picture (docs/frame_picture.md; psp_framepic.c,
 # keep word framepic). The engine's own perf phases (halo_perf_log.h) are
 # compiled in as the box marks: each is a flag's test in the tick and the
@@ -958,6 +961,7 @@ def compile_one(item):
                ["-DPSP_DRAWLIST=1"] if DRAWLIST and src.endswith("psp_ge.c") else []) + (
                ["-DPSP_RECON=1"] if RECON else []) + (
                ["-DPSP_PADPATH=1"] if PADPATH else []) + (
+               ["-DPSP_HEAPWATCH=1"] if HEAPWATCH and src.endswith("psp_libc.c") else []) + (
                ["-DPSP_FRAMEPIC=1"] if FRAMEPIC else []) + (
                ["-DPSP_MEPROBE=1"] if MEPROBE else []) + (
                ["-DPSP_MEAICOL=1"] if MEAICOL and src.endswith("psp_me.c") else []) + (
@@ -1442,7 +1446,8 @@ def link(objs, stubs):
            "--wrap=sceGuTexImage,--wrap=sceGuTexMode,--wrap=sceGuClutLoad,--wrap=sceGuClutMode,--wrap=sceGuTexFilter,"
            # build 114: list regions join the pending range (psp_ge.c, listcachedall)
            "--wrap=sceGuGetMemory",
-           ] + (["-Wl,--wrap=memcpy,--wrap=memset"] if CLAIMFILL else []) + [
+           ] + (["-Wl,--wrap=memcpy,--wrap=memset"] if CLAIMFILL else []) + (
+           ["-Wl,--wrap=free"] if HEAPWATCH else []) + [
            "@" + os.path.join(OUT, "objs.rsp"), SDK + "/lib/prxexports.o"] + (music_libs() if MUSIC else []) + LIBS + ["-o", os.path.join(OUT, "halo.elf")]
     if LTO_OBJS:
         cmd[1:1] = lto_link_flags()
