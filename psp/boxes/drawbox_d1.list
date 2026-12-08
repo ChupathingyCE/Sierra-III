@@ -1,5 +1,5 @@
 # D1's level-side subset of psp/boxes/drawbox.upstream (spec docs/rewrite/draw_box_spec_v0.md section 5, lab; lab briefs/d1_level.md, tasks d1-list, d1-list2; builder2, builder, 2026-12-04; the lead's D1-list ruling, lab decisions.md 2026-12-04 21:1x)
-# deleted: 31 functions, 38288 B (the first block's rows; 27 carry drawbox.upstream's bytes, 4 are '-' and not summed; d1-upstream gave carve_let_go_copies, carve_report and carve_grow their bytes); emptied: 2 (third block, not summed); bytes are drawbox.upstream's (sierra-build 46171928448, Sierra-III 9b73a794, engine 2e5eac00) [M]
+# deleted: 36 functions, 39756 B (the first block's rows; 31 carry drawbox.upstream's bytes, 5 are '-' and not summed; d1-upstream gave carve_let_go_copies, carve_report and carve_grow their bytes; d1-upkept added slant_collect, slant_decide, slant_hand_over.constprop.0, slant_part_here (1468 B) and angle_sort '-'); emptied: 2 (third block, not summed); bytes are drawbox.upstream's (sierra-build 46171928448, Sierra-III 9b73a794, engine 2e5eac00) [M]
 # left out as 'stays' 13 rows, 36668 B (second block); of them 11972 B are the five structure_render build rows and 23112 B frame_end_show, whose level parts do go
 # method [D]: call sites read from source at Sierra-III f2565eb6 (psp/src, psp_fixups.py) and engine 2e5eac00 (lab toolbox/callsites.py; lab toolbox/d1listcheck.py checks this file); a call through a pointer or macro isn't seen [U]. Every caller of a deleted row is deleted, emptied, or in the fourth block with the line PSP_DRAWBOX compiles out
 # read as 'the replay's level kind', not as a staying caller: defer_replay's level cases (psp_ge.c:1764, :1770, :1800) and the engine's per-material level entries, which D1's level pass replaces
@@ -35,6 +35,11 @@ carve_close	-	psp_ge.c	level carve; inlined (no symbol in 46171928448 [M]). Call
 carve_frame_end	-	psp_ge.c	level carve; inlined (no symbol [M]). Callers: arena_frame_end (:9089)
 carve_frame_grow	-	psp_ge.c	level carve; inlined (no symbol [M]). Callers: arena_frame_end (:9127)
 carve_share_frame_end	-	psp_ge.c	level carve (:8947, inside the carve's range though the task didn't name it); inlined (no symbol [M]). Callers: carve_frame_grow (:9040)
+slant_collect	288	psp_ge.c	level kind's ME slant sort (d1-upkept); callers: angle_sort (:10651)
+slant_decide	104	psp_ge.c	level kind's ME slant sort (d1-upkept); callers: slant_hand_over (:10521)
+slant_hand_over.constprop.0	564	psp_ge.c	level kind's ME slant sort (d1-upkept); callers: angle_sort (:10641)
+slant_part_here	512	psp_ge.c	level kind's ME slant sort (d1-upkept); callers: slant_collect (:10603)
+angle_sort	-	psp_ge.c	level kind (d1-upkept); inlined (no symbol [M]). Callers: psp_ge_draw_level_body (:11411)
 #
 # left out: a caller stays (name, bytes, stays: caller)
 # structure_render_build_dynamic_triangles	500	stays to D2/D3 (decisions 2026-12-04 21:1x): structure_render_diffuse_light (structure_render.c:974), structure_render_shadow (:1040); its level-side callers preprocess (:586), specular_light (:906) go in D1 (d1-pass's fixup)
