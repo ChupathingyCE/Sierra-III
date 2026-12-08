@@ -20731,6 +20731,28 @@ static union
 } seedump_table __attribute__((aligned(64)));
 #define SEEDUMP_ROW(n) ((volatile unsigned int *)(0x40000000u | (unsigned int)&seedump_table.rows[n]))
 #define SEEDUMP_ROW_WORDS (sizeof(struct seedump_row) / 4)
+/* d1rdsee6-emu printed every pointer, long and float field 0 while the
+int and char ones held: the row went word by word as plain unsigned ints,
+which under -O2's strict aliasing may not alias a pointer, long or float,
+so the copy read memset's zeros ahead of those stores. The word view says
+it may alias anything, and both ends go through seedump_put/get, which the
+first print proves on a known row (seedump: check) */
+typedef unsigned int seedump_word __attribute__((may_alias));
+
+static void seedump_put(unsigned int n, const struct seedump_row *r)
+{
+	unsigned int w;
+
+	for (w = 0; w < SEEDUMP_ROW_WORDS; w++)
+		SEEDUMP_ROW(n)[w] = ((const seedump_word *)r)[w];
+}
+static void seedump_get(unsigned int n, struct seedump_row *r)
+{
+	unsigned int w;
+
+	for (w = 0; w < SEEDUMP_ROW_WORDS; w++)
+		((seedump_word *)r)[w] = SEEDUMP_ROW(n)[w];
+}
 
 /* the main CPU's, as frame f begins: arm the dump for it when it is 301 or 601 */
 static void seedump_arm(unsigned int f)
@@ -20744,7 +20766,7 @@ static void seedump_note(const void *vertices, int vertex_count, const unsigned 
 	unsigned int key, float u_scale, float v_scale, short blend, int first_draw)
 {
 	struct seedump_row row, *r = &row;
-	unsigned int frame = SEEDUMP_WORD[0], n = SEEDUMP_WORD[1], w;
+	unsigned int frame = SEEDUMP_WORD[0], n = SEEDUMP_WORD[1];
 	long i;
 	int k, axis;
 
@@ -20795,22 +20817,37 @@ static void seedump_note(const void *vertices, int vertex_count, const unsigned 
 		r->compact[k] = d->drawbox_compact;
 #endif
 	}
-	for (w = 0; w < SEEDUMP_ROW_WORDS; w++)
-		SEEDUMP_ROW(n)[w] = ((const unsigned int *)r)[w];
+	seedump_put(n, r);
 	SEEDUMP_WORD[1] = n + 1;
 }
 
 /* the main CPU's, at the frame's end once the ME's work is done */
 static void seedump_print(void)
 {
-	unsigned int frame = SEEDUMP_WORD[0], count = SEEDUMP_WORD[1], over = SEEDUMP_WORD[2], w;
+	unsigned int frame = SEEDUMP_WORD[0], count = SEEDUMP_WORD[1], over = SEEDUMP_WORD[2];
 	int n, k;
 
 	if (!seedump_said)
 	{
+		struct seedump_row known, back;
+
 		/* proof the switch reached this unit, whatever the frames do */
 		platform_log("seedump: on in psp_ge.c, frames 301 and 601, %d rows of %u bytes", SEEDUMP_ROWS,
 			(unsigned int)sizeof(struct seedump_row));
+		/* and the copy's proof: a known row through row 0 and back (no frame
+		is armed this early, so the ME writes none); expect verts 0x8804000
+		tris 12345 scale 1.500 origin -2.25 */
+		memset(&known, 0, sizeof(known));
+		known.vertices = (const void *)0x08804000u;
+		known.triangles = 12345;
+		known.u_scale = 1.5f;
+		known.origin[2] = -2.25f;
+		seedump_put(0, &known);
+		seedump_get(0, &back);
+		platform_log("seedump: check verts %p tris %ld scale %.3f origin %.2f", back.vertices, back.triangles,
+			back.u_scale, back.origin[2]);
+		memset(&back, 0, sizeof(back));
+		seedump_put(0, &back);
 		seedump_said = 1;
 	}
 	if (count > SEEDUMP_ROWS)
@@ -20822,8 +20859,7 @@ static void seedump_print(void)
 		char draws[96];
 		int at = 0;
 
-		for (w = 0; w < SEEDUMP_ROW_WORDS; w++)
-			((unsigned int *)&row)[w] = SEEDUMP_ROW(n)[w];
+		seedump_get(n, &row);
 		draws[0] = 0;
 		for (k = 0; k < r->draws && k < SEEDUMP_DRAWS && at < (int)sizeof(draws) - 24; k++)
 			at += snprintf(draws + at, sizeof(draws) - at, " L%d i%d d%d c%d", r->level[k], r->index_count[k],
@@ -27041,6 +27077,10 @@ static void screenshot(void)
 		sceIoDclose(folder);
 	}
 	snprintf(path, sizeof(path), PSP_DATA_ROOT "/shots/shot%03d_t%d.bmp", number, (int)seconds);
+#if defined(PSP_SEEDUMP)
+	/* which stream frame a shot shows, to set it beside the dump's 301 and 601 */
+	platform_log("seedump: shot%03d stream_frame %u frames %lu", number, (unsigned int)ge_hot.stream_frame, frames);
+#endif
 	{
 		const char *psp_preset_label(void);
 		const char *preset = psp_preset_label();
