@@ -42,6 +42,8 @@ int drawbox_level_draw_words(struct drawbox_material const *material, const void
 	const unsigned int **matrix_words)
 { (void)material; (void)pool; (void)uv_scale; (void)matrix_words; return 0; }
 void drawbox_level_origin(float origin[3]) { origin[0] = origin[1] = origin[2] = 0.0f; }
+void drawbox_level_origin_hop(const float held_at[3]) { (void)held_at; }
+unsigned long drawbox_level_hop_count(void) { return 0; }
 #else
 
 #include "cseries.h"
@@ -1116,6 +1118,23 @@ void drawbox_level_origin(float origin[3])
 	origin[0] = level.origin[0];
 	origin[1] = level.origin[1];
 	origin[2] = level.origin[2];
+}
+
+/* d1-origin's hop (psp_ge.c's hop block, the first set included): the
+ * material matrix table rewritten from the new held origin, so LEVEL's held
+ * origin follows ge_eye (d1-rd-see's flush gate; merged on the foreman's
+ * 04:42 call) */
+static unsigned long drawbox_level_hops;
+
+void drawbox_level_origin_hop(const float held_at[3])
+{
+	drawbox_level_matrices(held_at);
+	drawbox_level_hops++;
+}
+
+unsigned long drawbox_level_hop_count(void)
+{
+	return drawbox_level_hops;
 }
 
 #endif /* PSP_DRAWBOX_EMPTY */

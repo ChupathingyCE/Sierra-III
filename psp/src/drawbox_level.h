@@ -48,5 +48,11 @@ int drawbox_level_decode(struct drawbox_material const *material, int index, flo
 int drawbox_level_draw_words(struct drawbox_material const *material, const void **pool, float uv_scale[2],
 	const unsigned int **matrix_words);
 void drawbox_level_origin(float origin[3]);
+/* d1-origin: the held origin moved to held_at (a point of the 8-unit grid;
+ * also called once when it is first set): the level's material matrix table
+ * is relative to it and is rewritten here (drawbox_level_matrices) */
+void drawbox_level_origin_hop(const float held_at[3]);
+/* calls of drawbox_level_origin_hop since the map began, for the 300-frame line */
+unsigned long drawbox_level_hop_count(void);
 
 #endif
