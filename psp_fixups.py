@@ -12867,6 +12867,20 @@ upstream's own in-place mode, below, on for this file only */
 #endif
 """),
 ]
+# up-heap3 (the lead 2026-12-08 12:3x): v0.9.2c's one static buffer for the
+# persistent storage's zeroes and its checksum's reads is 128 KB of .bss. The
+# zeroes need 16 KB (ZEROES_SIZE) and the reads loop by
+# MIN(PERSISTENT_STORAGE_BUFFER_SIZE, remaining), so on the PSP it is 16 KB:
+# -112 KB of heap, the checksum read in more pieces
+FIXES_CHUPA["source/saved games/game_state_xbox.c#storage"] = [
+("""#define PERSISTENT_STORAGE_BUFFER_SIZE (128*1024)""",
+ """#ifdef HALO_PSP
+/* psp_fixups.py (FIXES_CHUPA #storage): the zeroes' 16 KB; the reads loop */
+#define PERSISTENT_STORAGE_BUFFER_SIZE (16*1024)
+#else
+#define PERSISTENT_STORAGE_BUFFER_SIZE (128*1024)
+#endif"""),
+]
 # (game_state.c's own copy is skipped upstream since 0.9.1a when the image is
 # the game state: FIXES_CHUPA's #image pair there retired)
 # ChupathingyCE's loader checks a map's tags and BSPs against the tag

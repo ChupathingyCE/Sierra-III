@@ -159,8 +159,14 @@ INTERNET_UNITS = ("port/linux/src/p2p.c", "port/linux/src/p2p_signal.c", "port/l
 # moderation. The screen is the PSP's own (psp/src/psp_online.c)
 ONLINE_GAMES_UNITS = ("source/interface/ui_widget.c", "source/interface/ui_widget_event_handler_functions.c",
                       "source/cache/cache_files.c")
+# up-heap3: Forge's units, left out of the campaign build with
+# HALO_CONSOLE_NO_FORGE (forge.c builds whole under the switch; forge_menu.c
+# to nothing), as the consoles leave them out. forge_ai_tags.c, mpbots*.c and
+# ai_nav.c build to nothing under their switches and stay in the unit list
+CAMPAIGN_CUT_UNITS = ("port/linux/game/forge.c", "port/linux/game/forge_menu.c")
 def desktop_unit(rel):
-    return rel.startswith(CHUPA_DESKTOP_UNITS) and not (MULTIPLAYER and rel in CHUPA_MULTIPLAYER_KEEPS)
+    return (rel.startswith(CHUPA_DESKTOP_UNITS) and not (MULTIPLAYER and rel in CHUPA_MULTIPLAYER_KEEPS)) or (
+        not MULTIPLAYER and rel in CAMPAIGN_CUT_UNITS)
 
 PSP_FILES = ["psp_memory", "psp_pad", "psp_platform", "psp_sdl", "psp_libc", "psp_ge", "psp_tex", "psp_vfpu", "psp_menu", "psp_geo", "psp_anim", "psp_debug", "psp_me", "psp_trace", "psp_crash", "psp_scratch", "psp_watch", "psp_frametrace", "psp_loading", "psp_bakecheck", "psp_metrics", "psp_lanetrace", "psp_vfpu_quat", "psp_vfputrig", "psp_sleepguard", "psp_sleep", "psp_vme", "psp_rloop", "psp_askcensus"]
 # the bake format this build reads (bake/bake.py's BAKE_FORMAT): one number
@@ -533,6 +539,13 @@ PSP = ["psp-gcc", "-G%d" % SMALLDATA, GAME_OPT, "-march=allegrex", "-ffp-contrac
        # halo_port_features.h:164-174 turns off only under HALO_CONSOLE (the
        # PSP builds as HALO_ANDROID): off, as on the consoles
        "-DHALO_CONSOLE_NO_DRAW_HASH=1", "-DHALO_CONSOLE_NO_GPU_TRACE=1",
+       # up-heap3 (the lead 2026-12-08 12:3x): Forge, the multiplayer bots and
+       # their navigation, which halo_port_features.h (:189-191, :341-361)
+       # leaves out only on the consoles, out of the campaign build as there
+       # (928,041 B of the link, up-heap2): each hook in shared code sits
+       # behind its switch, and forge's units are CAMPAIGN_CUT_UNITS (above).
+       # The multiplayer build keeps them until its own ruling
+       ] + ([] if MULTIPLAYER else ["-DHALO_CONSOLE_NO_FORGE=1", "-DHALO_MPBOTS=0", "-DHALO_AI_NAV=0"]) + [
        ] + (["-DPSP_NO_INTERPOLATION=1"] if not INTERPOLATION else []) + [
        ] + (["-DPSP_MULTIPLAYER=1"] if MULTIPLAYER else []) + (["-DPSP_CONFIGFILE=1"] if os.environ.get("PSP_CONFIGFILE", "") == "1" else []) + (["-DPSP_MUSIC=1"] if MUSIC else []) + (["-DPSP_PADPATH=1"] if PADPATH else []) + (["-DPSP_FRAMEPIC=1"] if FRAMEPIC else []) + (["-DPSP_SNDSTREAM=1"] if SNDSTREAM else []) + (["-DPSP_CLAIMFILL=1"] if CLAIMFILL else []) + CAPTURE_DEFINES + (["-DPSP_MP_COOP=1"] if MULTIPLAYER and MP_COOP else []) + (["-DPSP_MP_HOST=1"] if MULTIPLAYER and MP_HOST else []) + (["-DPSP_MAP_CHECKS=1"] if MAP_CHECKS else []) + (["-DPSP_POOLS_XBOX=1"] if POOLS_XBOX else []) + (["-DPSP_RECON_64MB=1"] if BIG_RAM else []) + (["-DPSP_DEBUG_TOOLS=1"] if DEBUG_TOOLS else []) + (["-DHALO_CONSOLE_NO_DEBUG_TOOLS=1"] if DEADDEBUG else []) + (["-DPSP_TICK_STEPS=1"] if TICK_STEPS else []) + (["-DPSP_RECON=1"] if RECON else []) + (["-DPSP_MEPROBE=1"] if MEPROBE else []) + (["-DPSP_METRICS=1"] if METRICS else []) + (["-DPSP_STACKHOT=2"] if os.environ.get("PSP_STACKHOT", "2") == "2" else []) + (["-DPSP_PGO_GENERATE=1"] if PGO == "generate" else []) + os.environ.get("PSP_CFLAGS", "").split() + [
        # The fatal asserts are compiled out, unevaluated (X10): their checks
