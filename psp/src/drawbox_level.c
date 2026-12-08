@@ -325,13 +325,6 @@ static unsigned int prim_words(unsigned int count)
 	return (count + GE_PRIM_MOST - 1) / GE_PRIM_MOST;
 }
 
-/* the most words bake_list writes for a chunk of count indices, lit: the
- * fixed words, and a pass's PRIMs */
-#define LIST_FIXED_WORDS 64
-static unsigned int list_words_most(unsigned int count)
-{
-	return LIST_FIXED_WORDS + 2 * prim_words(count);
-}
 
 /* d1-heapA: the words bake_list writes for a chunk of a pooled material,
  * counted section by section from its emits (an emit_address is 2 words):
@@ -1038,16 +1031,19 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 	{
 		struct drawbox_chunk *chunk = &level.chunks[k];
 		unsigned int words = 0;
+		/* d1-heapA: the room is exact (walk.list_words), so the guard asks
+		 * the exact count, not the old worst case of 64 + 2 a PRIM (d1heapa-emu:
+		 * the last lit chunk, 54 words, failed its 66 and went unlisted) */
+		unsigned int exact = list_words_exact(level.materials[chunk->material].lightmap_at != DRAWBOX_NONE,
+			chunk->index_count);
 
 		chunk->list_at = DRAWBOX_NONE;
-		if (level.list_words + list_words_most(chunk->index_count) <= level.list_room)
+		if (level.list_words + exact <= level.list_room)
 			words = bake_list(chunk, level.lists + level.list_words, cull, front);
 		if (words == 0)
 			continue;
-		if (steps && words != list_words_exact(level.materials[chunk->material].lightmap_at != DRAWBOX_NONE,
-				chunk->index_count))
-			platform_log("bakesteps: chunk %ld wrote %u words, counted %u", k, words,
-				list_words_exact(level.materials[chunk->material].lightmap_at != DRAWBOX_NONE, chunk->index_count));
+		if (steps && words != exact)
+			platform_log("bakesteps: chunk %ld wrote %u words, counted %u", k, words, exact);
 		chunk->list_at = (unsigned int)((char *)(level.lists + level.list_words) - level.block);
 		chunk->list_words = (unsigned short)words;
 		level.list_words += words;
