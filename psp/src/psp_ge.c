@@ -968,8 +968,65 @@ after carrying out what is waiting, so the call runs as it comes */
 call is written down (the Media Engine version's one wait a frame) */
 static void inflight_wait_me(void);
 
+/* "waitsites" (keep word; measure_tools item 4): window-begin's calls and the
+waits under the frame's sync, each timed at its site, us summed and printed a
+300-frame window (waitsites_frame). Off, no clock is read: a site is its call
+and two tests of the word */
+enum
+{
+	WS_RSO, WS_VIEW, WS_SLEEP, WS_ROOM, WS_SYNC, WS_MAIN, WS_DEFER, WS_DRAIN, WS_MAIN2, WS_SETTLE, WS_LIST, WS_WHOLE,
+	WS_SYNC_ME, WS_SYNC_DRAIN, WS_ME_WAIT, WS_ME_OWN, WS_ME_WB, WS_ME_TEXHEAP, WS_SITES
+};
+static PSP_MAIN_SIDE int waitsites_on = -1;
+static PSP_MAIN_SIDE unsigned int waitsites_frames = 0;
+static PSP_MAIN_SIDE unsigned long waitsites_us[WS_SITES];
+int psp_keep_loaded(void);
+/* the main CPU's only: window-begin also runs as the ME's work, where the clock isn't read */
+#define WAITSITE_ON() (waitsites_on > 0 && !PSP_ME_WORK())
+#define WAITSITE_MARK() (WAITSITE_ON() ? sceKernelGetSystemTimeLow() : 0u)
+#define WAITSITE_ADD(site, mark) do { if (WAITSITE_ON()) waitsites_us[site] += sceKernelGetSystemTimeLow() - (mark); } while (0)
+
+/* at a frame's first window: the word read once keep.txt is in, and the
+window's line once 300 frames are summed */
+static void __attribute__((noinline)) waitsites_frame(void)
+{
+	int k;
+
+	if (waitsites_on < 0)
+	{
+		if (!psp_keep_loaded())
+			return;
+		waitsites_on = psp_keep("waitsites") != 0;
+	}
+	if (waitsites_on <= 0)
+		return;
+	if (waitsites_frames >= 300)
+	{
+		float f = 1000.0f * waitsites_frames;
+		unsigned long sites = 0;
+
+		for (k = WS_RSO; k <= WS_LIST; k++)
+			sites += waitsites_us[k];
+		platform_log("GE: waitsites: %u frames; ms a frame: rso %.3f, view %.3f, sleep %.3f, room %.3f, sync %.3f "
+			"(me %.3f: wait %.3f, me own %.3f, wb %.3f, texheap %.3f; drain %.3f), main %.3f, defer %.3f, drain %.3f, "
+			"main2 %.3f, settle %.3f, list %.3f; sites %.3f, whole %.3f",
+			waitsites_frames, waitsites_us[WS_RSO] / f, waitsites_us[WS_VIEW] / f, waitsites_us[WS_SLEEP] / f,
+			waitsites_us[WS_ROOM] / f, waitsites_us[WS_SYNC] / f, waitsites_us[WS_SYNC_ME] / f, waitsites_us[WS_ME_WAIT] / f,
+			waitsites_us[WS_ME_OWN] / f, waitsites_us[WS_ME_WB] / f, waitsites_us[WS_ME_TEXHEAP] / f,
+			waitsites_us[WS_SYNC_DRAIN] / f, waitsites_us[WS_MAIN] / f, waitsites_us[WS_DEFER] / f, waitsites_us[WS_DRAIN] / f,
+			waitsites_us[WS_MAIN2] / f, waitsites_us[WS_SETTLE] / f, waitsites_us[WS_LIST] / f, sites / f,
+			waitsites_us[WS_WHOLE] / f);
+		for (k = 0; k < WS_SITES; k++)
+			waitsites_us[k] = 0;
+		waitsites_frames = 0;
+	}
+	waitsites_frames++;
+}
+
 static void inflight_sync(void)
 {
+	unsigned int ws_mark;
+
 	inflight_frames++;
 	inflight_words += defer_used;
 	if (defer_used > inflight_words_most)
@@ -979,12 +1036,15 @@ static void inflight_sync(void)
 	if (inflight_part_words > inflight_whole_most)
 		inflight_whole_most = inflight_part_words;
 	inflight_part_words = 0;
+	ws_mark = WAITSITE_MARK();
 	if (inflight_me_out)
 	{
 		inflight_wait_me();
+		WAITSITE_ADD(WS_SYNC_ME, ws_mark);
 		return;
 	}
 	defer_drain_for("the next frame's first call (geinflight)");
+	WAITSITE_ADD(WS_SYNC_DRAIN, ws_mark);
 }
 
 static void __attribute__((noinline, cold)) inflight_room_park(void)
@@ -2494,20 +2554,30 @@ static void inflight_wait_me(void)
 	unsigned long failed = defer_me_failed;
 	unsigned int wait_mark = sceKernelGetSystemTimeLow();
 	int was_chunked = chunk_out;
+	unsigned long ws_own = defer_me_own_us;
+	unsigned int ws_mark;
 
 	inflight_me_out = 0;
+	ws_mark = WAITSITE_MARK();
 	defer_wait_me(); /* the last stall address passed on with it */
+	WAITSITE_ADD(WS_ME_WAIT, ws_mark);
+	if (WAITSITE_ON() && defer_me_own_us >= ws_own)
+		waitsites_us[WS_ME_OWN] += defer_me_own_us - ws_own; /* the ME's own job in that wait (defer_wait_me's psp_me_last_job_us) */
 	if (!was_chunked)
 		chunk_wait_last_us = sceKernelGetSystemTimeLow() - wait_mark;
 	psp_me_window[0] = psp_me_window_hold;
+	ws_mark = WAITSITE_MARK();
 	sceKernelDcacheWritebackInvalidateAll();
+	WAITSITE_ADD(WS_ME_WB, ws_mark);
 	{
 		/* texlinecheck and heapwalk: what the ME's frame left (psp_tex.c, psp_libc.c) */
 		extern void psp_texline_check(void);
 		extern void psp_heap_walk(const char *where);
 
+		ws_mark = WAITSITE_MARK();
 		psp_texline_check();
 		psp_heap_walk("the frame back from the ME");
+		WAITSITE_ADD(WS_ME_TEXHEAP, ws_mark);
 	}
 	me_wrote = 0;
 	if (defer_me_failed != failed)
@@ -6881,13 +6951,29 @@ static void main_view_begin(const float *position, const float *forward, const f
 void psp_ge_window_begin(const float *position, const float *forward, const float *up,
 	float vertical_field_of_view, float z_near, float z_far)
 {
+	unsigned int ws_whole, ws_mark;
+	int ws_defer;
+
+	/* waitsites: each call below timed on its own, and the whole beside them */
+	if (waitsites_on && !window_main_done && !PSP_ME_WORK())
+		waitsites_frame();
+	ws_whole = ws_mark = WAITSITE_MARK();
 	rso_window();
+	WAITSITE_ADD(WS_RSO, ws_mark);
 	if (!PSP_ME_WORK())
+	{
+		ws_mark = WAITSITE_MARK();
 		main_view_begin(position, forward, up, vertical_field_of_view);
+		WAITSITE_ADD(WS_VIEW, ws_mark);
+	}
 	/* B41: a sleep asked is carried out at a frame's first window, before
 	anything of the frame reaches the GE layer (psp_sleep.c) */
 	if (!window_main_done && !PSP_ME_WORK())
+	{
+		ws_mark = WAITSITE_MARK();
 		psp_sleep_check();
+		WAITSITE_ADD(WS_SLEEP, ws_mark);
+	}
 	if (!(z_near > 0.01f))
 		z_near = 0.05f;
 	if (!(z_far > z_near))
@@ -6895,28 +6981,58 @@ void psp_ge_window_begin(const float *position, const float *forward, const floa
 	/* geinflight: the main CPU's part now, the list's written down for the
 	frame's turn */
 	if (!window_main_done)
+	{
+		ws_mark = WAITSITE_MARK();
 		inflight_room_check(0);
+		WAITSITE_ADD(WS_ROOM, ws_mark);
+	}
 	if (INFLIGHT_RECORDING())
 	{
 		/* the frame waiting goes first: its list reads what the main
 		CPU's part changes (the level's origin, the recorder's frame) */
 		if (inflight_pending)
+		{
+			ws_mark = WAITSITE_MARK();
 			inflight_sync();
+			WAITSITE_ADD(WS_SYNC, ws_mark);
+		}
 		if (!window_main_done)
+		{
+			ws_mark = WAITSITE_MARK();
 			z_near = window_begin_main(position, z_near, z_far);
-		if (defer_window_begin(position, forward, up, vertical_field_of_view, z_near, z_far))
+			WAITSITE_ADD(WS_MAIN, ws_mark);
+		}
+		ws_mark = WAITSITE_MARK();
+		ws_defer = defer_window_begin(position, forward, up, vertical_field_of_view, z_near, z_far);
+		WAITSITE_ADD(WS_DEFER, ws_mark);
+		if (ws_defer)
 		{
 			inflight_window_written = 1;
+			WAITSITE_ADD(WS_WHOLE, ws_whole);
 			return;
 		}
 	}
 	if (frame_open)
+	{
+		WAITSITE_ADD(WS_WHOLE, ws_whole);
 		return;
+	}
+	ws_mark = WAITSITE_MARK();
 	GE_DEFER_DRAIN(); /* build 112: gedefer */
+	WAITSITE_ADD(WS_DRAIN, ws_mark);
+	ws_mark = WAITSITE_MARK();
 	z_near = window_begin_main(position, z_near, z_far);
+	WAITSITE_ADD(WS_MAIN2, ws_mark);
 	if (!show3_on)
+	{
+		ws_mark = WAITSITE_MARK();
 		show2_settle(SHOW2_OTHER); /* geshow2: the list part runs now, into the list the show starts */
+		WAITSITE_ADD(WS_SETTLE, ws_mark);
+	}
+	ws_mark = WAITSITE_MARK();
 	window_begin_list(position, forward, up, vertical_field_of_view, z_near, z_far);
+	WAITSITE_ADD(WS_LIST, ws_mark);
+	WAITSITE_ADD(WS_WHOLE, ws_whole);
 }
 
 /* a point in camera space: x right, y up, z forward (distance ahead) */
@@ -27776,7 +27892,8 @@ void psp_ge_sleep_quiet(char *line, int size)
 		out_us, waited < 200 ? "empty after" : "stopped after", waited, stopped < 0 ? " (the stop failed)" : "");
 }
 
-#ifdef PSP_RECON
+/* built in every build since waitsites (measure_tools item 4): its render.c
+calls are psp_fixups.py FIXES_VISSPAN, and it's on under visspan or waitsites */
 /* The GE layer's 300-frame reports zero these counters, sometimes inside the
 span: then only the part after the zero is counted, rather than a wrapped difference */
 static unsigned long visspan_since(unsigned long now, unsigned long then)
@@ -27802,7 +27919,7 @@ void psp_ge_visspan(int phase)
 	int k;
 
 	if (on < 0)
-		on = psp_keep("visspan") != 0;
+		on = psp_keep("visspan") || psp_keep("waitsites");
 	if (!on || PSP_ME_WORK())
 		return;
 	now = sceKernelGetSystemTimeLow();
@@ -27826,7 +27943,7 @@ void psp_ge_visspan(int phase)
 	show_us += visspan_since(show, show0);
 	if (show2_on <= 0 || inflight_thread < 0)
 		ge_us += visspan_since(ge_wait_us, ge0);
-	if (++frames < 150)
+	if (++frames < 300)
 		return;
 	platform_log("GE: visspan: %u frames: visibility to its first reader %.2f ms a frame: visibility %.2f, waiting on the ME's frame %.2f, "
 		"on the show %.2f, on the GE's end %.2f, the rest %.2f",
@@ -27836,4 +27953,3 @@ void psp_ge_visspan(int phase)
 	frames = 0;
 	span_us = vis_us = me_us = show_us = ge_us = 0;
 }
-#endif
