@@ -54,5 +54,9 @@ void drawbox_level_origin(float origin[3]);
 void drawbox_level_origin_hop(const float held_at[3]);
 /* calls of drawbox_level_origin_hop since the map began, for the 300-frame line */
 unsigned long drawbox_level_hop_count(void);
+/* d1-normals: a pooled vertex's normal, the pack's word as the copy keeps it
+ * (stream->normals, psp_ge.c's level_stream_get); 0 when the material isn't
+ * pooled or the index is past its pool */
+unsigned int drawbox_level_normal(struct drawbox_material const *material, int index);
 
 #endif

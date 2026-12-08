@@ -9445,6 +9445,30 @@ static struct bake_wall *bake_wall_of(unsigned int key)
 	return NULL;
 }
 
+#if defined(PSP_DRAWBOX)
+/* d1-bakepool: LEVEL's bake (drawbox_level.c) asks for a material's wall by
+the copies' key, on the terms level_stream_get keeps it on (the wall's
+original count is the material's, and the whole fits 16-bit indices): its
+added vertices (8 words each: x y z u v lu lv, packed normal) and how many; 0
+when none. Not by stencil_mode, which only chooses whether a copy uses them:
+LEVEL holds them either way. The file's totals, and whether it waits for the
+load's end (psp_ge_stencils_retry), for its log line */
+unsigned int psp_ge_bake_vertices(unsigned int key, unsigned int original, const float **vertices)
+{
+	int k;
+
+	for (k = 0; k < bake.wall_count; k++)
+		if (bake.walls[k].key == key)
+		{
+			if (bake.walls[k].original != original || original + bake.walls[k].added > 65535)
+				return 0;
+			*vertices = bake.walls[k].added_vertices;
+			return bake.walls[k].added;
+		}
+	return 0;
+}
+#endif
+
 static struct bake_stencil *bake_stencil_of(unsigned int key)
 {
 	int k;
@@ -9471,6 +9495,19 @@ static char stencils_pending[64];
 static unsigned int stencils_pending_crc = 0;
 static int stencils_old = -1;
 static int stencils_retrying = 0;
+#if defined(PSP_DRAWBOX)
+unsigned int psp_ge_bake_totals(unsigned int *walls, int *pending)
+{
+	unsigned int added = 0;
+	int k;
+
+	for (k = 0; k < bake.wall_count; k++)
+		added += bake.walls[k].added;
+	*walls = (unsigned int)bake.wall_count;
+	*pending = stencils_pending[0] != 0;
+	return added;
+}
+#endif
 
 static int stencils_old_way(void)
 {
@@ -10060,6 +10097,10 @@ static void level_copy_follow(struct level_stream *stream, const float *origin)
 	level_vertices_moved += (unsigned long)stream->count;
 }
 
+#if defined(PSP_DRAWBOX)
+static void drawboxcmp_normals(const void *key, const struct level_stream *stream);
+#endif
+
 static struct level_stream *level_stream_get(const void *vertices, const void *lightmap_vertices, int count)
 {
 	const void *key = stream_key(vertices);
@@ -10273,6 +10314,9 @@ static struct level_stream *level_stream_get(const void *vertices, const void *l
 		vm_level_note(stream->lightmap, count * sizeof(struct ge_vertex));
 	}
 	stream_bytes += stream_size(stream);
+#if defined(PSP_DRAWBOX)
+	drawboxcmp_normals(key, stream);
+#endif
 	return stream;
 }
 
@@ -23799,8 +23843,8 @@ static void drawboxcmp_count(int accessor, int had_copy, int apart)
 /* d1-lookup: "drawboxcmp" at each level_stream_find that has the old copy:
 LEVEL's lookup by the reader's pointer (drawbox_level_find), and once a window
 a stream (lookup_seen, by its slot) the decode of each of the copy's own
-vertices (original_count: the stencil bake's added ones aren't LEVEL's)
-against the copy, its positions put back in the world (+ stream->origin;
+vertices (original_count; the stencil bake's added ones are checked at the
+copy's build, drawboxcmp_normals) against the copy, its positions put back in the world (+ stream->origin;
 LEVEL's held origin is 0 until d1-origin). The uv error is also counted in
 lattice steps (uv_scale / 32768, uv_scale ~ the stream's largest |u| or |v|):
 the check's uv_scale / 2 is 16384 steps. One line a 300-frame window */
@@ -23815,7 +23859,10 @@ static void drawboxcmp_find(const void *vertices, const struct level_stream *str
 
 	if (drawboxcmp_on < 0)
 		drawboxcmp_on = psp_keep("drawboxcmp") != 0;
-	if (!drawboxcmp_on || !stream)
+	if (!drawboxcmp_on)
+		return;
+	drawboxcmp_normals(NULL, NULL);
+	if (!stream)
 		return;
 	lookup_finds++;
 	material = drawbox_level_find(vertices);
@@ -23868,6 +23915,86 @@ static void drawboxcmp_find(const void *vertices, const struct level_stream *str
 	lookup_finds = lookup_missing = lookup_vertices = lookup_undecoded = 0;
 	lookup_position_worst = lookup_uv_worst = lookup_uv_steps_worst = 0.0f;
 	lookup_window = ge_hot.stream_frame;
+}
+
+/* d1-normals: "drawboxcmp" at each copy's build (level_stream_get): every one
+of the copy's own vertices' normal word (original_count; the stencil bake's
+added ones below) against LEVEL's (drawbox_level_normal), bit for
+bit. Totals since boot, one line when they've grown, at most one a 300-frame
+window (drawboxcmp_find calls it with no stream each find, so a burst of
+builds at load is logged once the window passes): a one-map run's last line
+is the map's (vertices, mismatches, and the vertices of copies whose material
+LEVEL hasn't found or pooled) */
+static unsigned int normals_window = 0;
+static unsigned long normals_vertices, normals_mismatches, normals_unpooled, normals_logged;
+/* d1-bakepool: the same build's stencil bake vertices (original_count to
+count), each decoded from LEVEL against the copy: position (+ stream->origin,
+LEVEL's held origin 0), uv, normal word bit for bit. Copies and vertices
+counted once a copy's build; a copy built again counts again */
+static unsigned long bake_cmp_copies, bake_cmp_vertices, bake_cmp_unpooled, bake_cmp_normal_mismatches;
+static float bake_cmp_position_worst, bake_cmp_uv_worst;
+
+static void drawboxcmp_normals(const void *key, const struct level_stream *stream)
+{
+	const struct drawbox_material *material;
+	int i;
+
+	if (drawboxcmp_on < 0)
+		drawboxcmp_on = psp_keep("drawboxcmp") != 0;
+	if (!drawboxcmp_on)
+		return;
+	material = stream && stream->normals ? drawbox_level_find(key) : NULL;
+	for (i = 0; stream && stream->normals && i < stream->original_count; i++)
+	{
+		float out[5];
+
+		if (!material || !drawbox_level_decode(material, i, out))
+		{
+			normals_unpooled++;
+			continue;
+		}
+		normals_vertices++;
+		if (drawbox_level_normal(material, i) != stream->normals[i])
+			normals_mismatches++;
+	}
+	if (stream && stream->normals && stream->count > stream->original_count)
+		bake_cmp_copies++;
+	for (i = stream && stream->normals ? stream->original_count : 0; stream && stream->normals && i < stream->count; i++)
+	{
+		const float *p = &stream->base[i].x;
+		float out[5], du, dv;
+		int axis;
+
+		if (!material || !drawbox_level_decode(material, i, out))
+		{
+			bake_cmp_unpooled++;
+			continue;
+		}
+		bake_cmp_vertices++;
+		for (axis = 0; axis < 3; axis++)
+		{
+			float d = fabsf(out[2 + axis] - (p[axis] + stream->origin[axis]));
+
+			if (d > bake_cmp_position_worst)
+				bake_cmp_position_worst = d;
+		}
+		du = fabsf(out[0] - stream->base[i].u);
+		dv = fabsf(out[1] - stream->base[i].v);
+		if (du > bake_cmp_uv_worst) bake_cmp_uv_worst = du;
+		if (dv > bake_cmp_uv_worst) bake_cmp_uv_worst = dv;
+		if (drawbox_level_normal(material, i) != stream->normals[i])
+			bake_cmp_normal_mismatches++;
+	}
+	if (normals_vertices + normals_unpooled + bake_cmp_vertices + bake_cmp_unpooled == normals_logged ||
+		(normals_logged && ge_hot.stream_frame - normals_window < 300))
+		return;
+	platform_log("drawboxcmp: normals by frame %u: %lu vertices, %lu mismatches, %lu not pooled", ge_hot.stream_frame,
+		normals_vertices, normals_mismatches, normals_unpooled);
+	platform_log("drawboxcmp: bake by frame %u: %lu copies with bake vertices, %lu bake vertices decoded, %lu not pooled; "
+		"worst position error %.6f, worst uv error %.6f, %lu normal mismatches", ge_hot.stream_frame, bake_cmp_copies,
+		bake_cmp_vertices, bake_cmp_unpooled, bake_cmp_position_worst, bake_cmp_uv_worst, bake_cmp_normal_mismatches);
+	normals_logged = normals_vertices + normals_unpooled + bake_cmp_vertices + bake_cmp_unpooled;
+	normals_window = ge_hot.stream_frame;
 }
 
 int psp_ge_level_vertex_texcoords(unsigned int key, int vertex_index, float *uv, float *lightmap_uv)
