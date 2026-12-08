@@ -1619,8 +1619,23 @@ struct emit_count_times
 	unsigned int flush_items[2][4], flush_keys[2][4], flush_states[2][4], flush_runs[2];
 	unsigned int flush_mark;
 	int flush_kind;                          /* the item being timed, or -1 */
+	/* task e-light: the light draws and the flush's own walk (emit_light_*,
+	emit_flush_walk), zeroed with the report */
+	struct emit_light_walk
+	{
+		unsigned long long light_us[2][3];   /* setup, triangle loop, after (state and draw) */
+		unsigned int light_items[2], light_keys[2], light_cones[2], light_gel_items[2];
+		unsigned int light_begun[2], light_open[2], light_drawn[2], light_gel_lights[2];
+		unsigned long long walk_us[2][3];    /* the sort, the served ring (audio), the occluders' depth */
+		unsigned int walk_occluders[2];
+	} lw;
+	unsigned int light_mark, walk_mark;
+	int light_part, light_drew;              /* the light draw's part being timed, or -1; a draw since the begin */
 } __attribute__((aligned(64)));
-static struct emit_count_times emit_counts = { .open = -1, .flush_kind = -1 };
+static struct emit_count_times emit_counts = { .open = -1, .flush_kind = -1, .light_part = -1 };
+/* e-light: the frame's distinct light keys and spot cones (reset at the frame's end record) */
+static unsigned int emit_light_seen_keys[64], emit_light_seen_cones[64];
+static unsigned char emit_light_key_count, emit_light_cone_count;
 static const char *const emit_flush_names[4] = { "contrails", "particles", "level", "models" };
 static const char *const emit_kind_names[EMIT_KINDS] =
 {
@@ -1683,6 +1698,8 @@ static __attribute__((noinline)) void emit_count_open(int side, int kind, const 
 {
 	int emit, items;
 
+	if (kind == DEFER_FRAME_END)
+		emit_light_key_count = emit_light_cone_count = 0; /* e-light: distinct within a frame */
 	switch (kind)
 	{
 	case DEFER_CONTRAIL: emit = EMIT_CONTRAIL; items = w[0].i; break;
@@ -2028,6 +2045,27 @@ static void emit_count_report(int side, float rate, unsigned int frames)
 				(float)emit_counts.flush_draw[side][k] / rate / frames);
 		platform_log("%s", line);
 	}
+	/* task e-light: the light draws (beside mekinds' light draws) and the
+	flush's own walk (beside its all) */
+	{
+		const struct emit_light_walk *l = &emit_counts.lw;
+		unsigned long long sum = l->light_us[side][0] + l->light_us[side][1] + l->light_us[side][2];
+
+		platform_log("GE: emitcount light, %s, a frame: %.1f draws, %.1f keys, %.1f cones, %.1f gel draws; lights %.1f begun, "
+			"%.1f open, %.1f drawn, %.1f gel; setup %.0f us, loop %.0f us, after %.0f us, sum %.0f us; mekinds light draws %.0f us",
+			side ? "the ME" : "the main CPU", (float)l->light_items[side] / frames, (float)l->light_keys[side] / frames,
+			(float)l->light_cones[side] / frames, (float)l->light_gel_items[side] / frames,
+			(float)l->light_begun[side] / frames, (float)l->light_open[side] / frames,
+			(float)l->light_drawn[side] / frames, (float)l->light_gel_lights[side] / frames,
+			(float)l->light_us[side][0] / rate / frames, (float)l->light_us[side][1] / rate / frames,
+			(float)l->light_us[side][2] / rate / frames, (float)sum / rate / frames,
+			(float)replay_kinds.ticks[side][DEFER_LIGHT_DRAW] / rate / frames);
+		platform_log("GE: emitcount flush walk, %s, us a frame: sort %.0f, served %.0f (audio, ring), occluders' depth %.0f "
+			"(%.1f a frame); flush all %.0f",
+			side ? "the ME" : "the main CPU", (float)l->walk_us[side][0] / rate / frames,
+			(float)l->walk_us[side][1] / rate / frames, (float)l->walk_us[side][2] / rate / frames,
+			(float)l->walk_occluders[side] / frames, (float)replay_kinds.ticks[side][REPLAY_FLUSH] / rate / frames);
+	}
 }
 
 /* mekinds: the frames since the last report by kind, the largest first, each
@@ -2107,6 +2145,7 @@ static void replay_kinds_report(unsigned int frames)
 	memset(emit_counts.flush_keys, 0, sizeof(emit_counts.flush_keys));
 	memset(emit_counts.flush_states, 0, sizeof(emit_counts.flush_states));
 	memset(emit_counts.flush_runs, 0, sizeof(emit_counts.flush_runs));
+	memset(&emit_counts.lw, 0, sizeof(emit_counts.lw));
 }
 
 /* build 112: "gemeon" (with gedefer): the run carried out as the Media
@@ -20923,6 +20962,28 @@ static __attribute__((noinline)) void emit_flush_mark(int part)
 #define EMIT_FLUSH_ITEM(draw) do { if (emit_count_on) emit_flush_item(draw); } while (0)
 #define EMIT_FLUSH_MARK(part) do { if (emit_count_on) emit_flush_mark(part); } while (0)
 
+/* task e-light (2): the flush's own walk, outside its items' times: the time
+since EMIT_WALK_BEGIN to the sort, the served ring (audio and the ring's jobs,
+not emitter work) or the occluders' depth. Only in a flush the replay times */
+enum { EMIT_WALK_SORT, EMIT_WALK_SERVE, EMIT_WALK_OCCLUDER, EMIT_WALK_BEGIN };
+static __attribute__((noinline)) void emit_flush_walk(int part)
+{
+	int side = replay_timing_side;
+	unsigned int now;
+
+	if (!replay_timing)
+		return;
+	now = replay_clock(side);
+	if (part != EMIT_WALK_BEGIN)
+	{
+		emit_counts.lw.walk_us[side][part] += now - emit_counts.walk_mark;
+		if (part == EMIT_WALK_OCCLUDER)
+			emit_counts.lw.walk_occluders[side]++;
+	}
+	emit_counts.walk_mark = now;
+}
+#define EMIT_FLUSH_WALK(part) do { if (emit_count_on) emit_flush_walk(part); } while (0)
+
 static void transparent_flush_body(void)
 {
 	int saved_limit = list_limit;
@@ -20955,12 +21016,14 @@ static void transparent_flush_body(void)
 		first_person_flushes++;
 	}
 	/* far to near (the sky's parts count as farthest) */
+	EMIT_FLUSH_WALK(EMIT_WALK_BEGIN); /* task e-light (2): the sort timed */
 	for (index = 0; index < transparent_count; index++)
 	{
 		for (other = index; other > 0 && transparent_later(&transparent[transparent_order[other - 1]], &transparent[index]); other--)
 			transparent_order[other] = transparent_order[other - 1];
 		transparent_order[other] = index;
 	}
+	EMIT_FLUSH_WALK(EMIT_WALK_SORT);
 	sceGuDepthMask(GU_TRUE);
 	sceGuEnable(GU_TEXTURE_2D);
 	sceGuTexFunc(GU_TFX_MODULATE, GU_TCC_RGBA);
@@ -20976,7 +21039,11 @@ static void transparent_flush_body(void)
 		/* the frame's end is one record: its see-through draws can take
 		milliseconds, which audio and the ring mustn't wait out (geinflight) */
 		if (replay_inflight)
+		{
+			EMIT_FLUSH_WALK(EMIT_WALK_BEGIN); /* task e-light (2): the served ring timed */
 			inflight_serve();
+			EMIT_FLUSH_WALK(EMIT_WALK_SERVE);
+		}
 
 		/* build 89: a slot whose filling never finished (see transparent_slot) */
 		if (!draw->vertices && !draw->cut_vertices)
@@ -21045,7 +21112,11 @@ static void transparent_flush_body(void)
 			continue;
 		/* a self-occluding object's run of parts: its depth first */
 		if (draw->occluder && draw->occluder != occluder_drawn)
+		{
+			EMIT_FLUSH_WALK(EMIT_WALK_BEGIN); /* task e-light (2): the occluders' depth timed */
 			transparent_occluder_depth(index);
+			EMIT_FLUSH_WALK(EMIT_WALK_OCCLUDER);
+		}
 		occluder_drawn = draw->occluder;
 		EMIT_FLUSH_ITEM(draw); /* emitcount step 3: the item's state words from here (the bind on) */
 		if ((draw->first_person ? list_full_first_person() : list_full()) || (draw->level && overlays_off) ||
@@ -22923,6 +22994,69 @@ static struct
 	float gel_faces[18], gel_frame[9];
 	const void *gel_cube;
 } light;
+
+/* task e-light (1): the light draws as the replay carries them out. A light
+begun (open or not) clears the draw-since flag; each draw counts an item, its
+base key and spot cone if new to the frame, a gel draw, and the light's first
+draw (drawn, gel); its time goes to setup until the triangle loop, the loop
+until after it, the rest (state and draw) until psp_ge_light_draw returns, as
+the probes keep word splits it. Only where the replay times */
+enum { EMIT_LIGHT_SETUP, EMIT_LIGHT_LOOP, EMIT_LIGHT_AFTER, EMIT_LIGHT_DONE };
+static __attribute__((noinline)) void emit_light_begin(void)
+{
+	int side = replay_timing_side;
+
+	if (!replay_timing)
+		return;
+	emit_counts.lw.light_begun[side]++;
+	emit_counts.lw.light_open[side] += light.open ? 1 : 0;
+	emit_counts.light_drew = 0;
+}
+
+static __attribute__((noinline)) void emit_light_open(unsigned int base_key)
+{
+	int side = replay_timing_side;
+
+	emit_counts.light_part = -1;
+	if (!replay_timing)
+		return;
+	emit_counts.lw.light_items[side]++;
+	emit_counts.lw.light_keys[side] += emit_flush_new(emit_light_seen_keys, &emit_light_key_count, base_key);
+	if (light.cosine_cutoff > 0.05f && light.cosine_cutoff < 0.999f)
+	{
+		/* the pair cone_texture is asked for, in one word (a count [E]) */
+		union { float f; unsigned int u; } falloff, cutoff;
+
+		falloff.f = light.cosine_falloff;
+		cutoff.f = light.cosine_cutoff;
+		emit_counts.lw.light_cones[side] += emit_flush_new(emit_light_seen_cones, &emit_light_cone_count,
+			falloff.u ^ (cutoff.u << 13 | cutoff.u >> 19));
+	}
+	emit_counts.lw.light_gel_items[side] += light.gel ? 1 : 0;
+	if (!emit_counts.light_drew)
+	{
+		emit_counts.light_drew = 1;
+		emit_counts.lw.light_drawn[side]++;
+		emit_counts.lw.light_gel_lights[side] += light.gel ? 1 : 0;
+	}
+	emit_counts.light_part = EMIT_LIGHT_SETUP;
+	emit_counts.light_mark = replay_clock(side);
+}
+
+static __attribute__((noinline)) void emit_light_mark(int part)
+{
+	int side = replay_timing_side, open = emit_counts.light_part;
+	unsigned int now;
+
+	if (open < 0)
+		return;
+	now = replay_clock(side);
+	emit_counts.lw.light_us[side][open] += now - emit_counts.light_mark;
+	emit_counts.light_mark = now;
+	emit_counts.light_part = part == EMIT_LIGHT_DONE ? -1 : part;
+}
+#define EMIT_LIGHT_MARK(part) do { if (emit_count_on) emit_light_mark(part); } while (0)
+
 static unsigned long lights_drawn = 0;
 /* build 119's probe: the light pass's triangles looked at, and those with a
 corner in the light's reach (lit): what culling groups of triangles by box
@@ -22965,6 +23099,8 @@ void psp_ge_light_begin(const float *position, const float *forward, const float
 	light.cosine_falloff = cosine_falloff > cosine_cutoff ? cosine_falloff : cosine_cutoff + 0.001f;
 	light.gel = 0;
 	light.gel_cube = NULL;
+	if (emit_count_on)
+		emit_light_begin(); /* task e-light */
 }
 
 /* the light just begun shaped by its gel (rasterizer.c, after the light's
@@ -24003,6 +24139,7 @@ static void psp_ge_light_draw_body(const void *vertices, int vertex_count, const
 		memset(light_memo_gel_tag, 0, sizeof(light_memo_gel_tag));
 		light_memo_draw = 1;
 	}
+	EMIT_LIGHT_MARK(EMIT_LIGHT_LOOP); /* task e-light: setup ends where the probe's does */
 	unsigned int light_loop_start = probe_clock(); /* build 119's probe */
 
 	unsigned long probe_looked = 0, probe_lit = 0; /* in registers; added once below */
@@ -24331,6 +24468,7 @@ static void psp_ge_light_draw_body(const void *vertices, int vertex_count, const
 	if (census_run_count)
 		census_light_run(census_run_count, census_run_nearest, census_radius_squared);
 #endif
+	EMIT_LIGHT_MARK(EMIT_LIGHT_AFTER); /* task e-light: the loop ends where the probe's does */
 	if (probes_on)
 	{
 		light_post_start = probe_clock();
@@ -24557,6 +24695,8 @@ void psp_ge_light_draw(const void *vertices, int vertex_count, const unsigned sh
 	GE_DEFER(defer_words(DEFER_LIGHT_DRAW, 5, DEFER_P(vertices), (unsigned int)vertex_count, DEFER_P(indices),
 		(unsigned int)triangle_count, base_key, 0, 0, 0)); /* build 112: gedefer */
 	GE_BENCH_SKIP();
+	if (emit_count_on)
+		emit_light_open(base_key); /* task e-light: the draw counted, its setup timed from here */
 	ge_kind(KIND_LIGHT); /* build 103 */
 	unsigned int start = ge_clock(), end;
 
@@ -24571,6 +24711,7 @@ void psp_ge_light_draw(const void *vertices, int vertex_count, const unsigned sh
 	if (light_post_start)
 		light_post_us += end - light_post_start;
 	ge_entry_us[6] += end - start;
+	EMIT_LIGHT_MARK(EMIT_LIGHT_DONE); /* task e-light: the open part closed */
 }
 
 /* ---------- the screen flash (build 23): a colour over the whole picture,
