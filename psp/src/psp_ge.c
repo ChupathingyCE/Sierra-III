@@ -22058,6 +22058,15 @@ void psp_ge_queue_level_transparent(const void *vertices, int vertex_count, cons
 	const float *centroid)
 {
 	GE_PRETOUCH(key, TXPT_LEVEL_SEETHROUGH);
+#if defined(PSP_DRAWBOX)
+	/* d1-rd-see (d1rdsee14-emu, foreman 07:48): LEVEL's material is drawn
+	from LEVEL (drawbox_see_stream), so a copy pretouched here is never found:
+	on c20 11 such sources were built 16-73 times each to frame 300 with no
+	hit, filling the copies' room until copy_alloc let walls 57 and 66 go
+	before their draw at 61. The rare fallback (no list room) takes the old
+	copy unpretouched */
+	if (!drawbox_level_find(vertices))
+#endif
 	level_pretouch(vertices, NULL, vertex_count, key);
 	GE_DEFER(defer_queue_level_transparent(vertices, vertex_count, indices, triangle_count, key, u_scale, v_scale,
 		u_offset, v_offset, blend, centroid)); /* build 112: gedefer */
