@@ -4064,7 +4064,11 @@ void psp_frame_account(unsigned long microseconds)
 a kernel module, adds the CPU's counters into this table ten times a second) */
 #define HW_COUNTERS 19
 #define HW_PARTITIONS 8
-#define HW_PHASES 4
+/* 8 as psp/profile/main.c's PHASES ("stagem": phase 4 the biped pass's M
+loop); the lines print HW_SHOWN of them, 5 with stagem */
+#define HW_PHASES 8
+#define HW_SHOWN (hwprofile_stagem ? 5 : 4)
+static int hwprofile_stagem = 0;
 static struct
 {
 	volatile unsigned int sequence, pad;
@@ -4090,8 +4094,8 @@ static struct
 	volatile unsigned int pc_wanted, pc_counts, pc_base, pc_bins, pc_shift, pc_period;
 	volatile unsigned int pc_samples, pc_binned, pc_other_phase, pc_kernel, pc_outside, pc_timer;
 	/* "pcsampleother": a third table for the other phases; the kernel's
-	samples by phase (psp/profile/main.c) */
-	volatile unsigned int pc_tables, pc_kernel_by_phase[4];
+	samples by phase (psp/profile/main.c); "stagem": a fourth, phase 4 */
+	volatile unsigned int pc_tables, pc_kernel_by_phase[HW_PHASES];
 	/* "framepic": its block (psp_framepic.c), 0 without it */
 	volatile unsigned int framepic_block;
 } hwprofile __attribute__((aligned(64)));
@@ -4127,6 +4131,20 @@ void psp_ask_phase(int phase);
 
 void psp_phase(int phase)
 {
+	/* "stagem": the biped pass's M loop is phase 4 to the hardware profiler
+	only, entered and left inside the tick (psp_phase(4), then psp_phase(1));
+	to everything else here it stays the tick, with no second tick start, so
+	the memo, the GE ring, lanetrace and the recon counters keep their meaning */
+	static int in_stage_m = 0;
+
+	if (phase == 4 || (in_stage_m && phase == 1))
+	{
+		in_stage_m = phase == 4;
+		if (hwprofile_running)
+			halo_profile_phase(phase);
+		return;
+	}
+	in_stage_m = 0;
 	psp_current_phase = phase;
 	/* "tagmemotick": the memo is written in the tick (phase 1) only. Not
 	written back, so the Media Engine may read either value at any time: it
@@ -4160,12 +4178,14 @@ static void hwprofile_start(const char *eboot_path)
 	slash = strrchr(path, '/');
 	snprintf(slash ? slash + 1 : path, sizeof(path) - (slash ? (size_t)(slash + 1 - path) : 0), "halo_profile.prx");
 	hwprofile.threads_wanted = psp_keep("hwthreads") != 0;
+	hwprofile_stagem = psp_keep("stagem") != 0;
 	if (psp_keep("pcsample"))
 	{
 		extern char _ftext[], _etext[];
 		unsigned int bins = (((unsigned int)_etext - (unsigned int)_ftext) >> PC_SHIFT) + 1;
 		/* "pcsampleother": the other phases binned too (~27 KB more) */
-		unsigned int tables = psp_keep("pcsampleother") ? 3 : 2;
+		/* "stagem": and a fourth, the biped pass's M loop (phase 4) */
+		unsigned int tables = hwprofile_stagem ? 4 : psp_keep("pcsampleother") ? 3 : 2;
 		void *counts = memalign(64, bins * tables * sizeof(unsigned int));
 
 		if (counts)
@@ -4253,8 +4273,11 @@ static void pc_write(const char *path, unsigned int samples)
 		static char chunk[4096];
 		unsigned int used = 0;
 
-		/* phase 0 in the file is the third table: the other phases */
-		for (phase = 0; phase < (hwprofile.pc_tables >= 3 ? 3u : 2u); phase++)
+		/* phase 0 in the file is the third table: the other phases; phase 4
+		the fourth ("stagem"), the biped pass's M loop */
+		static const unsigned char file_phase[4] = { 1, 2, 0, 4 };
+
+		for (phase = 0; phase < (hwprofile.pc_tables >= 4 ? 4u : hwprofile.pc_tables >= 3 ? 3u : 2u); phase++)
 			for (k = 0; k < hwprofile.pc_bins; k++)
 			{
 				unsigned int count = counts[phase * hwprofile.pc_bins + k];
@@ -4266,7 +4289,7 @@ static void pc_write(const char *path, unsigned int samples)
 					sceIoWrite(file, chunk, used);
 					used = 0;
 				}
-				used += (unsigned int)snprintf(chunk + used, sizeof(chunk) - used, "pcsample %u %u %u\n", phase < 2 ? phase + 1 : 0u, k, count);
+				used += (unsigned int)snprintf(chunk + used, sizeof(chunk) - used, "pcsample %u %u %u\n", (unsigned int)file_phase[phase], k, count);
 			}
 		if (used)
 			sceIoWrite(file, chunk, used);
@@ -4316,10 +4339,10 @@ static void pc_report(void)
 	now_us = sceKernelGetSystemTimeLow();
 	rate = last_us && now_us != last_us ? (unsigned int)((unsigned long long)(samples - last_samples) * 1000000u / (now_us - last_us)) : 0;
 	last_us = now_us;
-	platform_log("pcsample: %u a second; %u samples (%u since the last), binned %u, in other phases %u, in the kernel %u (by phase: other %u, tick %u, drawing %u, frame end %u), elsewhere %u (timer %d, period %u)",
+	platform_log("pcsample: %u a second; %u samples (%u since the last), binned %u, in other phases %u, in the kernel %u (by phase: other %u, tick %u, drawing %u, frame end %u, stage M %u), elsewhere %u (timer %d, period %u)",
 		rate, samples, samples - last_samples, hwprofile.pc_binned, hwprofile.pc_other_phase, hwprofile.pc_kernel,
 		hwprofile.pc_kernel_by_phase[0], hwprofile.pc_kernel_by_phase[1], hwprofile.pc_kernel_by_phase[2],
-		hwprofile.pc_kernel_by_phase[3], hwprofile.pc_outside, (int)hwprofile.pc_timer, hwprofile.pc_period);
+		hwprofile.pc_kernel_by_phase[3], hwprofile.pc_kernel_by_phase[4], hwprofile.pc_outside, (int)hwprofile.pc_timer, hwprofile.pc_period);
 	last_samples = samples;
 	if (pc_snaps < 0)
 		pc_snaps_read();
@@ -4382,11 +4405,11 @@ static void hwprofile_report(void)
 	for gebusy) */
 	{
 		/* build 46: the same by phase */
-		static const char *const names[HW_PHASES] = { "other", "tick", "drawing", "frame end" };
+		static const char *const names[5] = { "other", "tick", "drawing", "frame end", "stage M" };
 		char line[700];
 		int length = 0, phase;
 
-		for (phase = 0; phase < HW_PHASES && length < (int)sizeof(line) - 160; phase++)
+		for (phase = 0; phase < HW_SHOWN && length < (int)sizeof(line) - 160; phase++)
 		{
 			unsigned long long p[HW_COUNTERS];
 			double pc;
@@ -4430,13 +4453,13 @@ static void hwprofile_report(void)
 		waits (a frame-rate cap, a load) shows its active phases larger by
 		the cycles' count than by the clock: the "missing third" of the
 		measurement round */
-		static const char *const names[HW_PHASES] = { "other", "tick", "drawing", "frame end" };
+		static const char *const names[5] = { "other", "tick", "drawing", "frame end", "stage M" };
 		static unsigned long long system_last[HW_PHASES], active_last[HW_PHASES];
 		unsigned long long system[HW_PHASES], active[HW_PHASES], system_all = 0;
 		char line[400];
 		int length = 0, phase;
 
-		for (phase = 0; phase < HW_PHASES; phase++)
+		for (phase = 0; phase < HW_SHOWN; phase++)
 		{
 			system[phase] = hwprofile.phase_count[phase][0] - system_last[phase];
 			active[phase] = hwprofile.phase_count[phase][1] - active_last[phase];
@@ -4444,7 +4467,7 @@ static void hwprofile_report(void)
 			active_last[phase] = hwprofile.phase_count[phase][1];
 			system_all += system[phase];
 		}
-		for (phase = 0; phase < HW_PHASES && length < (int)sizeof(line) - 64; phase++)
+		for (phase = 0; phase < HW_SHOWN && length < (int)sizeof(line) - 64; phase++)
 			length += snprintf(line + length, sizeof(line) - length, " %s %.1f%% (halted %.1f%%);", names[phase],
 				system_all ? 100.0 * system[phase] / system_all : 0.0,
 				system[phase] && system[phase] > active[phase] ? 100.0 * (system[phase] - active[phase]) / system[phase] : 0.0);
@@ -4455,20 +4478,20 @@ static void hwprofile_report(void)
 		/* "hwthreads": who ran in each phase, by the threads' run clocks:
 		the game's thread is the phase's clock less the other threads and
 		the idle thread */
-		static const char *const names[HW_PHASES] = { "other", "tick", "drawing", "frame end" };
+		static const char *const names[5] = { "other", "tick", "drawing", "frame end", "stage M" };
 		unsigned long long d[HW_PHASES][4], clock_all = 0;
 		char line[500];
 		int length = 0, phase, k;
 
-		for (phase = 0; phase < HW_PHASES; phase++)
+		for (phase = 0; phase < HW_SHOWN; phase++)
 			for (k = 0; k < 4; k++)
 			{
 				d[phase][k] = hwprofile.phase_threads[phase][k] - hwprofile_threads_last[phase][k];
 				hwprofile_threads_last[phase][k] = hwprofile.phase_threads[phase][k];
 			}
-		for (phase = 0; phase < HW_PHASES; phase++)
+		for (phase = 0; phase < HW_SHOWN; phase++)
 			clock_all += d[phase][0];
-		for (phase = 0; phase < HW_PHASES && length < (int)sizeof(line) - 120; phase++)
+		for (phase = 0; phase < HW_SHOWN && length < (int)sizeof(line) - 120; phase++)
 		{
 			double clock = d[phase][0] ? (double)d[phase][0] : 1.0;
 			unsigned long long busy = d[phase][1] + d[phase][2];

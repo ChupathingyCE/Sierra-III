@@ -28,7 +28,9 @@ after "enable", in PspDebugProfilerRegs order */
 only kernel mode may ask (1 is the kernel's own, 2 the game's 24 MB, 5 the
 4 MB "volatile" block the texture cache borrows, the others the firmware's) */
 #define PARTITIONS 8
-#define PHASES 4
+/* "stagem": phase 4 is the biped pass's M loop (psp_object_update of each
+staged biped), split out of the tick; 8 so the mask stays a power of two */
+#define PHASES 8
 struct totals
 {
 	volatile unsigned int sequence;
@@ -67,8 +69,9 @@ struct totals
 	volatile unsigned int pc_samples, pc_binned, pc_other_phase, pc_kernel, pc_outside, pc_timer;
 	/* pc_tables 3: a third table of bins for the other phases (other, frame
 	end), so the time outside the tick and the drawing is named too; the
-	kernel's samples by the phase they fell in (system calls, firmware) */
-	volatile unsigned int pc_tables, pc_kernel_by_phase[4];
+	kernel's samples by the phase they fell in (system calls, firmware).
+	pc_tables 4 ("stagem"): a fourth for phase 4, the biped pass's M loop */
+	volatile unsigned int pc_tables, pc_kernel_by_phase[PHASES];
 	/* "framepic" (docs/frame_picture.md): the game's struct framepic_block,
 	0 without it; read at each halo_profile_box call */
 	volatile unsigned int framepic_block;
@@ -415,6 +418,12 @@ static int pc_handler(void)
 			((volatile unsigned int *)table->pc_counts)[(phase_current - 1) * table->pc_bins + (offset >> table->pc_shift)]++;
 			table->pc_binned++;
 		}
+		else if (phase_current == 4)
+		{
+			/* stage M: its own table with 4, else the tick's, as before the split */
+			((volatile unsigned int *)table->pc_counts)[(table->pc_tables >= 4 ? 3 : 0) * table->pc_bins + (offset >> table->pc_shift)]++;
+			table->pc_binned++;
+		}
 		else
 		{
 			if (table->pc_tables >= 3)
@@ -425,7 +434,7 @@ static int pc_handler(void)
 	else if (epc >= 0x80000000u)
 	{
 		table->pc_kernel++;
-		table->pc_kernel_by_phase[phase_current & 3]++;
+		table->pc_kernel_by_phase[phase_current & (PHASES - 1)]++;
 	}
 	else
 		table->pc_outside++;
@@ -511,7 +520,7 @@ int module_start(SceSize args, void *argp)
 		system_clocks(&idle_last, &switches_last);
 	}
 	if (table->pc_wanted && table->pc_counts >= 0x08800000 && table->pc_bins && table->pc_shift < 16 &&
-		table->pc_counts + table->pc_bins * 4 * (table->pc_tables >= 3 ? 3 : 2) <= 0x0A000000)
+		table->pc_counts + table->pc_bins * 4 * (table->pc_tables >= 4 ? 4 : table->pc_tables >= 3 ? 3 : 2) <= 0x0A000000)
 	{
 		SceSysTimerId timer = sceSTimerAlloc();
 

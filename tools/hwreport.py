@@ -10,8 +10,11 @@ and profile.txt beside it when there is one) and prints:
   memory          heap and game-state peaks, the sound cache, file handles
   the bus         the hardware profiler's lines (keep word hwprofile): time
                   waiting on memory, cache misses and writebacks per million
-                  cycles
-  objects         objects_update's time per tick by object type
+                  cycles; and by phase (other, tick, drawing, frame end,
+                  and stage M, the biped pass's M loop, with keep word stagem):
+                  each one's share of the cycles and of the clock, and its
+                  time waiting on memory
+  objects        objects_update's time per tick by object type
   threads         each thread's CPU share (build 106 on)
   steps           the profile's steps, time-weighted over its windows
   trouble         lines that report a failure, counted by kind
@@ -149,6 +152,20 @@ def read_log(path, run):
             rest = re.sub(r"(uncached|cached) loads " + NUMBER + " stores", r"\1 loads \2, \1 stores", rest)
             for name, value in re.findall(r"([A-Za-z][A-Za-z /-]*?) " + NUMBER, rest):
                 pending["hw " + name.strip(" ,") + " per M cycles"] = float(value)
+            continue
+        # by phase: "hardware by phase (...):" and ", continued:" (each phase's
+        # share of the cycles, its memory wait), "..., of the clock (...):"
+        # (its share of the system cycles); phase 4 is "stage M" (stagem)
+        m = re.match(r"hardware by phase(, continued| \(share of cycles)[^:]*:(.*)", line)
+        if m:
+            for name, share, memory in re.findall(r" (other|tick|drawing|frame end|stage M) " + NUMBER + r"% \(memory " + NUMBER + "%", m.group(2)):
+                pending["hw phase %s: cycles %%" % name] = float(share)
+                pending["hw phase %s: waiting on memory %%" % name] = float(memory)
+            continue
+        m = re.match(r"hardware by phase, of the clock [^:]*:(.*)", line)
+        if m:
+            for name, share in re.findall(r" (other|tick|drawing|frame end|stage M) " + NUMBER + r"% \(halted", m.group(1)):
+                pending["hw phase %s: clock %%" % name] = float(share)
             continue
         m = re.match(r"\s*objects_update by type, ms per tick \(updates per tick\): (.*)", line)
         if m:
