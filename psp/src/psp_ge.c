@@ -20073,6 +20073,42 @@ static void drawbox_see_draw(struct transparent_draw *draw, const struct level_s
 		&draw->drawbox_pool, draw->drawbox_uv_scale, &draw->drawbox_matrix_words) > 0;
 }
 
+/* d1-rd-see step 3: the flush's level-1 draw from LEVEL's pool. The
+material's matrix words (CALLed, as LEVEL's own lists do) place the lattice
+from LEVEL's held origin, and the view takes positions from ge_eye: right
+only while the two are the same point (the origin hold and d1-pass keep
+them so). Otherwise 0, and the flush draws the scratch floats from
+draw->matrix as before, counted (on d1-lookup's base, without the hold,
+every draw: LEVEL's held origin is 0 there). The texture scale is compact_begin's
+(the draw's times the material's); sceGumUpdateMatrix first sends what gum
+holds dirty, and the model is marked dirty again after, as pspgum sends a
+matrix only at a gum draw and the GE's model is now the material's */
+static unsigned long drawbox_flush_compact = 0, drawbox_flush_unheld = 0;
+
+static int drawbox_see_flush_compact(struct transparent_draw *draw)
+{
+	float held[3];
+
+	drawbox_level_origin(held);
+	if (held[0] != ge_eye[0] || held[1] != ge_eye[1] || held[2] != ge_eye[2])
+	{
+		drawbox_flush_unheld++;
+		return 0;
+	}
+	sceGuTexScale(draw->u_scale * draw->drawbox_uv_scale[0], draw->v_scale * draw->drawbox_uv_scale[1]);
+	sceGumUpdateMatrix();
+	/* BASE and CALL, as pspgu's sceGuCallList (without its stall update),
+	as the bone sub-lists are called */
+	sceGuSendCommandi(0x10, ((unsigned int)draw->drawbox_matrix_words >> 8) & 0xF0000);
+	sceGuSendCommandi(0x0A, (unsigned int)draw->drawbox_matrix_words & 0xFFFFFF);
+	gu_draw(GU_TRIANGLES, GU_TEXTURE_16BIT | GU_VERTEX_16BIT | GU_INDEX_16BIT | GU_TRANSFORM_3D,
+		draw->index_count, draw->indices, draw->drawbox_pool);
+	sceGumMatrixMode(GU_MODEL);
+	sceGumLoadMatrix(&draw->matrix);
+	drawbox_flush_compact++;
+	return 1;
+}
+
 /* walls_wanted's drain reads such a copy on the main CPU: the ME wrote it
 (gemeon) through its own cache, written back with the list, so it's read
 through the uncached view and the main CPU's cache can't hand back an older
@@ -21209,6 +21245,12 @@ static void transparent_flush_body(void)
 			sceGumDrawArray(draw->strip ? GU_TRIANGLE_STRIP : GU_TRIANGLES,
 				GU_TEXTURE_32BITF | GU_COLOR_8888 | GU_VERTEX_32BITF | GU_TRANSFORM_3D, draw->index_count, NULL,
 				draw->vertices);
+#if defined(PSP_DRAWBOX)
+		else if (draw->level == 1 && draw->drawbox_compact && drawbox_see_flush_compact(draw))
+		{
+			/* d1-rd-see: drawn from LEVEL's pool */
+		}
+#endif
 		else if (draw->level == 1 || draw->level == 3)
 			sceGumDrawArray(GU_TRIANGLES, GU_TEXTURE_32BITF | GU_VERTEX_32BITF | GU_INDEX_16BIT | GU_TRANSFORM_3D,
 				draw->index_count, draw->indices, draw->vertices);
@@ -27691,6 +27733,10 @@ static void frame_end_show(void)
 						DRAWBOX_SEE_ANSWER_VERTICES, drawbox_see_answer_past);
 				drawbox_see_missed = drawbox_see_past = drawbox_see_no_room = 0;
 				drawbox_see_answer_wide = drawbox_see_answer_past = 0;
+				if (drawbox_flush_compact || drawbox_flush_unheld)
+					platform_log("drawbox see: %lu see-through level draws drawn from LEVEL's pool, %lu in floats (held origin not ge_eye)",
+						drawbox_flush_compact, drawbox_flush_unheld);
+				drawbox_flush_compact = drawbox_flush_unheld = 0;
 #endif
 				if (level_pretouches)
 					platform_log("GE: levelpretouch: %lu level copies built as their draws were written down, %lu without room",
