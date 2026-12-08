@@ -71,6 +71,7 @@ extern int gu_states; /* pspgu's (guInternal.h): the CPU's copy of the GE's swit
 /* pspgum's matrix state (gumInternal.h), for the model matrix after the pass's
  * CALLs; matrices as void * here, the unit takes no SDK header */
 void sceGuSetMatrix(int type, const void *matrix);
+void sceGumUpdateMatrix(void); /* the pass's first CALL: the matrices pspgum holds back */
 extern int gum_current_mode, gum_current_matrix_update, gum_matrix_update[4];
 extern void *gum_current_matrix, *gum_stack_depth[4];
 #define GU_MODEL 2 /* pspgu.h */
@@ -787,6 +788,13 @@ void drawbox_level_pass(short const *clusters, long cluster_count)
 			 * chunks unlisted) is left to it whole, never drawn twice */
 			if (!material->drawn)
 				continue;
+			/* fault 2: pspgum sends a matrix only at a draw (sceGumDrawArray's
+			 * sceGumUpdateMatrix), and the CALLs are no gum draw: the view and
+			 * projection the frame's camera set (psp_ge.c:6754, 6835) are still
+			 * held back here when nothing drew since, and the GE draws the lists
+			 * through the last ones sent. Sent once, before the first CALL */
+			if (calls == 0)
+				sceGumUpdateMatrix();
 			at = (unsigned int)(level.block + chunk->list_at);
 			sceGuSendCommandi(GE_BASE, (int)((at >> 8) & 0xf0000u));
 			sceGuSendCommandi(GE_CALL, (int)(at & 0xffffffu));
