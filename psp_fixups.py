@@ -1776,9 +1776,11 @@ def interpolation_players(tree):
     anchor = "#define MAXIMUM_INTERPOLATED_NODES 64\n"
     uses = len(re.findall(r"\bMAXIMUM_LOCAL_PLAYERS\b", text))
     # (v0.9.1a: 11, the direct camera's frames and its 'from' arrays and their
-    # bounds check added, of the same kinds)
-    if text.count(anchor) != 1 or uses != 11:
-        return check_fail("psp_fixups: render_interpolation.c: expected the nodes' define and 11 uses of MAXIMUM_LOCAL_PLAYERS, found %d" % uses)
+    # bounds check added, of the same kinds; v0.9.2c: 13, camera_cuts_pending's
+    # size and render_interpolation_camera_cut's bounds check, the same kinds:
+    # its other reads are under render_interpolation_camera's bounds check)
+    if text.count(anchor) != 1 or uses not in (11, 13):
+        return check_fail("psp_fixups: render_interpolation.c: expected the nodes' define and 11 (v0.9.1a) or 13 (v0.9.2c) uses of MAXIMUM_LOCAL_PLAYERS, found %d" % uses)
     text = re.sub(r"\bMAXIMUM_LOCAL_PLAYERS\b", "INTERPOLATION_LOCAL_PLAYERS", text)
     text = text.replace(anchor, anchor + INTERPOLATION_PLAYERS)
     open(path, "w", errors="surrogateescape").write(text)
@@ -2072,14 +2074,12 @@ GL_NEVER_CALL = ("""#else
 #endif
 		else
 """)
-GL_NEVER_WINDOW = ("""	if (!platform_window)
-	{
-		platform_log("SDL_CreateWindow failed: %s", SDL_GetError());
+# (the failure test's tail: v0.9.2c puts the floating-point window's one
+# retry, platform_float_window_refused, before the log line)
+GL_NEVER_WINDOW = ("""		platform_log("SDL_CreateWindow failed: %s", SDL_GetError());
 		return FALSE;
 	}
-""", """	if (!platform_window)
-	{
-		platform_log("SDL_CreateWindow failed: %s", SDL_GetError());
+""", """		platform_log("SDL_CreateWindow failed: %s", SDL_GetError());
 		return FALSE;
 	}
 #ifdef HALO_PSP
@@ -2099,13 +2099,28 @@ def gl_never(tree):
     reads = len(GL_READY_READ.findall(text))
     # (14 tests at the 0.9.1 test build 6eef2f3: v0.9.0d added the menus'
     # pointer's bgfx form and halo_draw_picture's, 6eef2f3 two more; v0.9.1a
-    # the menus' pointer's Vulkan form: 15)
-    if text.count(anchor) != 1 or text.count(GL_NEVER_CALL[0]) != 1 or reads != 15:
-        return check_fail("psp_fixups: d3d8_gl.c: expected the xgpu.h include, gl_initialize's one call and 15 tests of gl_ready, found %d tests" % reads)
+    # the menus' pointer's Vulkan form: 15; v0.9.2c: 22, the menus' pointer's
+    # bgfx-and-Vulkan form, display.hdr's glow and present (two), modern
+    # lighting's renderer and targets tests, hdr_read's, and the present's
+    # back buffer test (two, for #1298's, where the old one was). All read
+    # FALSE on the PSP as before: gl_initialize stays the only setter)
+    if text.count(anchor) != 1 or text.count(GL_NEVER_CALL[0]) != 1 or reads not in (15, 22):
+        return check_fail("psp_fixups: d3d8_gl.c: expected the xgpu.h include, gl_initialize's one call and 15 (v0.9.1a) or 22 (v0.9.2c) tests of gl_ready, found %d tests" % reads)
     text = GL_READY_READ.sub("DEVICE_GL_READY", text)
     text = text.replace(GL_NEVER_CALL[0], GL_NEVER_CALL[1])
     text = text.replace(anchor, anchor + GL_NEVER_DEFINE)
     open(path, "w", errors="surrogateescape").write(text)
+    changed = 2
+    # (v0.9.2c: OpenSauce maps' GL post-processing, included whole at
+    # d3d8_gl.c's end with no switch, tests it once: its ready test)
+    path = os.path.join(tree, "port/linux/src/opensauce_postprocess_gl.inl")
+    if os.path.exists(path):
+        text = open(path, errors="surrogateescape").read()
+        reads = len(GL_READY_READ.findall(text))
+        if reads != 1:
+            return check_fail("psp_fixups: opensauce_postprocess_gl.inl: expected 1 test of gl_ready, found %d" % reads)
+        open(path, "w", errors="surrogateescape").write(GL_READY_READ.sub("DEVICE_GL_READY", text))
+        changed += 1
     # and the platform layer's loader call, after the window it never gets
     path = os.path.join(tree, "port/linux/src/sdl_platform.c")
     text = open(path, errors="surrogateescape").read()
@@ -2113,7 +2128,7 @@ def gl_never(tree):
         return check_fail("psp_fixups: sdl_platform.c: expected SDL_CreateWindow's one failure test")
     text = text.replace(GL_NEVER_WINDOW[0], GL_NEVER_WINDOW[1])
     open(path, "w", errors="surrogateescape").write(text)
-    return 2
+    return changed
 
 
 def float_colours(tree):
