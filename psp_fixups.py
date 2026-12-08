@@ -12674,6 +12674,10 @@ step a word parts at. The tick is the one whose end dump the step leads to
 (psp_game_state_hash_tick's last tick + 1; no game_time_get, which a step
 during the load can't make). Build switch PSP_STEPDUMP=1 (psp_build.py) */
 long psp_stepdump_ended = -1; /* the last tick psp_game_state_hash_tick dumped */
+/* the AI pass's paths since the last line (actors.c, aime2a): 1 tick_begin
+collected the ME's job, 2 tick_begin thought inline, 4 frame_end pushed to the
+ME, 8 frame_end thought on the main CPU, 16 the push refused (thought) */
+unsigned long psp_stepdump_pass = 0;
 void psp_stepdump(const char *name)
 {
 	static long first = -2, slot = -1, tick = -1, steps = 0;
@@ -12731,10 +12735,32 @@ void psp_stepdump(const char *name)
 				hash = (hash ^ datum[w]) * 16777619UL;
 		for (k = 0; k < (int)(sizeof(named) / sizeof(named[0])); k++)
 			at += snprintf(text + at, sizeof(text) - at, " %08lx", named[k] / 4 < total ? datum[named[k] / 4] : 0UL);
-		/* the dump runs as step "name" starts, so it shows the datum after
-		the step before (named "after"); "chg": that step changed the hash */
-		platform_psp_log("stepdump: object %08lx tick %ld step %ld after %.60s: hash %08lx%s words%s",
-			(unsigned long)iterator.index, tick, steps, previous ? previous : "?", hash, hash != last_hash ? " chg" : "", text);
+		/* a unit's actor datum, hashed whole (read straight, no getter: an
+		object query bumps +0x8); "achg": that step changed it */
+		{
+			extern struct data_array *actor_data; /* actors.c */
+			static unsigned long last_actor_hash = 0;
+			long actor_index = NONE;
+			unsigned long const *actor_words;
+			unsigned long actor_hash = 0;
+
+			if ((_object_mask_unit & FLAG(object->object.type)) != 0)
+				actor_index = ((struct unit_datum *)object)->unit.actor_index;
+			if (actor_index != NONE && actor_data &&
+				(actor_words = (unsigned long const *)datum_try_and_get(actor_data, actor_index)) != NULL)
+			{
+				actor_hash = 2166136261UL;
+				for (w = 0; w < actor_data->size / 4; w++)
+					actor_hash = (actor_hash ^ actor_words[w]) * 16777619UL;
+			}
+			/* the dump runs as step "name" starts, so it shows the datum after
+			the step before (named "after"); "chg": that step changed the hash */
+			platform_psp_log("stepdump: object %08lx tick %ld step %ld after %.60s: hash %08lx%s actor %08lx %08lx%s pass %lx words%s",
+				(unsigned long)iterator.index, tick, steps, previous ? previous : "?", hash, hash != last_hash ? " chg" : "",
+				(unsigned long)actor_index, actor_hash, actor_hash != last_actor_hash ? " achg" : "", psp_stepdump_pass, text);
+			last_actor_hash = actor_hash;
+			psp_stepdump_pass = 0;
+		}
 		last_hash = hash;
 		break;
 	}
@@ -43802,6 +43828,15 @@ void psp_aime_late_check(
 		psp_aime_handback(PSP_AIME_STOP_LATE);
 }
 
+/* PSP_STEPDUMP builds only (m-onetick): the pass's path, for stepdump's line
+(objects.c) */
+#ifdef PSP_STEPDUMP
+extern unsigned long psp_stepdump_pass;
+#define PSP_STEPDUMP_PASS(bit) (psp_stepdump_pass |= (bit))
+#else
+#define PSP_STEPDUMP_PASS(bit) ((void)0)
+#endif
+
 /* game_time.c, before game_frame: the frame's last pass to the ME */
 void psp_aime2a_frame_end(
 	void)
@@ -43820,6 +43855,7 @@ void psp_aime2a_frame_end(
 	if (!psp_aime2a_active())
 	{
 		/* aimefpu: the job's pass, here on the main CPU */
+		PSP_STEPDUMP_PASS(8);
 		psp_aime2a_alike = TRUE;
 		psp_aime_think();
 		psp_aime2a_alike = FALSE;
@@ -43843,9 +43879,11 @@ void psp_aime2a_frame_end(
 		psp_aime2a_stats.pushed--;
 		psp_aime2a_out = FALSE;
 		psp_aime2a_stats.refused++;
+		PSP_STEPDUMP_PASS(16);
 		psp_aime_think();
 		return;
 	}
+	PSP_STEPDUMP_PASS(4);
 }
 
 /* game.c, at game_tick's start: the job collected before anything writes
@@ -43868,6 +43906,7 @@ void psp_aime2a_tick_begin(
 		int done;
 
 		psp_aime2a_out = FALSE;
+		PSP_STEPDUMP_PASS(1);
 		if (!psp_me_submitted_done(ME_SLOT_AI))
 		{
 			psp_aime2a_stats.late++;
@@ -43973,6 +44012,7 @@ void psp_aime2a_tick_begin(
 		if (psp_aime_update_allowed())
 		{
 			psp_aime2a_stats.inline_passes++;
+			PSP_STEPDUMP_PASS(2);
 			psp_aime_think();
 		}
 	}
