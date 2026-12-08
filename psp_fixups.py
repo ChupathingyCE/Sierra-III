@@ -13139,6 +13139,37 @@ FIXES_CHUPA["source/interface/terminal.c#render2"] = [
 		{
 			struct output_line_datum *line;"""),
 ]
+# v0.9.x's drop-down console added three statics the tock (2e5eac00) has none
+# of: the scrollback (2048 lines of 284 B, 581,632 B of .bss), the Tab
+# candidates (256 x 64 B, 16,390 B of .data) and Ctrl+Shift+C's copy buffer
+# (64 KB of .bss). The PSP has no keyboard to open, type in or copy from it, and
+# the 663 KB came out of the heap (up-b3 round 8: 3728 vs 5556 KB; lead 12:1x
+# cut (1)). Each keeps one entry, the least C allows: every index wraps by
+# TERMINAL_SCROLLBACK_LINES or is clamped by TERMINAL_COMPLETION_MAXIMUM, and
+# the copy is bounded by sizeof(text), so no other line changes
+FIXES_CHUPA["source/interface/terminal.c#pspheap"] = [
+("""	TERMINAL_SCROLLBACK_LINES = 2048,
+""", """#ifdef HALO_PSP
+	TERMINAL_SCROLLBACK_LINES = 1,
+#else
+	TERMINAL_SCROLLBACK_LINES = 2048,
+#endif
+"""),
+("""	TERMINAL_COMPLETION_MAXIMUM = 256,
+""", """#ifdef HALO_PSP
+	TERMINAL_COMPLETION_MAXIMUM = 1,
+#else
+	TERMINAL_COMPLETION_MAXIMUM = 256,
+#endif
+"""),
+("""	static char text[64 * 1024];
+""", """#ifdef HALO_PSP
+	static char text[TERMINAL_PRINTF_MAXIMUM_LINE_LENGTH + 2];
+#else
+	static char text[64 * 1024];
+#endif
+"""),
+]
 # The main menu's music faded and started over every 75 s (B2): the attract
 # mode's countdown stops the music before its movie, the PSP has no attract
 # movie to play, so the countdown restarts and the music starts again from
