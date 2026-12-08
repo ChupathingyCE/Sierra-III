@@ -724,6 +724,29 @@ def macro_stubs(names):
                     found.setdefault(m.group(1), os.path.relpath(path, TREE))
     return found
 
+def data_stubs(names):
+    """the names among these that the mirror declares extern as an object, not
+    a function (a type, then the name, then ; [ or =; or a pointer to a
+    function, (*name)): name to file. The link's stub is code, so a read of
+    the object reads the stub's instructions as data (up-stubs, 2026-12-08:
+    tag_schema_xbox_layout, port/linux/game/tag_schema.h, stubbed so while
+    forge_ai_tags.c read it and tag_schema_groups.c wasn't built)"""
+    found = {}
+    if not names:
+        return found
+    alternatives = "|".join(re.escape(n) for n in sorted(names))
+    pattern = re.compile(r"^[ \t]*extern\s+(?:[A-Za-z_]\w*[\s*]+)+?(?:(%s)\s*(?:\[[^\]\n]*\]\s*)*[;=\[]|"
+                         r"\(\s*\*\s*(%s)\s*\)\s*\()" % (alternatives, alternatives), re.M)
+    for top in ("source", "port"):
+        for root, _, files in os.walk(os.path.join(TREE, top)):
+            for f in files:
+                if not f.endswith((".c", ".h")):
+                    continue
+                path = os.path.join(root, f)
+                for m in pattern.finditer(open(path, errors="replace").read()):
+                    found.setdefault(m.group(1) or m.group(2), os.path.relpath(path, TREE))
+    return found
+
 def port_definitions(names):
     """the names among these that a psp/src unit defines at file scope (a
     function's body or a variable, not a prototype or an extern): name to file"""
@@ -1750,6 +1773,12 @@ def main():
     if floats:
         sys.exit("not linking: stubbed, though they return a floating-point value (a stub answers garbage in $f0); "
                  "answer them in psp/src: " + ", ".join("%s (%s)" % (n, f) for n, f in sorted(floats.items())[:20]))
+    # an object stubbed as a function: its readers read the stub's code as data
+    data = data_stubs(stubs)
+    if data:
+        sys.exit("not linking: stubbed, though the tree declares them extern as objects, not functions (a stub is "
+                 "code, read as data); build the unit that defines them, or leave their readers out with it: "
+                 + ", ".join("%s (%s)" % (n, f) for n, f in sorted(data.items())[:20]))
     open(os.path.join(OUT, "stubbed_symbols.txt"), "w").write("\n".join(sorted(stubs)) + "\n")
     # size the heap: from the program's end up to the game state
     size = subprocess.run(["psp-size", os.path.join(OUT, "halo.elf")], capture_output=True, text=True).stdout.splitlines()[1].split()
