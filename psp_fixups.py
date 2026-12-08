@@ -1415,7 +1415,8 @@ port/linux/game/stubbs_mode.c) */
 "source/cache/cache_files.c": [
 ("""		if (cache_file_header_verify(&cache_file_globals.header, scenario_name, TRUE))
 		{
-			csmemset(tag_cache_base_address, 0xCD, 0x01600000);""",
+			/* port: (as much as the map's build's tag cache is) */
+			csmemset(tag_cache_base_address, 0xCD, cache_file_tag_cache_size());""",
  """		if (cache_file_header_verify(&cache_file_globals.header, scenario_name, TRUE))
 		{
 #ifdef HALO_PSP
@@ -1423,7 +1424,8 @@ port/linux/game/stubbs_mode.c) */
 				scenario_name, (long)cache_file_globals.header.tag_data_size,
 				(unsigned long)cache_file_globals.header.tag_data_offset, tag_cache_base_address);
 #endif
-			csmemset(tag_cache_base_address, 0xCD, 0x01600000);"""),
+			/* port: (as much as the map's build's tag cache is) */
+			csmemset(tag_cache_base_address, 0xCD, cache_file_tag_cache_size());"""),
 ("""			cache_file_globals.tag_header = tag_cache_base_address;
 			match_vassert(""",
  """			cache_file_globals.tag_header = tag_cache_base_address;
@@ -1454,14 +1456,17 @@ port/linux/game/stubbs_mode.c) */
 			}
 #endif
 			match_vassert("""),
-("XPhysicalProtect((void *)0x803A6000, 0x01600000, PAGE_READWRITE);",
+# (v0.9.2c: upstream's TAG_CACHE_MAXIMUM_SIZE and cache_file_tag_cache_size()
+# are 0x1648000 for the Japanese build's maps, past the PSP's window: the PSP
+# keeps its own window's size, as before)
+("XPhysicalProtect((void *)0x803A6000, TAG_CACHE_MAXIMUM_SIZE, PAGE_READWRITE);",
  "XPhysicalProtect(physical_memory_get_tag_cache_base_address(), PSP_TAG_CACHE_SIZE, PAGE_READWRITE);"),
-("XPhysicalProtect((void *)0x803A6000, 0x01600000, PAGE_READONLY);",
+("XPhysicalProtect((void *)0x803A6000, TAG_CACHE_MAXIMUM_SIZE, PAGE_READONLY);",
  "XPhysicalProtect(physical_memory_get_tag_cache_base_address(), PSP_TAG_CACHE_SIZE, PAGE_READONLY);"),
-("csmemset(tag_cache_base_address, 0xCD, 0x01600000);",
+("csmemset(tag_cache_base_address, 0xCD, cache_file_tag_cache_size());",
  "csmemset(tag_cache_base_address, 0xCD, PSP_TAG_CACHE_SIZE);"),
-("		0x01600000 - cache_file_globals.header.tag_data_size);",
- "		PSP_TAG_CACHE_SIZE - cache_file_globals.header.tag_data_size);"),
+("		cache_file_tag_cache_size() - cache_file_globals.header.tag_data_size - CACHE_FILES_RESERVED_AFTER_TAGS);",
+ "		PSP_TAG_CACHE_SIZE - cache_file_globals.header.tag_data_size - CACHE_FILES_RESERVED_AFTER_TAGS);"),
 ],
 "source/cache/xbox_texture_cache.c": [
 # the guard kept free at both ends while map copying borrows the cache; the
@@ -8332,8 +8337,7 @@ FIXES_36["source/cache/cache_files.c#tagloaded"] = [
 ("""	long absolute_index;
 	long result = NONE;
 
-	if (cache_file_globals.tags_loaded)
-	{""",
+""",
   """	long absolute_index;
 	long result = NONE;
 
@@ -8344,8 +8348,7 @@ FIXES_36["source/cache/cache_files.c#tagloaded"] = [
 		psp_tag_loaded_calls++;
 	}
 #endif
-	if (cache_file_globals.tags_loaded)
-	{"""),
+"""),
 ]
 
 FIXES_36["source/main/main.c#throttle"] = [
@@ -10658,7 +10661,10 @@ FIXES_106["source/physics/collision_usage.c"] = [
 # returned at once; anything else goes to the original, unchanged, for its
 # asserts
 FIXES_106["source/cache/cache_files.c#fast"] = [
-("""void *tag_get(
+("""#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+void *(tag_get)(
 	long group_tag,
 	long tag_index)
 {
@@ -10693,7 +10699,10 @@ void *tag_get(
 
 static void * __attribute__((noinline)) psp_tag_get_checked(
 #else
-void *tag_get(
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+void *(tag_get)(
 #endif
 	long group_tag,
 	long tag_index)
@@ -11487,23 +11496,23 @@ FIXES_107["source/cache/cache_files.c#bspfill"] = [
 #ifdef HALO_CUSTOM_EDITION
 	/* port: (not a Custom Edition map's: its tags are in a tag cache of their
 	own, and may be more than the Xbox's holds) */
-	if (!cache_file_is_ce)
+	if (!map_kind_is(MAP_KIND_HALO_PC))
 #endif
 	csmemset(
-		tag_cache_base_address + cache_file_globals.header.tag_data_size,
+		tag_cache_base_address + cache_file_globals.header.tag_data_size + CACHE_FILES_RESERVED_AFTER_TAGS,
 		0xCD,
-		PSP_TAG_CACHE_SIZE - cache_file_globals.header.tag_data_size);""",
+		PSP_TAG_CACHE_SIZE - cache_file_globals.header.tag_data_size - CACHE_FILES_RESERVED_AFTER_TAGS);""",
   """	tag_cache_base_address = physical_memory_get_tag_cache_base_address();
 #ifndef HALO_PSP
 #ifdef HALO_CUSTOM_EDITION
 	/* port: (not a Custom Edition map's: its tags are in a tag cache of their
 	own, and may be more than the Xbox's holds) */
-	if (!cache_file_is_ce)
+	if (!map_kind_is(MAP_KIND_HALO_PC))
 #endif
 	csmemset(
-		tag_cache_base_address + cache_file_globals.header.tag_data_size,
+		tag_cache_base_address + cache_file_globals.header.tag_data_size + CACHE_FILES_RESERVED_AFTER_TAGS,
 		0xCD,
-		PSP_TAG_CACHE_SIZE - cache_file_globals.header.tag_data_size);
+		PSP_TAG_CACHE_SIZE - cache_file_globals.header.tag_data_size - CACHE_FILES_RESERVED_AFTER_TAGS);
 #else
 	(void)tag_cache_base_address;
 #endif"""),
@@ -38687,9 +38696,13 @@ static void psp_tagsnap_check(void)
 #endif
 #endif"""),
 ("""	cache_file_globals.tags_loaded = FALSE;
+	tag_get_empty_references_map++;
+	CACHE_FILE_TAG_COUNT_FOLLOW(FALSE);
 	global_tag_instances = NULL;
 """,
  """	cache_file_globals.tags_loaded = FALSE;
+	tag_get_empty_references_map++;
+	CACHE_FILE_TAG_COUNT_FOLLOW(FALSE);
 	global_tag_instances = NULL;
 #ifdef HALO_PSP
 	psp_tagsnap_refresh();
@@ -38713,10 +38726,10 @@ static void psp_tagsnap_check(void)
 			psp_tagsnap_refresh();
 #endif
 """),
-("""			global_tag_instances = xbox_pointer(ce_header->tag_instances);
+("""				ce_header->checksum);
 			cache_file_globals.tags_loaded = TRUE;
 """,
- """			global_tag_instances = xbox_pointer(ce_header->tag_instances);
+ """				ce_header->checksum);
 			cache_file_globals.tags_loaded = TRUE;
 #ifdef HALO_PSP
 			psp_tagsnap_refresh();
