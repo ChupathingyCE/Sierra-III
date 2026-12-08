@@ -2961,7 +2961,17 @@ int psp_me_start(void)
 	mixer then stays on the main CPU (psp_dsound.c) */
 	if (me_state || (psp_keep("nomeaudio") && !psp_keep("meslant") && !psp_keep("meringtest") && !psp_keep("meraysperc") &&
 		psp_keep("nomepoints")))
+	{
+		static int told = 0;
+
+		/* upb3-d5's no-ME side proves itself by this line */
+		if (!me_state && !told)
+		{
+			told = 1;
+			platform_log("me: not started (nomeaudio, nomepoints): no Media Engine job this run");
+		}
 		return me_state > 0;
+	}
 	/* no cached copy of them anywhere on this CPU; then the words that
 	matter (they are in zeroed memory already) */
 	sceKernelDcacheWritebackInvalidateRange(&control_storage, sizeof(control_storage));

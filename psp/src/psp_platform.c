@@ -944,9 +944,11 @@ unsigned long psp_object_sample(void)
 		/* texlinecheck's tick word and heapwalk's walk (psp_tex.c, psp_libc.c) */
 		extern void psp_texline_tick(void);
 		extern void psp_heap_walk(const char *where);
+		extern void psp_memguard_check(const char *where);
 
 		psp_texline_tick();
 		psp_heap_walk("a tick");
+		psp_memguard_check("a tick"); /* upb3-d5's guardw (psp_memory.c): no guards, no work */
 	}
 	if (every_tick < 0)
 		every_tick = psp_keep("objecttimeall") != 0;
@@ -3215,6 +3217,57 @@ static void stack_report(void)
 	platform_log("stacks (KB used deepest/size):%s total %lu KB reserved, %lu KB ever used", line, total / 1024, used_total / 1024);
 }
 
+/* up-b3 round 5 (upb3-d5), "stackstamp" (H3), log only: each of our threads'
+stack, where it lies and how deep it has been, on each heartbeat, a thread
+logged when first seen and each time its deepest grows by 256 bytes or more;
+flagged LOW under 256 bytes from the bottom, and where the stack lies in the
+tag window (0x09600000-0x09F00000) */
+static void stack_stamp(int beat)
+{
+	static struct { SceUID id; unsigned int deepest; } seen[48];
+	static int seen_count = 0;
+	SceUID ids[64];
+	int count = 0, k, s;
+
+	if (sceKernelGetThreadmanIdList(SCE_KERNEL_TMID_Thread, ids, 64, &count) < 0)
+		return;
+	for (k = 0; k < count && k < 64; k++)
+	{
+		SceKernelThreadInfo info;
+		const unsigned int *word;
+		unsigned int words, w, used, start;
+
+		memset(&info, 0, sizeof(info));
+		info.size = sizeof(info);
+		if (sceKernelReferThreadStatus(ids[k], &info) < 0 || !info.stack || info.stackSize <= 0)
+			continue;
+		start = (unsigned int)info.stack;
+		/* our own threads only, as stack_report (b96: kernel stacks fault) */
+		if (!(info.attr & PSP_THREAD_ATTR_USER) || start < 0x08800000u || start + (unsigned int)info.stackSize > 0x0A000000u)
+			continue;
+		word = (const unsigned int *)info.stack;
+		words = (unsigned int)info.stackSize / 4;
+		for (w = 4; w < words && word[w] == 0xFFFFFFFFu; w++)
+			;
+		used = (words - w) * 4;
+		for (s = 0; s < seen_count && seen[s].id != ids[k]; s++)
+			;
+		if (s < seen_count && used < seen[s].deepest + 256)
+			continue;
+		if (s == seen_count && seen_count < 48)
+		{
+			seen[s].id = ids[k];
+			seen_count++;
+		}
+		if (s < 48)
+			seen[s].deepest = used;
+		platform_log("stackstamp: beat %d: %.31s 0x%08x-0x%08x, deepest %u of %d bytes, priority 0x%x%s%s", beat, info.name,
+			start, start + (unsigned int)info.stackSize, used, info.stackSize, info.currentPriority,
+			(int)used > info.stackSize - 256 ? " LOW" : "",
+			start < 0x09F00000u && start + (unsigned int)info.stackSize > 0x09600000u ? " IN THE TAG WINDOW" : "");
+	}
+}
+
 static void bus_probe(const char *when); /* build 105, below */
 
 
@@ -4598,6 +4651,24 @@ static int heartbeat_thread(SceSize args, void *argp)
 		psp_heartbeat_spans++;
 		psp_heartbeat_busy = 1;
 		heartbeat_beats = beat;
+		/* upb3-d5's stackstamp and guardw on each beat, loading too (above,
+		psp_memory.c, psp_libc.c's heapwalk) */
+		{
+			static int stackstamp_on = -1;
+			extern int psp_guardw_on(void);
+			extern void psp_memguard_check(const char *where);
+			extern void psp_heap_walk(const char *where);
+
+			if (stackstamp_on < 0 && psp_keep_loaded())
+				stackstamp_on = psp_keep("stackstamp") != 0;
+			if (stackstamp_on > 0)
+				stack_stamp(beat);
+			if (psp_guardw_on())
+			{
+				psp_memguard_check("a heartbeat");
+				psp_heap_walk("a heartbeat");
+			}
+		}
 		now = sceKernelGetSystemTimeWide();
 		seconds = (now - last_time) / 1e6;
 		ticks = psp_game_time_peek();

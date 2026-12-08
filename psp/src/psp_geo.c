@@ -1550,6 +1550,13 @@ void psp_geo_map_opened(const char *name, unsigned int map_crc, const void *firs
 	void *arena;
 	int outside = first_vertex_descriptor && ((const unsigned int *)first_vertex_descriptor)[1] >= EXTERNAL_BASE;
 
+	/* upb3-d5's "memstamp": the tag window and the memory map, at each tag
+	load (psp_memory.c; nothing without the word) */
+	{
+		extern void psp_memstamp_map(unsigned long tag_data_end, unsigned long window_end);
+
+		psp_memstamp_map(tag_data_end, window_end);
+	}
 	/* the load trace, from here to two seconds of play (psp_trace.c) */
 	{
 		extern void psp_trace_start(const char *why);
