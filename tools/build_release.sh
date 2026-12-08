@@ -42,7 +42,11 @@ export PATH="$PSPDEV/bin:$PATH"
 mkdir -p "$CACHE"
 
 # the pins: only the names this script uses are taken from the file
-eval "$(cd "$SRC" && set -a && . upstream/pins.env && set +a && env | grep -E '^(ENGINE|MECORE)_')"
+eval "$(cd "$SRC" && set -a && . upstream/pins.env && set +a && env | grep -E '^(ENGINE|MECORE)_' | grep -v '^ENGINE_CHUPA_CONFIGURE=')"
+# chupa's configure flags, a list with spaces the eval above can't carry: read whole.
+# Unset or empty is --no-game-browser, as every ref before the key builds (up-c0).
+ENGINE_CHUPA_CONFIGURE=$(cd "$SRC" && . upstream/pins.env && printf '%s' "${ENGINE_CHUPA_CONFIGURE:-}")
+ENGINE_CHUPA_CONFIGURE=${ENGINE_CHUPA_CONFIGURE:---no-game-browser}
 
 log() { echo "build: $*" | tee -a "$OUT/build.log"; }
 : > "$OUT/build.log"
@@ -84,12 +88,19 @@ unlock_entry
 # --- the engine, checked out and configured once per pin ---------------------
 url=$ENGINE_CHUPA_URL; commit=$ENGINE_CHUPA_COMMIT
 ENGINE_DIR=$CACHE/engine-chupa-$commit
+# flags other than the default name their own entry, so an engine configured
+# --without-bgfx never shares a cache with one configured with bgfx (up-c0);
+# the default keeps today's name, so existing entries and older refs are unchanged
+read -ra cfg <<< "$ENGINE_CHUPA_CONFIGURE"
+if [[ ${cfg[*]} != --no-game-browser ]]; then
+    ENGINE_DIR=$ENGINE_DIR-cfg$(printf '%s' "${cfg[*]}" | tr -c 'A-Za-z0-9-' '_')
+fi
 lock_entry "$ENGINE_DIR"
 if [[ ! -f $ENGINE_DIR/build/linux/halo_msvc_semantics.h ]]; then
     log "engine $commit: checking out into $ENGINE_DIR"
     rm -rf "$ENGINE_DIR.part"
     fetch_at "$url" "$commit" "$ENGINE_DIR.part"
-    (cd "$ENGINE_DIR.part" && python3 configure.py --no-game-browser >> "$OUT/build.log" 2>&1 \
+    (cd "$ENGINE_DIR.part" && python3 configure.py "${cfg[@]}" >> "$OUT/build.log" 2>&1 \
         && ninja build/linux/halo_msvc_semantics.h build/linux/platform_msvc_semantics.h >> "$OUT/build.log" 2>&1)
     rm -rf "$ENGINE_DIR"; mv "$ENGINE_DIR.part" "$ENGINE_DIR"
 fi
