@@ -42527,6 +42527,45 @@ FIXES_AIME1B = {}
 # are queued, the rest hand the actor back
 PSP_AIME1B_WRITERS = ["unit_speak", "unit_scream", "unit_try_and_exit_seat", "unit_enter_seat", "unit_start_user_animation", "unit_start_animation_impulse", "unit_start_running_blindly", "unit_melee_attack_begin", "unit_leap_begin", "unit_detach_from_parent", "unit_add_weapon_to_inventory", "unit_add_grenade_type_to_inventory", "unit_set_actively_controlled", "unit_exit_seat_end", "object_new", "object_delete", "object_activate", "object_deactivate", "object_set_automatic_deactivation", "weapon_set_total_rounds", "game_allegiance_provoke", "game_allegiance_incident", "hs_wake_by_name", "biped_accelerate"]
 FIXES_AIME1B["source/ai/actors.c#aime1b"] = [
+# m-onetick step 7: a stop after the actor's actor_get_timeslice keeps the
+# round, in the pass's order (onetick4-step6, 47964898911: actors 20-16 took the
+# slot on the ME, a stop gave it back, and each lost its turn to the actor after)
+("""static boolean actor_get_timeslice(
+	long actor_index)
+{
+	struct actor_datum *actor = actor_get(actor_index);
+	boolean result = FALSE;
+	boolean jumping = FALSE;
+""",
+ """#ifdef HALO_PSP
+static void psp_aime_slot_taken(long actor_index);
+static boolean psp_aime_slot_kept(long actor_index);
+#endif
+
+static boolean actor_get_timeslice(
+	long actor_index)
+{
+	struct actor_datum *actor = actor_get(actor_index);
+	boolean result = FALSE;
+	boolean jumping = FALSE;
+
+#ifdef HALO_PSP
+	/* FIXES_AIME1B: a stop kept this tick's round (psp_aime_restore) */
+	if (psp_aime_slot_kept(actor_index))
+		return actor->meta.timeslice;
+#endif
+"""),
+("""	actor->meta.timeslice = result;
+
+	return result;
+""",
+ """	actor->meta.timeslice = result;
+#ifdef HALO_PSP
+	psp_aime_slot_taken(actor_index);
+#endif
+
+	return result;
+"""),
 ("""static void psp_aime_mark(
 	long actor_index)
 {
@@ -42588,6 +42627,10 @@ static struct psp_aime_copy
 	short prop_count, log_count, queue_mark;
 	boolean time_given, marker;
 	short highest_timer, collision_user_depth;
+	/* the timeslice's round as the actor's own actor_get_timeslice left it
+	(slot_done: it ran in this thinking): a stop after it keeps it */
+	boolean slot_done, slot_timeslice, slot_time_given;
+	short slot_timer, slot_highest;
 	unsigned long seed;
 	long prop_index[PSP_AIME_PROPS_MOST];
 	long log_index[PSP_AIME_PROP_LOG_MOST];
@@ -42950,6 +42993,37 @@ static void psp_aime_check_after(
 		psp_aime1b_stats.other_prop_stops++;
 }
 
+/* m-onetick step 7 (actor_get_timeslice): the round as the actor's own call
+left it, kept by a stop after it (psp_aime_restore) */
+static void psp_aime_slot_taken(
+	long actor_index)
+{
+	struct psp_aime_copy *copy = psp_aime_copy;
+	struct actor_datum *actor;
+
+	if (!psp_aime_arm || actor_index != psp_aime_current || !copy)
+		return;
+	actor = actor_get(actor_index);
+	copy->slot_done = TRUE;
+	copy->slot_timer = actor->meta.service_timer;
+	copy->slot_timeslice = actor->meta.timeslice;
+	copy->slot_time_given = ai_globals->time_given_this_frame;
+	copy->slot_highest = ai_globals->current_highest_service_timer;
+}
+
+/* TRUE when a stop kept this tick's round for the actor: the tick's thinking
+doesn't call actor_get_timeslice again */
+static boolean psp_aime_slot_kept(
+	long actor_index)
+{
+	short absolute_index = DATUM_INDEX_TO_ABSOLUTE_INDEX(actor_index);
+
+	return !psp_aime_think_only && psp_aime_pass_time != NONE && psp_aime_pass_time == game_time_get() &&
+		absolute_index >= 0 && absolute_index < MAXIMUM_ACTORS &&
+		psp_aime_slot_pass[absolute_index] == (psp_aime_pass | 0x80000000UL) &&
+		psp_aime_slot_identifier[absolute_index] == actor_get(actor_index)->identifier;
+}
+
 static void psp_aime_save(
 	long actor_index)
 {
@@ -42960,6 +43034,7 @@ static void psp_aime_save(
 
 	psp_aime_current = actor_index;
 	psp_aime_stopped = FALSE;
+	copy->slot_done = FALSE;
 	csmemcpy(&copy->actor, actor, sizeof(copy->actor));
 	csmemcpy(&copy->prop_header, prop_data, sizeof(struct data_array));
 	csmemcpy(&copy->swarm_header, swarm_data, sizeof(struct data_array));
@@ -43035,8 +43110,31 @@ static void psp_aime_restore(
 		psp_aime1b_stats.swarm_pool++;
 	else if (copy->swarm_index != NONE)
 		csmemcpy(psp_aime_datum_address(swarm_data, copy->swarm_index), &copy->swarm, sizeof(copy->swarm));
-	ai_globals->time_given_this_frame = copy->time_given;
-	ai_globals->current_highest_service_timer = copy->highest_timer;
+	if (copy->slot_done)
+	{
+		/* m-onetick step 7: the round stays as the actor's own call left it,
+		in the pass's order, and the tick's thinking doesn't call it again
+		(psp_aime_slot_kept), as onetick4-step6 (47964898911) had actors 20-16
+		take the slot on the ME, a stop (owed_node_block) give it back, and
+		each lose its turn to the actor after */
+		struct actor_datum *slot_actor = actor_get(psp_aime_current);
+		short absolute_index = DATUM_INDEX_TO_ABSOLUTE_INDEX(psp_aime_current);
+
+		slot_actor->meta.service_timer = copy->slot_timer;
+		slot_actor->meta.timeslice = copy->slot_timeslice;
+		ai_globals->time_given_this_frame = copy->slot_time_given;
+		ai_globals->current_highest_service_timer = copy->slot_highest;
+		if (absolute_index >= 0 && absolute_index < MAXIMUM_ACTORS)
+		{
+			psp_aime_slot_pass[absolute_index] = psp_aime_pass | 0x80000000UL;
+			psp_aime_slot_identifier[absolute_index] = slot_actor->identifier;
+		}
+	}
+	else
+	{
+		ai_globals->time_given_this_frame = copy->time_given;
+		ai_globals->current_highest_service_timer = copy->highest_timer;
+	}
 	*psp_object_marker_flag() = copy->marker;
 	psp_aime_seed = copy->seed;
 	psp_aime1b_stats.queue_dropped += psp_aime_queue_count - copy->queue_mark;
@@ -43052,12 +43150,15 @@ static void psp_aime_restore(
 		void psp_stepdump_think(int step, long tag); /* objects.c (m-onetick step 4) */
 
 		void psp_stepdump_slice(int step, long tag); /* objects.c (m-onetick step 6) */
-		long psp_ht = copy->highest_timer < 0 ? 0 : copy->highest_timer > 127 ? 127 : copy->highest_timer;
+		long psp_ht = ai_globals->current_highest_service_timer;
 
 		psp_stepdump_think(102, psp_aime_stop_which);
-		/* step 6: any actor put back, and the slot's words with it */
+		/* step 6: any actor put back, and the slot's words as they now
+		stand (step 7: 0x20000 the round kept) */
+		psp_ht = psp_ht < 0 ? 0 : psp_ht > 127 ? 127 : psp_ht;
 		psp_stepdump_slice(21, (DATUM_INDEX_TO_ABSOLUTE_INDEX(psp_aime_current) & 0x3FF) |
-			((psp_aime_stop_which & 0x3F) << 10) | (copy->time_given ? 0x10000 : 0) | (psp_ht << 24));
+			((psp_aime_stop_which & 0x3F) << 10) | (ai_globals->time_given_this_frame ? 0x10000 : 0) |
+			(copy->slot_done ? 0x20000 : 0) | (psp_ht << 24));
 	}
 #endif
 }
