@@ -7103,11 +7103,7 @@ static short portal_hull_from_portal(
 
 # build 32: a vehicle's update, split (psp_platform.c's object report)
 FIXES_31["source/objects/objects.c#vehicles"] = [
-# v0.9.2c: upstream's `if (perf_driver != NONE) HALO_PERF_END(perf_driver);`
-# loses its body to PERF_STRIP, so its if is taken here too (left, it would
-# guard the damage update)
 ("""		object_type_update(object_index);
-		if (perf_driver != NONE)
 		if (object_definition->object.collision_model.index!=NONE)
 		{
 			object_damage_update(object_index);
@@ -59114,10 +59110,42 @@ CARRY_MULTIPLAYER = os.environ.get("PSP_MULTIPLAYER", "") != "1"
 # defines HALO_PERF_LOG (nor HALO_CONSOLE_GL_LAYER, which turns it on), so
 # each is ((void)0): in the files named here those statement lines, and the
 # include that serves them, are taken out before the anchors are matched,
-# which leaves the update loop's text as the PSP's fixups know it
-# (none of them is the lone body of an if or a loop: checked at 6eef2f3)
+# which leaves the update loop's text as the PSP's fixups know it.
+# v0.9.2c makes some of them the lone body of an if (objects.c's
+# `if (perf_driver != NONE)` before HALO_PERF_END): left, that if would take
+# the next statement as its body, which the PSP (perf_driver NONE) would
+# skip, so such an if line goes with its body; a perf line that is the lone
+# body of anything else (an else, a loop, a split condition) stops the fixups
 PERF_STRIP = ("source/objects/objects.c", "source/game/game.c", "source/physics/physics.c")
 PERF_LINE = re.compile(r'^[ \t]*(HALO_PERF_(BEGIN|END|COUNT)\([^;\n]*\);|#include "halo_perf_log\.h"[^\n]*)\n', re.M)
+PERF_LONE_IF = re.compile(r'^[ \t]*(else[ \t]+)?if[ \t]*\(.*\)[ \t]*$')
+
+
+def perf_strip(rel, text):
+    """Take out the perf lines, and an if whose lone body is one; returns the text and the ifs dropped."""
+    lines = text.splitlines(True)
+    drop = set()
+    for i, line in enumerate(lines):
+        if not PERF_LINE.match(line if line.endswith("\n") else line + "\n"):
+            continue
+        p = i - 1
+        while p >= 0 and (not lines[p].strip() or p in drop):
+            p -= 1
+        head = lines[p].strip() if p >= 0 else ""
+        if head.startswith("#") or not (head.endswith(")") or head in ("else", "do")):
+            drop.add(i)
+            continue
+        n = i + 1
+        while n < len(lines) and not lines[n].strip():
+            n += 1
+        after = lines[n].strip() if n < len(lines) else ""
+        if (PERF_LONE_IF.match(lines[p]) and not head.startswith("else")
+                and head.count("(") == head.count(")") and not after.startswith("else")):
+            drop.update((p, i))
+            continue
+        sys.exit("psp_fixups: %s:%d: a perf line is the lone body of '%s', which PERF_STRIP can't take out "
+                 "with it:\n%s" % (rel, i + 1, head, line))
+    return "".join(l for k, l in enumerate(lines) if k not in drop), sum(1 for k in drop if PERF_LONE_IF.match(lines[k]))
 carried = []
 dead_anchors = []
 failures = []
@@ -59127,7 +59155,9 @@ for rel, changes in FIXES.items():
     if "psp_fixups.py" in text:
         continue
     if rel in PERF_STRIP:
-        text = PERF_LINE.sub("", text)
+        text, perf_ifs = perf_strip(rel, text)
+        if CHECK_ONLY:
+            print("psp_fixups: %s: PERF_STRIP took %d lone if(s) with their perf line" % (rel, perf_ifs))
     applied = 0
     for change in changes:
         applied += 1
