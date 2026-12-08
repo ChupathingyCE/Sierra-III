@@ -24309,8 +24309,8 @@ static struct level_stream *drawbox_shadow_stream(const void *vertices, const un
 	unsigned int lowest, highest;
 	int pooled;
 
-	drawbox_shadow_calls++;
 	drawbox_shadow_line();
+	drawbox_shadow_calls++;
 	if (!material)
 	{
 		drawbox_shadow_missed++;
