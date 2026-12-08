@@ -64,6 +64,12 @@ unsigned int psp_geo_level_stride(void);
 int psp_tex_slot_words(unsigned int key, unsigned int *w, unsigned int *address, int *has_alpha);
 unsigned int psp_ge_fog_color_now(void);
 extern int gu_states; /* pspgu's (guInternal.h): the CPU's copy of the GE's switches */
+/* pspgum's matrix state (gumInternal.h), for the model matrix after the pass's
+ * CALLs; matrices as void * here, the unit takes no SDK header */
+void sceGuSetMatrix(int type, const void *matrix);
+extern int gum_current_mode, gum_current_matrix_update, gum_matrix_update[4];
+extern void *gum_current_matrix, *gum_stack_depth[4];
+#define GU_MODEL 2 /* pspgu.h */
 
 struct bitmap_data;
 struct bitmap_data *bitmap_group_try_and_get_bitmap(long bitmap_group_index, short bitmap_index);
@@ -500,8 +506,9 @@ void drawbox_level_free(void)
  * step 2b its lightmap pass switched to match its lightmap slot
  * (lightmap_switch_set); step 2c the fog slot to the frame's fog colour
  * before the CALLs and the switches the lists leave off sent back to
- * gu_states' after them. Not yet set here (later steps of d1-pass): the
- * frame's per-frame passes, the model matrix after the CALLs; a
+ * gu_states' after them; step 2d pspgum's model matrix sent back after
+ * them (pass_model_restore). Not yet set here (later steps of d1-pass): the
+ * frame's per-frame passes; a
  * cluster index outside LEVEL's table is skipped and counted */
 static struct { unsigned long frames, clusters, calls, skipped, binds, unbound, switches; } pass_counts;
 
@@ -638,6 +645,27 @@ static void pass_switches_restore(void)
 		sceGuSendCommandi(pass_switches[i][1], (gu_states >> pass_switches[i][0]) & 1);
 }
 
+/* d1-pass step 2d: the model matrix after the CALLs. A chunk's list CALLs its
+ * material's matrix (GE_MODEL_SELECT and 12 words), so the GE ends the pass on
+ * the last material's; the draws after it get theirs from pspgum (gum_draw's
+ * sceGumUpdateMatrix), which sends the model matrix only when its update flag
+ * is set. Flag set: the GE already holds an older matrix than pspgum's and the
+ * next update sends it, nothing to do. Flag clear: the GE held pspgum's model
+ * matrix before the pass, and gets it back here. The model's flag is
+ * gum_current_matrix_update and its matrix gum_current_matrix while it is the
+ * mode (sceGumMatrixMode), else gum_matrix_update[GU_MODEL] and
+ * gum_stack_depth[GU_MODEL] */
+static void pass_model_restore(void)
+{
+	if (gum_current_mode == GU_MODEL)
+	{
+		if (!gum_current_matrix_update)
+			sceGuSetMatrix(GU_MODEL, gum_current_matrix);
+	}
+	else if (!gum_matrix_update[GU_MODEL])
+		sceGuSetMatrix(GU_MODEL, gum_stack_depth[GU_MODEL]);
+}
+
 void drawbox_level_pass(short const *clusters, long cluster_count)
 {
 	long i;
@@ -683,7 +711,10 @@ void drawbox_level_pass(short const *clusters, long cluster_count)
 		}
 	}
 	if (pass_counts.calls != calls)
+	{
 		pass_switches_restore();
+		pass_model_restore();
+	}
 }
 
 /* the pass's counts since the map began (frames, clusters drawn, list CALLs,
