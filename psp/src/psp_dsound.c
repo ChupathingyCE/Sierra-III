@@ -189,6 +189,108 @@ static pthread_mutex_t mixer_lock = PTHREAD_MUTEX_INITIALIZER;
 and the audio thread walks the list without the lock: see MIXLOCK below */
 static struct psp_stream *volatile streams;
 
+/* soundwait (keep word, read at sound_render's first entry; the lab's task
+m-waitsound): sound_render's time a frame, whole and in parts at the steps
+sound_manager.c already has (psp_fixups.py FIXES_SOUNDWAIT marks them), and
+each wait the sound code makes inside it timed apart and taken out of the part
+it fell in, so the parts and the waits add to the whole. One line a 300 frames.
+Off: a test of psp_soundwait_on at each mark and of sw_in at each wait, no clock
+read. Only the game's thread reads or writes these */
+enum { SW_HEAD, SW_BEGIN, SW_LISTENER, SW_LOOPING, SW_REFRESH, SW_PRIORITISE, SW_CHANNELS, SW_END, SW_CACHE,
+	SW_TAIL, SW_PARTS };
+enum { SW_GAMELOCK, SW_RING, SW_EVENT, SW_FREE, SW_MEFINISH, SW_WAITS };
+int psp_soundwait_on = -1;
+static int sw_in;
+static unsigned int sw_entry, sw_last, sw_part, sw_waited, sw_frames, sw_whole_us, sw_work_us, sw_callback_us;
+static unsigned int sw_part_us[SW_PARTS], sw_wait_us[SW_WAITS], sw_wait_n[SW_WAITS];
+
+static void sw_wait(int kind, unsigned int us)
+{
+	sw_wait_us[kind] += us;
+	sw_wait_n[kind]++;
+	sw_waited += us;
+}
+
+#define SW_CLOCK() (sw_in ? sceKernelGetSystemTimeLow() : 0)
+#define SW_WAIT(kind, start) (sw_in ? sw_wait(kind, sceKernelGetSystemTimeLow() - (start)) : (void)0)
+
+/* sound_manager.c's sound_render, at its entry (the keep word read the first
+time), at each step, and at its exit */
+void psp_soundwait_enter(void)
+{
+	int psp_keep(const char *word);
+
+	if (psp_soundwait_on < 0)
+		psp_soundwait_on = psp_keep("soundwait") != 0;
+	if (!psp_soundwait_on)
+		return;
+	sw_entry = sw_last = sceKernelGetSystemTimeLow();
+	sw_part = SW_HEAD;
+	sw_waited = 0;
+	sw_in = 1;
+}
+
+void psp_soundwait_mark(int part)
+{
+	unsigned int now = sceKernelGetSystemTimeLow();
+
+	sw_part_us[sw_part] += now - sw_last - sw_waited;
+	sw_waited = 0;
+	sw_last = now;
+	sw_part = (unsigned int)part;
+}
+
+/* the line so far, moved past what snprintf wrote (at most to its last byte) */
+static char *sw_at(char *at, char *end, int n)
+{
+	return n > 0 && at + n < end ? at + n : end - 1;
+}
+
+/* name, then sum / frames us as ms */
+static char *sw_ms(char *at, char *end, const char *name, unsigned int sum, unsigned int frames)
+{
+	unsigned int us = (sum + frames / 2) / frames;
+
+	return sw_at(at, end, snprintf(at, (size_t)(end - at), "%s%u.%03u", name, us / 1000, us % 1000));
+}
+
+void psp_soundwait_exit(void)
+{
+	static const char *const parts[SW_PARTS] = { "head ", ", begin scene ", ", listener ", ", looping ",
+		", refresh ", ", prioritise ", ", channels ", ", end scene ", ", cache ", ", tail " };
+	static const char *const waits[SW_WAITS] = { "; waits: game lock ", ", ring full ", ", event ", ", free ",
+		", me finish " };
+	char line[480], *at = line, *end = line + sizeof(line);
+	unsigned int now = sceKernelGetSystemTimeLow(), t, k;
+
+	if (!sw_in)
+		return;
+	sw_part_us[sw_part] += now - sw_last - sw_waited;
+	sw_whole_us += now - sw_entry;
+	sw_waited = 0;
+	sw_in = 0;
+	t = ++sw_frames;
+	if (t < 300)
+		return;
+	at = sw_at(at, end, snprintf(at, (size_t)(end - at), "soundwait: %u frames; ms a frame: ", t));
+	at = sw_ms(at, end, "whole ", sw_whole_us, t);
+	at = sw_at(at, end, snprintf(at, (size_t)(end - at), "; parts: "));
+	for (k = 0; k < SW_PARTS; k++)
+		at = sw_ms(at, end, parts[k], sw_part_us[k], t);
+	for (k = 0; k < SW_WAITS; k++)
+	{
+		at = sw_ms(at, end, waits[k], sw_wait_us[k], t);
+		at = sw_at(at, end, snprintf(at, (size_t)(end - at), " (%u)", sw_wait_n[k]));
+	}
+	at = sw_ms(at, end, "; DoWork ", sw_work_us, t);
+	sw_ms(at, end, ", its callbacks ", sw_callback_us, t);
+	platform_log("%s", line);
+	sw_frames = sw_whole_us = sw_work_us = sw_callback_us = 0;
+	memset(sw_part_us, 0, sizeof(sw_part_us));
+	memset(sw_wait_us, 0, sizeof(sw_wait_us));
+	memset(sw_wait_n, 0, sizeof(sw_wait_n));
+}
+
 /* build 86: the game's side of the mixer's lock, timed when it has to wait:
 the audio thread holds it through a block's mix, and with the Media Engine
 mixing, the game runs on meanwhile and may come for it */
@@ -204,6 +306,8 @@ static void game_lock(void)
 	start = sceKernelGetSystemTimeWide();
 	pthread_mutex_lock(&mixer_lock);
 	waited = (unsigned long)(sceKernelGetSystemTimeWide() - start);
+	if (sw_in)
+		sw_wait(SW_GAMELOCK, (unsigned int)waited);
 	game_lock_waits++;
 	game_lock_wait_us += waited;
 	if (waited > game_lock_worst_us)
@@ -523,7 +627,12 @@ static void mix_queue(const struct mix_command *made)
 		}
 		sceKernelCpuResumeIntr(flags);
 		ring_full_waits++;
-		sceKernelDelayThread(1000);
+		{
+			unsigned int sw_start = SW_CLOCK();
+
+			sceKernelDelayThread(1000);
+			SW_WAIT(SW_RING, sw_start);
+		}
 	}
 }
 
@@ -606,8 +715,11 @@ static void reap_streams(void)
 
 		if ((long)(blocks_ended - game->zombie_stamp) >= 0)
 		{
+			unsigned int sw_start = SW_CLOCK();
+
 			*link = game->zombie_next;
 			free(stream);
+			SW_WAIT(SW_FREE, sw_start);
 		}
 		else
 			link = &game->zombie_next;
@@ -2700,7 +2812,10 @@ void psp_sound_upload_poll(void)
 	if (copy_out && (psp_me_submitted_done(ME_SLOT_PROBE) || psp_me_stops != stops_at_start))
 	{
 		unsigned int results[ME_JOB_RESULTS] = { 0 };
+		unsigned int sw_start = SW_CLOCK();
 		int ok = psp_me_finish(ME_SLOT_PROBE, results) && results[0] != 0xFFFFFFFFu;
+
+		SW_WAIT(SW_MEFINISH, sw_start);
 
 		copy_out = 0;
 		if (tier_mode > 0)
@@ -4194,15 +4309,22 @@ static void stream_complete_head(struct psp_stream *stream, DWORD status, DWORD 
 		*packet.pdwStatus = status;
 	if (stream->callback)
 	{
+		unsigned int sw_start = SW_CLOCK();
+
 		if (mixlock_old)
 			pthread_mutex_unlock(&mixer_lock);
 		stream->callback(stream->context, packet.pContext, status);
+		if (sw_in)
+			sw_callback_us += sceKernelGetSystemTimeLow() - sw_start;
 		if (mixlock_old)
 			game_lock();
 	}
 	else if (packet.hCompletionEvent)
 	{
+		unsigned int sw_start = SW_CLOCK();
+
 		SetEvent(packet.hCompletionEvent);
+		SW_WAIT(SW_EVENT, sw_start);
 	}
 }
 
@@ -4455,7 +4577,11 @@ ULONG WINAPI IDirectSound_Release(LPDIRECTSOUND sound)
 
 VOID WINAPI DirectSoundDoWork(void)
 {
+	unsigned int sw_start = SW_CLOCK();
+
 	streams_complete_finished();
+	if (sw_in)
+		sw_work_us += sceKernelGetSystemTimeLow() - sw_start;
 }
 
 VOID WINAPI DirectSoundUseFullHRTF(void)
