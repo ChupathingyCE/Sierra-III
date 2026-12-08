@@ -33,5 +33,12 @@ void drawbox_level_matrices(float const origin[3]);
  * 1 with the words, 0 when the key or index isn't LEVEL's */
 int drawbox_level_get_texcoords(unsigned int key, int vertex_index, float *uv, float *lightmap_uv);
 int drawbox_level_get_vertex_lighting(unsigned int key, int vertex_index, unsigned int *normal, unsigned int *radiosity);
+/* d1-lookup: the copy's pointer readers' material by the vertices pointer
+ * they hold (level_stream_find's key; NULL if none), and a pooled vertex
+ * decoded on the CPU: u v x y z, positions from the held origin; 0 when the
+ * material isn't pooled or the index is past its pool */
+struct drawbox_material;
+struct drawbox_material const *drawbox_level_find(const void *vertices);
+int drawbox_level_decode(struct drawbox_material const *material, int index, float out[5]);
 
 #endif

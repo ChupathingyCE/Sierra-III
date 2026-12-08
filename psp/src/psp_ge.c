@@ -22118,6 +22118,10 @@ static void shadow_corner(const float *p, float *u, float *v, unsigned int *colo
 	*color = 0xFF000000 | (b << 16) | (g << 8) | r;
 }
 
+#if defined(PSP_DRAWBOX)
+static void drawboxcmp_find(const void *vertices, const struct level_stream *stream);
+#endif
+
 static struct level_stream *level_stream_find(const void *vertices)
 {
 	const void *key = stream_key(vertices);
@@ -22125,6 +22129,9 @@ static struct level_stream *level_stream_find(const void *vertices)
 
 	while (level_streams[slot].source && level_streams[slot].source != key && tries++ < LEVEL_STREAMS)
 		slot = (slot + 1) % LEVEL_STREAMS;
+#if defined(PSP_DRAWBOX)
+	drawboxcmp_find(vertices, level_streams[slot].source == key && level_streams[slot].base ? &level_streams[slot] : NULL);
+#endif
 	return level_streams[slot].source == key && level_streams[slot].base ? &level_streams[slot] : NULL;
 }
 
@@ -22228,6 +22235,80 @@ static void drawboxcmp_count(int accessor, int had_copy, int apart)
 	memset(drawboxcmp_mismatches, 0, sizeof(drawboxcmp_mismatches));
 	memset(drawboxcmp_nocopy, 0, sizeof(drawboxcmp_nocopy));
 	drawboxcmp_window = ge_hot.stream_frame;
+}
+
+/* d1-lookup: "drawboxcmp" at each level_stream_find that has the old copy:
+LEVEL's lookup by the reader's pointer (drawbox_level_find), and once a window
+a stream (lookup_seen, by its slot) the decode of each of the copy's own
+vertices (original_count: the stencil bake's added ones aren't LEVEL's)
+against the copy, its positions put back in the world (+ stream->origin;
+LEVEL's held origin is 0 until d1-origin). The uv error is also counted in
+lattice steps (uv_scale / 32768, uv_scale ~ the stream's largest |u| or |v|):
+the check's uv_scale / 2 is 16384 steps. One line a 300-frame window */
+static unsigned int lookup_seen[LEVEL_STREAMS], lookup_window = 0;
+static unsigned long lookup_finds, lookup_missing, lookup_vertices, lookup_undecoded;
+static float lookup_position_worst, lookup_uv_worst, lookup_uv_steps_worst;
+
+static void drawboxcmp_find(const void *vertices, const struct level_stream *stream)
+{
+	const struct drawbox_material *material;
+	unsigned int slot;
+
+	if (drawboxcmp_on < 0)
+		drawboxcmp_on = psp_keep("drawboxcmp") != 0;
+	if (!drawboxcmp_on || !stream)
+		return;
+	lookup_finds++;
+	material = drawbox_level_find(vertices);
+	if (!material)
+		lookup_missing++;
+	slot = (unsigned int)(stream - level_streams);
+	if (material && lookup_seen[slot] != lookup_window + 1)
+	{
+		float umax = 1e-6f, vmax = 1e-6f, out[5];
+		int i, axis;
+
+		lookup_seen[slot] = lookup_window + 1;
+		for (i = 0; i < stream->original_count; i++)
+		{
+			if (fabsf(stream->base[i].u) > umax) umax = fabsf(stream->base[i].u);
+			if (fabsf(stream->base[i].v) > vmax) vmax = fabsf(stream->base[i].v);
+		}
+		for (i = 0; i < stream->original_count; i++)
+		{
+			const float *p = &stream->base[i].x;
+			float du, dv;
+
+			lookup_vertices++;
+			if (!drawbox_level_decode(material, i, out))
+			{
+				lookup_undecoded++;
+				continue;
+			}
+			for (axis = 0; axis < 3; axis++)
+			{
+				float d = fabsf(out[2 + axis] - (p[axis] + stream->origin[axis]));
+
+				if (d > lookup_position_worst)
+					lookup_position_worst = d;
+			}
+			du = fabsf(out[0] - stream->base[i].u);
+			dv = fabsf(out[1] - stream->base[i].v);
+			if (du > lookup_uv_worst) lookup_uv_worst = du;
+			if (dv > lookup_uv_worst) lookup_uv_worst = dv;
+			if (du * 32768.0f / umax > lookup_uv_steps_worst) lookup_uv_steps_worst = du * 32768.0f / umax;
+			if (dv * 32768.0f / vmax > lookup_uv_steps_worst) lookup_uv_steps_worst = dv * 32768.0f / vmax;
+		}
+	}
+	if (ge_hot.stream_frame - lookup_window < 300)
+		return;
+	platform_log("drawboxcmp: lookup frames %u-%u: %lu finds, %lu not found; %lu vertices decoded against the copy, "
+		"%lu not pooled; worst position error %.6f, worst uv error %.6f (%.3f steps of uv_scale/32768)",
+		lookup_window, ge_hot.stream_frame, lookup_finds, lookup_missing, lookup_vertices, lookup_undecoded,
+		lookup_position_worst, lookup_uv_worst, lookup_uv_steps_worst);
+	lookup_finds = lookup_missing = lookup_vertices = lookup_undecoded = 0;
+	lookup_position_worst = lookup_uv_worst = lookup_uv_steps_worst = 0.0f;
+	lookup_window = ge_hot.stream_frame;
 }
 
 int psp_ge_level_vertex_texcoords(unsigned int key, int vertex_index, float *uv, float *lightmap_uv)
