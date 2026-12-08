@@ -1396,6 +1396,10 @@ def link(objs, stubs):
            "--wrap=sceDmacMemcpy,--wrap=sceGeListEnQueue,--wrap=sceDisplaySetFrameBuf,--wrap=sceIoWrite,--wrap=sceIoGetstat,"
            "--wrap=sceIoDopen,--wrap=sceIoDclose,--wrap=open,--wrap=sceIoWaitAsync,--wrap=sceIoPollAsync,--wrap=sceIoChangeAsyncPriority,"
            "--wrap=sceIoRemove,--wrap=sceIoRename,"
+           # "kcalls" (psp_trace.c): the calls the main thread makes each frame, counted and timed by phase
+           "--wrap=sceKernelWaitSema,--wrap=sceKernelSignalSema,--wrap=sceKernelDcacheWritebackInvalidateAll,"
+           "--wrap=sceKernelDcacheWritebackRange,--wrap=sceGeListSync,--wrap=sceGeDrawSync,--wrap=sceDisplayWaitVblankStart,"
+           "--wrap=sceKernelDelayThread,--wrap=sceKernelGetSystemTimeLow,"
            # newlib's locks kept when the heap refuses them (B64; psp_libc.c)
            "--wrap=__retarget_lock_init,--wrap=__retarget_lock_init_recursive,--wrap=__retarget_lock_close,"
            "--wrap=__retarget_lock_close_recursive,"

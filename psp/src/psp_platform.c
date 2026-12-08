@@ -4125,9 +4125,16 @@ void psp_ge_phase_mark(int phase);
 void psp_ask_phase(int phase);
 #endif
 
+/* "kcalls" (psp_trace.c): the kernel's calls by phase, a frame counted here */
+extern volatile int psp_kcalls_on;
+extern volatile unsigned int psp_kcalls_frames;
+void psp_kcalls_report(void);
+
 void psp_phase(int phase)
 {
 	psp_current_phase = phase;
+	if (psp_kcalls_on > 0 && phase == 3)
+		psp_kcalls_frames++;
 	/* "tagmemotick": the memo is written in the tick (phase 1) only. Not
 	written back, so the Media Engine may read either value at any time: it
 	is no gate there. The store is refused on the ME inside the miss itself
@@ -4710,6 +4717,7 @@ static int heartbeat_thread(SceSize args, void *argp)
 			platform_log("heartbeat %d: game time %ld; step %s; free %d KB; log fd %d", beat, ticks, last_step,
 				sceKernelTotalFreeMemSize() / 1024, log_descriptor);
 		hwprofile_report();
+		psp_kcalls_report(); /* "kcalls" (psp_trace.c) */
 #ifdef PSP_FRAMEPIC
 		{
 			extern void psp_framepic_beat(int profiler_running);

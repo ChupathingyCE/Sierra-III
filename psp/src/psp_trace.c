@@ -1090,6 +1090,195 @@ void psp_handles_line(char *line, int size)
 		close_failures, handles_lost);
 }
 
+/* "kcalls" (task m-kcalls, measure_tools item 5): the kernel's share by call.
+Each wrapped system call counts its calls and the us of the real call alone
+(not the wrapper's own trace and lock work), by psp_current_phase (0 other, 1
+tick, 2 drawing, 3 frame end), whichever thread made it. Frames are counted at
+psp_phase(3). The heartbeat prints one line a window: 'kcalls: N frames; ms a
+frame by call (calls a frame): ...' (the top 12 by us), the sum by phase, and
+the clock's reads a frame (sceKernelGetSystemTimeLow is counted, not timed:
+it is the clock). The totals only grow; the heartbeat prints the change since
+its last line, so it never clears what another thread adds. Off: one test of
+psp_kcalls_on a call. The keep word is read by the heartbeat once the keep
+file is loaded; until then the word is -1, off */
+enum
+{
+	KC_OPEN, KC_LSEEK32, KC_LSEEK, KC_READ, KC_READASYNC, KC_CLOSE, KC_WAITASYNC, KC_POLLASYNC, KC_ASYNCPRIORITY,
+	KC_WRITE, KC_GETSTAT, KC_REMOVE, KC_RENAME, KC_DOPEN, KC_DCLOSE, KC_DMAC, KC_ENQUEUE, KC_SETFRAMEBUF, KC_STALL,
+	KC_WAITSEMA, KC_SIGNALSEMA, KC_DCACHEALL, KC_DCACHERANGE, KC_LISTSYNC, KC_DRAWSYNC, KC_VBLANK, KC_DELAY, KC_CLOCK,
+	KC_CALLS
+};
+static const char *const kc_names[KC_CALLS] = {
+	"IoOpen", "IoLseek32", "IoLseek", "IoRead", "IoReadAsync", "IoClose", "IoWaitAsync", "IoPollAsync",
+	"IoChangeAsyncPriority", "IoWrite", "IoGetstat", "IoRemove", "IoRename", "IoDopen", "IoDclose", "DmacMemcpy",
+	"GeListEnQueue", "DisplaySetFrameBuf", "GeListUpdateStallAddr", "WaitSema", "SignalSema", "DcacheWBInvAll",
+	"DcacheWBRange", "GeListSync", "GeDrawSync", "WaitVblankStart", "DelayThread", "GetSystemTimeLow"
+};
+extern volatile int psp_current_phase;
+volatile int psp_kcalls_on = -1;
+volatile unsigned int psp_kcalls_frames = 0;
+static volatile unsigned int kc_n[KC_CALLS][4], kc_us[KC_CALLS][4];
+static unsigned int kc_last_n[KC_CALLS][4], kc_last_us[KC_CALLS][4], kc_last_frames;
+unsigned int __real_sceKernelGetSystemTimeLow(void);
+
+static void kc_add(int kind, unsigned int t0)
+{
+	unsigned int phase = (unsigned int)psp_current_phase & 3;
+
+	kc_us[kind][phase] += __real_sceKernelGetSystemTimeLow() - t0;
+	kc_n[kind][phase]++;
+}
+
+/* the stall update (psp_ge.c) times itself with its own clock */
+void psp_kcalls_stall(unsigned int us)
+{
+	unsigned int phase = (unsigned int)psp_current_phase & 3;
+
+	kc_us[KC_STALL][phase] += us;
+	kc_n[KC_STALL][phase]++;
+}
+
+#define KC_TIMED(kind, result, call) do { if (psp_kcalls_on > 0) { unsigned int kc_t0 = __real_sceKernelGetSystemTimeLow(); \
+	result = call; kc_add(kind, kc_t0); } else result = call; } while (0)
+#define KC_TIMED_VOID(kind, call) do { if (psp_kcalls_on > 0) { unsigned int kc_t0 = __real_sceKernelGetSystemTimeLow(); \
+	call; kc_add(kind, kc_t0); } else call; } while (0)
+
+/* the heartbeat's line (psp_platform.c, after the hardware profile's) */
+void psp_kcalls_report(void)
+{
+	static const char *const phases[4] = { "other", "tick", "drawing", "frame end" };
+	unsigned int n[KC_CALLS], us[KC_CALLS], phase_us[4] = { 0, 0, 0, 0 }, frames, k, p, shown;
+	unsigned char done[KC_CALLS];
+	char line[500], *at = line, *end = line + sizeof(line);
+	int length;
+
+	if (psp_kcalls_on < 0 && psp_keep_loaded())
+		psp_kcalls_on = psp_keep("kcalls") != 0;
+	if (psp_kcalls_on <= 0)
+		return;
+	frames = psp_kcalls_frames - kc_last_frames;
+	if (!frames)
+		return;
+	kc_last_frames += frames;
+	for (k = 0; k < KC_CALLS; k++)
+	{
+		n[k] = us[k] = 0;
+		done[k] = 0;
+		for (p = 0; p < 4; p++)
+		{
+			unsigned int now_n = kc_n[k][p], now_us = kc_us[k][p], d = now_us - kc_last_us[k][p];
+
+			n[k] += now_n - kc_last_n[k][p];
+			us[k] += d;
+			if (k != KC_CLOCK)
+				phase_us[p] += d;
+			kc_last_n[k][p] = now_n;
+			kc_last_us[k][p] = now_us;
+		}
+	}
+	done[KC_CLOCK] = 1;
+	length = snprintf(at, (size_t)(end - at), "kcalls: %u frames; ms a frame by call (calls a frame):", frames);
+	at += length > 0 && length < end - at ? length : 0;
+	for (shown = 0; shown < 12; shown++)
+	{
+		int best = -1;
+
+		for (k = 0; k < KC_CALLS; k++)
+			if (!done[k] && n[k] && (best < 0 || us[k] > us[best]))
+				best = (int)k;
+		if (best < 0)
+			break;
+		done[best] = 1;
+		length = snprintf(at, (size_t)(end - at), " %s %u.%03u (%u.%u)", kc_names[best], us[best] / frames / 1000,
+			us[best] / frames % 1000, n[best] / frames, n[best] * 10 / frames % 10);
+		at += length > 0 && length < end - at ? length : 0;
+	}
+	length = snprintf(at, (size_t)(end - at), "; by phase:");
+	at += length > 0 && length < end - at ? length : 0;
+	for (p = 0; p < 4; p++)
+	{
+		length = snprintf(at, (size_t)(end - at), " %s %u.%03u", phases[p], phase_us[p] / frames / 1000, phase_us[p] / frames % 1000);
+		at += length > 0 && length < end - at ? length : 0;
+	}
+	snprintf(at, (size_t)(end - at), "; clock reads %u a frame", n[KC_CLOCK] / frames);
+	platform_log("%s", line);
+}
+
+/* the calls the main thread makes each frame, unwrapped before kcalls
+(psp_build.py's --wrap list) */
+int __real_sceKernelWaitSema(SceUID sema, int signal, SceUInt *timeout);
+int __wrap_sceKernelWaitSema(SceUID sema, int signal, SceUInt *timeout)
+{
+	int result;
+
+	KC_TIMED(KC_WAITSEMA, result, __real_sceKernelWaitSema(sema, signal, timeout));
+	return result;
+}
+
+int __real_sceKernelSignalSema(SceUID sema, int signal);
+int __wrap_sceKernelSignalSema(SceUID sema, int signal)
+{
+	int result;
+
+	KC_TIMED(KC_SIGNALSEMA, result, __real_sceKernelSignalSema(sema, signal));
+	return result;
+}
+
+void __real_sceKernelDcacheWritebackInvalidateAll(void);
+void __wrap_sceKernelDcacheWritebackInvalidateAll(void)
+{
+	KC_TIMED_VOID(KC_DCACHEALL, __real_sceKernelDcacheWritebackInvalidateAll());
+}
+
+void __real_sceKernelDcacheWritebackRange(const void *p, unsigned int size);
+void __wrap_sceKernelDcacheWritebackRange(const void *p, unsigned int size)
+{
+	KC_TIMED_VOID(KC_DCACHERANGE, __real_sceKernelDcacheWritebackRange(p, size));
+}
+
+int __real_sceGeListSync(int qid, int syncType);
+int __wrap_sceGeListSync(int qid, int syncType)
+{
+	int result;
+
+	KC_TIMED(KC_LISTSYNC, result, __real_sceGeListSync(qid, syncType));
+	return result;
+}
+
+int __real_sceGeDrawSync(int syncType);
+int __wrap_sceGeDrawSync(int syncType)
+{
+	int result;
+
+	KC_TIMED(KC_DRAWSYNC, result, __real_sceGeDrawSync(syncType));
+	return result;
+}
+
+int __real_sceDisplayWaitVblankStart(void);
+int __wrap_sceDisplayWaitVblankStart(void)
+{
+	int result;
+
+	KC_TIMED(KC_VBLANK, result, __real_sceDisplayWaitVblankStart());
+	return result;
+}
+
+int __real_sceKernelDelayThread(SceUInt delay);
+int __wrap_sceKernelDelayThread(SceUInt delay)
+{
+	int result;
+
+	KC_TIMED(KC_DELAY, result, __real_sceKernelDelayThread(delay));
+	return result;
+}
+
+unsigned int __wrap_sceKernelGetSystemTimeLow(void)
+{
+	if (psp_kcalls_on > 0)
+		kc_n[KC_CLOCK][(unsigned int)psp_current_phase & 3]++;
+	return __real_sceKernelGetSystemTimeLow();
+}
+
 SceUID __wrap_sceIoOpen(const char *file, int flags, SceMode mode)
 {
 	SceUID fd;
@@ -1098,7 +1287,7 @@ SceUID __wrap_sceIoOpen(const char *file, int flags, SceMode mode)
 	if (!quiet)
 		psp_trace_line("open %s (flags %x)", file, flags);
 	stick_take_op(kind_of_path(file), "open", file);
-	fd = __real_sceIoOpen(file, flags, mode);
+	KC_TIMED(KC_OPEN, fd, __real_sceIoOpen(file, flags, mode));
 	reopen_note(fd, file, flags, mode);
 	stick_give();
 	if (fd >= 0)
@@ -1130,7 +1319,7 @@ int __wrap_sceIoLseek32(SceUID fd, int offset, int whence)
 	int result;
 
 	stick_take_op(kind_of_fd(fd), "seek", path_of_fd(fd));
-	result = __real_sceIoLseek32(io_real(fd), offset, whence);
+	KC_TIMED(KC_LSEEK32, result, __real_sceIoLseek32(io_real(fd), offset, whence));
 	stick_give();
 	if (fd >= 0 && fd < TRACE_FILES)
 		fd_pos[fd] = result >= 0 ? result : -1;
@@ -1145,7 +1334,7 @@ SceOff __wrap_sceIoLseek(SceUID fd, SceOff offset, int whence)
 	SceOff result;
 
 	stick_take_op(kind_of_fd(fd), "seek", path_of_fd(fd));
-	result = __real_sceIoLseek(io_real(fd), offset, whence);
+	KC_TIMED(KC_LSEEK, result, __real_sceIoLseek(io_real(fd), offset, whence));
 	stick_give();
 	if (fd >= 0 && fd < TRACE_FILES)
 		fd_pos[fd] = result >= 0 && result < 0x7FFFFFFF ? (int)result : -1;
@@ -1164,7 +1353,7 @@ int __wrap_sceIoRead(SceUID fd, void *data, SceSize size)
 
 	align_note(fd, kind, data, (unsigned int)size);
 	stick_take_op(kind, "read", path_of_fd(fd));
-	result = __real_sceIoRead(io_real(fd), data, size);
+	KC_TIMED(KC_READ, result, __real_sceIoRead(io_real(fd), data, size));
 	stick_give();
 	if (io_stats > 0 && result > 0)
 	{
@@ -1190,7 +1379,7 @@ int __wrap_sceIoReadAsync(SceUID fd, void *data, SceSize size)
 
 	align_note(fd, kind, data, (unsigned int)size);
 	stick_take_op(kind, "read async", path_of_fd(fd));
-	result = __real_sceIoReadAsync(io_real(fd), data, size);
+	KC_TIMED(KC_READASYNC, result, __real_sceIoReadAsync(io_real(fd), data, size));
 	stick_give();
 	if (io_stats > 0 && result >= 0)
 		io_win[kind].read_bytes += size; /* asked: the transfer runs after the call */
@@ -1209,7 +1398,7 @@ int __wrap_sceIoClose(SceUID fd)
 	if (traced)
 		psp_trace_line("close %s %d", name_of(fd), (int)fd);
 	stick_take_op(kind_of_fd(fd), "close", path_of_fd(fd));
-	result = __real_sceIoClose(io_real(fd));
+	KC_TIMED(KC_CLOSE, result, __real_sceIoClose(io_real(fd)));
 	if (fd >= 0 && fd < TRACE_FILES)
 		reopen_table[fd].path[0] = 0;
 	stick_give();
@@ -1228,19 +1417,28 @@ int __wrap_sceIoClose(SceUID fd)
 int __real_sceIoWaitAsync(SceUID fd, SceInt64 *result);
 int __wrap_sceIoWaitAsync(SceUID fd, SceInt64 *result)
 {
-	return __real_sceIoWaitAsync(io_real(fd), result);
+	int r;
+
+	KC_TIMED(KC_WAITASYNC, r, __real_sceIoWaitAsync(io_real(fd), result));
+	return r;
 }
 
 int __real_sceIoPollAsync(SceUID fd, SceInt64 *result);
 int __wrap_sceIoPollAsync(SceUID fd, SceInt64 *result)
 {
-	return __real_sceIoPollAsync(io_real(fd), result);
+	int r;
+
+	KC_TIMED(KC_POLLASYNC, r, __real_sceIoPollAsync(io_real(fd), result));
+	return r;
 }
 
 int __real_sceIoChangeAsyncPriority(SceUID fd, int priority);
 int __wrap_sceIoChangeAsyncPriority(SceUID fd, int priority)
 {
-	return __real_sceIoChangeAsyncPriority(io_real(fd), priority);
+	int r;
+
+	KC_TIMED(KC_ASYNCPRIORITY, r, __real_sceIoChangeAsyncPriority(io_real(fd), priority));
+	return r;
 }
 
 /* On the wake (the power callback), before anything reads: every file the
@@ -1301,7 +1499,7 @@ int __wrap_sceDmacMemcpy(void *dst, const void *src, SceSize size)
 	int result;
 
 	psp_trace_line("dma %08x <- %08x, %u bytes", (unsigned)dst, (unsigned)src, (unsigned)size);
-	result = __real_sceDmacMemcpy(dst, src, size);
+	KC_TIMED(KC_DMAC, result, __real_sceDmacMemcpy(dst, src, size));
 	psp_trace_line("dma = %d", result);
 	return result;
 }
@@ -1315,7 +1513,8 @@ int __wrap_sceGeListEnQueue(const void *list, void *stall, int cbid, void *arg)
 	int result;
 
 	psp_trace_line("GE list %08x, stall %08x", (unsigned)list, (unsigned)stall);
-	result = __real_sceGeListEnQueue(list, stall, psp_ge_list_callback(cbid), arg);
+	cbid = psp_ge_list_callback(cbid);
+	KC_TIMED(KC_ENQUEUE, result, __real_sceGeListEnQueue(list, stall, cbid, arg));
 	psp_ge_enqueued = result;
 	psp_trace_line("GE list = %d", result);
 	return result;
@@ -1343,7 +1542,7 @@ int __wrap_sceDisplaySetFrameBuf(void *top, int width, int format, int sync)
 	}
 	psp_trace_line("display %08x, width %d, format %d, sync %d", (unsigned)top, width, format, sync);
 	psp_shown_buffer = (unsigned int)top;
-	result = __real_sceDisplaySetFrameBuf(top, width, format, sync);
+	KC_TIMED(KC_SETFRAMEBUF, result, __real_sceDisplaySetFrameBuf(top, width, format, sync));
 	psp_trace_line("display = %d", result);
 	/* "flipwait" (B21): a buffer set for the next frame is only shown at the
 	next vblank, but the caller went straight on and the next frame began
@@ -1381,7 +1580,7 @@ int __wrap_sceIoWrite(SceUID fd, const void *data, SceSize size)
 	int kind = kind_of_fd(fd);
 
 	stick_take_op(kind, "write", path_of_fd(fd));
-	result = __real_sceIoWrite(io_real(fd), data, size);
+	KC_TIMED(KC_WRITE, result, __real_sceIoWrite(io_real(fd), data, size));
 	stick_give();
 	if (io_stats > 0 && result > 0)
 		io_win[kind].write_bytes += result;
@@ -1396,7 +1595,7 @@ int __wrap_sceIoGetstat(const char *file, SceIoStat *stat)
 	int result;
 
 	stick_take_op(IO_OTHER, "stat", file);
-	result = __real_sceIoGetstat(file, stat);
+	KC_TIMED(KC_GETSTAT, result, __real_sceIoGetstat(file, stat));
 	stick_give();
 	return result;
 }
@@ -1409,7 +1608,7 @@ int __wrap_sceIoRemove(const char *file)
 	int result;
 
 	stick_take_op(kind_of_path(file), "remove", file);
-	result = __real_sceIoRemove(file);
+	KC_TIMED(KC_REMOVE, result, __real_sceIoRemove(file));
 	stick_give();
 	return result;
 }
@@ -1420,7 +1619,7 @@ int __wrap_sceIoRename(const char *from, const char *to)
 	int result;
 
 	stick_take_op(kind_of_path(from), "rename", from);
-	result = __real_sceIoRename(from, to);
+	KC_TIMED(KC_RENAME, result, __real_sceIoRename(from, to));
 	stick_give();
 	return result;
 }
@@ -1433,7 +1632,7 @@ SceUID __wrap_sceIoDopen(const char *dirname)
 	SceUID fd;
 
 	stick_take_op(IO_OTHER, "open folder", dirname);
-	fd = __real_sceIoDopen(dirname);
+	KC_TIMED(KC_DOPEN, fd, __real_sceIoDopen(dirname));
 	stick_give();
 	if (fd >= 0)
 		handle_add(fd, 'd', dirname);
@@ -1448,7 +1647,7 @@ int __wrap_sceIoDclose(SceUID fd)
 	int result;
 
 	stick_take();
-	result = __real_sceIoDclose(fd);
+	KC_TIMED(KC_DCLOSE, result, __real_sceIoDclose(fd));
 	stick_give();
 	handle_remove(fd, 'd', result);
 	return result;

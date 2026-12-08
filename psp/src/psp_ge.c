@@ -70,6 +70,9 @@ extern int psp_timers_off;
 (gemesim): the main CPU's clock is a system call the ME can't make; the ME
 version will read the ME's own cycle counter */
 extern volatile unsigned int psp_me_context;
+/* "kcalls" (psp_trace.c): the stall update's us by phase */
+extern volatile int psp_kcalls_on;
+void psp_kcalls_stall(unsigned int us);
 static inline unsigned int ge_clock(void)
 {
 	return psp_timers_off || PSP_ME_WORK() ? 0 : sceKernelGetSystemTimeLow();
@@ -4616,14 +4619,21 @@ int __wrap_sceGeListUpdateStallAddr(int qid, void *stall)
 		gebusy_me_handed(~0u); /* a finish covers every chunk the ME published */
 	stall_forwarded++;
 	list_write_back(stall); /* build 114: listcachedall */
-	if ((stall_forwarded & 63) == 0)
+	if ((stall_forwarded & 63) == 0 || psp_kcalls_on > 0)
 	{
-		/* now and then, what the call itself costs */
-		unsigned int t0 = ge_clock();
+		/* now and then, what the call itself costs; under "kcalls"
+		(psp_trace.c) every call on the main CPU, by phase */
+		unsigned int t0 = ge_clock(), us;
 		int result = ge_stall_pass(qid, stall);
 
-		stall_timed_us += ge_clock() - t0;
-		stall_timed++;
+		us = ge_clock() - t0;
+		if ((stall_forwarded & 63) == 0)
+		{
+			stall_timed_us += us;
+			stall_timed++;
+		}
+		if (psp_kcalls_on > 0 && !PSP_ME_WORK())
+			psp_kcalls_stall(us);
 		return result;
 	}
 	return ge_stall_pass(qid, stall);
