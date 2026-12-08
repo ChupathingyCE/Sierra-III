@@ -1188,6 +1188,12 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 		material_state(bsp, lightmap, material, address && lit, pool);
 		pool->base_slot_at = slot_at(pool->base_key, 0);
 		pool->lightmap_slot_at = slot_at(pool->lightmap_key, DRAWBOX_SLOT_LIGHTMAP);
+		/* d1-pass fault 3: a step line a pool call (c20's crash after pool 281's
+		 * line), with the keys (b30's untextured cliff: a base key 0 has no texture) */
+		if (steps)
+			platform_log("bakesteps: pool %ld state: shader %ld, base key %08x, lightmap key %08x, alpha %d, "
+				"slots %u %u", k, (long)material->shader.index, pool->base_key, pool->lightmap_key,
+				(int)pool->alpha_tested, pool->base_slot_at, pool->lightmap_slot_at);
 		/* the pack's bytes: the material's rendered vertices (stride each),
 		 * then its lightmap's (8 each), one block, as level_stream_get reads them */
 		got = address ? psp_geo_pack_read(address, pack_bytes, raw_bytes) : 0;
@@ -1198,6 +1204,8 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 			unpacked++;
 			continue;
 		}
+		if (steps)
+			platform_log("bakesteps: pool %ld read %d", k, got);
 		for (i = 0; i < count; i++)
 		{
 			float const *vertex = (float const *)(raw + stride * i);
@@ -1219,6 +1227,9 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 				l[1] = (texcoord[1] * 2.0f + 1.0f) * (1.0f / 65535.0f);
 			}
 		}
+		if (steps)
+			platform_log("bakesteps: pool %ld bounds %d %d %d to %d %d %d", k, (int)low[0], (int)low[1], (int)low[2],
+				(int)high[0], (int)high[1], (int)high[2]);
 		if (!psp_ge_compact_fit(low, high, base, (int)count, pool->compact_origin, pool->uv_scale))
 		{
 			wide++;
@@ -1236,6 +1247,8 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 		 * material matrix table's (drawbox_level_matrices) */
 		psp_ge_compact_encode(base, lit ? lightmap_uv : NULL, (int)count, origin, pool->compact_origin, pool->uv_scale,
 			(short *)(level.block + pool->base_at), lit ? (short *)(level.block + pool->lightmap_at) : NULL);
+		if (steps)
+			platform_log("bakesteps: pool %ld encoded", k);
 		vertex_bytes += DRAWBOX_ALIGN(count * DRAWBOX_COMPACT_BYTES) * (lit ? 2 : 1);
 		pooled++;
 	}
