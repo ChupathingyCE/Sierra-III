@@ -5154,8 +5154,8 @@ FIXES_19 = {
 "source/render/render_particles.c": [
 ("void render_particles(\n\tvoid)\n{",
  KEEP_DECLARATION + "\nvoid render_particles(\n\tvoid)\n{"),
-("\treal_vector3d direction;\n\n\trendered_particle_count = 0;\n",
- "\treal_vector3d direction;\n\n#ifdef HALO_PSP\n\tif (psp_ge_active() && PSP_KEEP_ONCE(\"noparticles\"))\n\t\treturn; /* noparticles in keep.txt: none (psp_fixups.py) */\n#endif\n\trendered_particle_count = 0;\n"),
+("\tshort thinning = 1;\n\n\trendered_particle_count = 0;\n",
+ "\tshort thinning = 1;\n\n#ifdef HALO_PSP\n\tif (psp_ge_active() && PSP_KEEP_ONCE(\"noparticles\"))\n\t\treturn; /* noparticles in keep.txt: none (psp_fixups.py) */\n#endif\n\trendered_particle_count = 0;\n"),
 ],
 "source/rasterizer/rasterizer.c": [
 ("void rasterizer_decals_draw(\n\tshort cluster_index)\n{",
@@ -5381,12 +5381,15 @@ void rasterizer_text_end(
 	}
 #endif
 """),
-("""	boolean success;
-	short vertex_index;
+# (v0.9.2c, 40b284f0: the character is drawn through the renderer interface
+# and the function has no locals; the GE's hand-off is its first statement)
+("""void rasterizer_text_draw_character(
+	struct rasterizer_text_vertex const *vertices)
+{
 """,
- """	boolean success;
-	short vertex_index;
-
+ """void rasterizer_text_draw_character(
+	struct rasterizer_text_vertex const *vertices)
+{
 #ifdef HALO_PSP
 	if (psp_ge_active())
 	{
@@ -5813,13 +5816,25 @@ FIXES_23["source/render/render_objects.c#shadows"].append(
 #else
 #define OBJECT_SHADOW_MINIMUM_PIXELS 30.f
 #endif"""))
+# (v0.9.2c, cf842f22: the threshold is tuning.shadow_pixels, 30 to 400 of
+# the Xbox's 480 lines, 30 by default: the PSP measures it on its 272, so 30
+# is the 17 above, and the fade still runs over 8.5)
 FIXES_23["source/render/render_objects.c#shadows"].append(
-("""					(level_of_detail_pixels - OBJECT_SHADOW_MINIMUM_PIXELS) * 0.06666667f;""",
- """					(level_of_detail_pixels - OBJECT_SHADOW_MINIMUM_PIXELS) * 0.06666667f
+("""					(level_of_detail_pixels - shadow_pixels) * 0.06666667f;""",
+ """					(level_of_detail_pixels - shadow_pixels) * 0.06666667f
 #ifdef HALO_PSP
 					* (480.f / 272.f)
 #endif
 					;"""))
+FIXES_23["source/render/render_objects.c#shadows"].append(
+("""			real shadow_pixels = render_tuning_shadow_pixels();
+""",
+ """			real shadow_pixels = render_tuning_shadow_pixels()
+#ifdef HALO_PSP
+				* 272.f / 480.f
+#endif
+				;
+"""))
 
 # build 26: checkpoints write only the game state's pages that hold
 # anything. A checkpoint is the whole 3.3 MB game state written to the
@@ -6746,7 +6761,7 @@ unsigned long psp_occlusion_rays_cast = 0, psp_occlusion_rays_kept = 0; /* psp_g
 		"c:\\\\halo\\\\SOURCE\\\\rasterizer\\\\xbox\\\\rasterizer_xbox_widgets.c",
 		334,
 		global_d3d_device);
-	D3DDevice_SetRenderState_ZEnable(zbuffer_enable);
+	rd_set_depth_parts(_rd_depth_test_bit, zbuffer_enable, 0, 0);
 """,
  """#ifdef HALO_PSP
 	if (psp_ge_active())
@@ -6759,7 +6774,7 @@ unsigned long psp_occlusion_rays_cast = 0, psp_occlusion_rays_kept = 0; /* psp_g
 		"c:\\\\halo\\\\SOURCE\\\\rasterizer\\\\xbox\\\\rasterizer_xbox_widgets.c",
 		334,
 		global_d3d_device);
-	D3DDevice_SetRenderState_ZEnable(zbuffer_enable);
+	rd_set_depth_parts(_rd_depth_test_bit, zbuffer_enable, 0, 0);
 """),
 ("""	match_assert(
 		"c:\\\\halo\\\\SOURCE\\\\rasterizer\\\\xbox\\\\rasterizer_xbox_widgets.c",
@@ -11128,37 +11143,9 @@ void *(object_get_and_verify_type)(
 # step before it), and on the PSP it also pushes 147 KB through the data
 # cache each time. Only the points a chain uses are read, and each is
 # written before it is read, so only the flags of those are cleared, as each
-# segment begins: the same points come out
-FIXES_106["source/objects/widgets/lightning.c"] = [
-("""							point_count = 0;
-							csmemset(points, 0, sizeof(points));""",
- """							point_count = 0;
-#ifdef HALO_PSP
-							/* psp_fixups.py (build 106): the first point is
-							written in full below; the segments' flags are
-							cleared as each begins */
-							points[0].valid = FALSE;
-#else
-							csmemset(points, 0, sizeof(points));
-#endif"""),
-("""							short octave_index;
-
-							match_assert("c:\\\\halo\\\\SOURCE\\\\objects\\\\widgets\\\\lightning.c", 383, !points[point_count+segment_point_count].valid);""",
- """							short octave_index;
-
-#ifdef HALO_PSP
-							{
-								/* psp_fixups.py (build 106): this segment's points,
-								not valid until written (above) */
-								short clear_index;
-
-								for (clear_index = 1; clear_index <= segment_point_count &&
-									point_count + clear_index < MAXIMUM_LIGHTNING_POINTS; clear_index++)
-									points[point_count + clear_index].valid = FALSE;
-							}
-#endif
-							match_assert("c:\\\\halo\\\\SOURCE\\\\objects\\\\widgets\\\\lightning.c", 383, !points[point_count+segment_point_count].valid);"""),
-]
+# segment begins: the same points come out. Retired at v0.9.2c: upstream
+# does the same for every build (78668d5e, "Lightning: stop clearing a whole
+# chain every frame"; lab findings/rebase_code_retired_2026-12-08.md)
 # build 106: the cache file thread (the map's reads: sounds, the second BSP,
 # the tag reads the loader queues) above the game thread. The PSP runs the
 # highest-priority ready thread and never shares the CPU between equals, so a
@@ -11858,6 +11845,9 @@ void cluster_partition_reconnect(
 			partition->port_previous_references);
 
 		partition->port_modification_count++;
+#ifdef HALO_PORT_CLUSTER_OBJECT_LISTS
+		cluster_partition_port_cluster_changed(partition, cluster_index);
+#endif
 		if (cluster_reference_index != NONE && partition->port_cluster_data_references)
 		{
 			partition->port_cluster_data_references[DATUM_INDEX_TO_ABSOLUTE_INDEX(cluster_reference_index)] =
@@ -11881,6 +11871,11 @@ void cluster_partition_reconnect(
 			datum_index);
 		partition->port_modification_count++;
 		psp_cluster_links(partition, psp_cluster_before, first_cluster_reference, psp_data_before, cluster_index);
+		/* (v0.9.2c: and the cluster's own change count, as the remove path
+		keeps it, for upstream's cluster object lists) */
+#ifdef HALO_PORT_CLUSTER_OBJECT_LISTS
+		cluster_partition_port_cluster_changed(partition, cluster_index);
+#endif
 #else
 		/* port: reference_list_add's, noting where the references are */
 		long cluster_reference_index = cluster_partition_port_add(
@@ -11895,6 +11890,9 @@ void cluster_partition_reconnect(
 			partition->port_previous_references);
 
 		partition->port_modification_count++;
+#ifdef HALO_PORT_CLUSTER_OBJECT_LISTS
+		cluster_partition_port_cluster_changed(partition, cluster_index);
+#endif
 		if (cluster_reference_index != NONE && partition->port_cluster_data_references)
 		{
 			partition->port_cluster_data_references[DATUM_INDEX_TO_ABSOLUTE_INDEX(cluster_reference_index)] =
@@ -11986,14 +11984,14 @@ FIXES_108 = {}
 # "under the map" at those spots and directions. No mirror window now; the
 # floors draw as the Xbox draws them with no mirror found (has_mirror FALSE)
 FIXES_108["source/render/render.c#mirror"] = [
-("""	if (main_get_window_count() == 1)
+("""	if (main_get_window_count() == 1 && render_tuning_draws(_render_tuning_reflections_bit))
 	{
 		if (structure_visibility_find_mirror(camera, &frustum, &mirror))""",
  """#ifdef HALO_PSP
 	/* psp_fixups.py (build 108): no mirror window (see FIXES_108) */
 	if (FALSE)
 #else
-	if (main_get_window_count() == 1)
+	if (main_get_window_count() == 1 && render_tuning_draws(_render_tuning_reflections_bit))
 #endif
 	{
 		if (structure_visibility_find_mirror(camera, &frustum, &mirror))"""),
@@ -15802,7 +15800,7 @@ FIXES_116["source/models/model_animations.c#unaligned"] = [
  """			this_keyframe_scale = PSP_UNALIGNED_REAL(&keyframe_scales[keyframe_index]);"""),
 ("""			next_keyframe_scale = keyframe_scales[keyframe_index+1];""",
  """			next_keyframe_scale = PSP_UNALIGNED_REAL(&keyframe_scales[keyframe_index+1]);"""),
-("""					orientation->translation = *((real_point3d *)(data+header->default_translations_offset)+node_index);""",
+("""					orientation->translation = animation_point_at((real_point3d const *)(data+header->default_translations_offset)+node_index);""",
  """					PSP_UNALIGNED_REAL3(&orientation->translation, (real_point3d const *)(data+header->default_translations_offset)+node_index);"""),
 ]
 
@@ -16604,7 +16602,7 @@ FIXES_119["source/structures/structure_render.c#surfacesort"] = [
 	struct structure_bsp *structure_bsp = global_structure_bsp_get();
 	short surface_index_index;
 
-	qsort_4byte(surface_indices, surface_count, compare_surface_indices);
+	structure_render_sort_surface_indices(surface_indices, surface_count);
 """,
  """#ifdef HALO_PSP
 #include <stdlib.h>
@@ -16683,6 +16681,14 @@ static int psp_surface_indices_ascending(
 		if (elements[k - 1] >= elements[k])
 			return 0;
 	return 1;
+}
+
+/* compare_surface_indices (a > b), which v0.9.2c's own sort dropped
+(cbbbeb23): the "surfaceqsort" and "surfacesortcheck" paths still sort with
+qsort_4byte as before */
+static boolean psp_compare_surface_indices(long a, long b)
+{
+	return a > b;
 }
 
 /* psp_fixups.py (build 119): qsort_4byte (cseries/sort.c) for
@@ -16835,7 +16841,7 @@ static void structure_render_dynamic_triangles_from_indices(
 			in_order = !psp_keep("surfaceinorderoff");
 		}
 		if (old)
-			qsort_4byte(surface_indices, surface_count, compare_surface_indices);
+			qsort_4byte(surface_indices, surface_count, psp_compare_surface_indices);
 		else if (check && surface_count > 1)
 		{
 			/* "surfacesortcheck": the old sort on a copy, the two compared */
@@ -16849,7 +16855,7 @@ static void structure_render_dynamic_triangles_from_indices(
 				psp_sort_surface_indices(surface_indices, surface_count);
 			if (copy)
 			{
-				qsort_4byte(copy, surface_count, compare_surface_indices);
+				qsort_4byte(copy, surface_count, psp_compare_surface_indices);
 				if (memcmp(copy, surface_indices, surface_count * sizeof(long)))
 					psp_surface_sort_mismatches++;
 				free(copy);
@@ -16864,7 +16870,7 @@ static void structure_render_dynamic_triangles_from_indices(
 		psp_surface_sorts++;
 	}
 #else
-	qsort_4byte(surface_indices, surface_count, compare_surface_indices);
+	structure_render_sort_surface_indices(surface_indices, surface_count);
 #endif
 """),
 ]
@@ -21871,13 +21877,13 @@ static inline float psp_floor_of_abs(float x)
 ]
 FIXES_129["source/models/model_animations.c#fraction"] = [
 ("""	fraction = (real)fmod((double)real_frame_index, 1.0);
-	frame_index = (short)fast_ftol((real)floor(fabs(real_frame_index)));""",
+	frame_index = (short)animation_frame_floor(fabs(real_frame_index));""",
  """#ifdef HALO_PSP
 	fraction = psp_fraction_of(real_frame_index);
 	frame_index = (short)fast_ftol(psp_floor_of_abs(real_frame_index));
 #else
 	fraction = (real)fmod((double)real_frame_index, 1.0);
-	frame_index = (short)fast_ftol((real)floor(fabs(real_frame_index)));
+	frame_index = (short)animation_frame_floor(fabs(real_frame_index));
 #endif"""),
 ("""	real fraction = (real)fmod((double)real_frame_index, 1.0);""",
  """#ifdef HALO_PSP
@@ -34190,8 +34196,8 @@ static void psp_lfs_count_directions(
 """),
 ("""			structure_lens_flare= TAG_BLOCK_GET_ELEMENT(&structure_bsp->lens_flares, marker->lens_flare_index, struct structure_lens_flare);
 
-			{
-				real_vector3d direction;""",
+#ifdef HALO_CONSOLE_RENDER_CACHES
+			cache_row= &lens_flare_marker_cache[""",
  """#ifdef HALO_PSP
 			if (psp_lfs_on > 0)
 			{
@@ -34235,8 +34241,8 @@ static void psp_lfs_count_directions(
 #endif
 			structure_lens_flare= TAG_BLOCK_GET_ELEMENT(&structure_bsp->lens_flares, marker->lens_flare_index, struct structure_lens_flare);
 
-			{
-				real_vector3d direction;"""),
+#ifdef HALO_CONSOLE_RENDER_CACHES
+			cache_row= &lens_flare_marker_cache["""),
 ("""			extern long psp_lens_flare_peak;
 
 			if (local_lens_flare_count > psp_lens_flare_peak)
@@ -39067,14 +39073,18 @@ FIXES_MEVISLAND["source/render/render_objects.c#mevisland"] = [
 	render_object_globals.rendered_object_count = structure_visibility_find_objects(
 """),
 ("""		object_mark_function);
+#endif
 
 	object_marker_end();
 """, """		object_mark_function);
+#endif
 
 	object_marker_end();
 	}
 """),
 ]
+# (v0.9.2c: upstream's ragdolls' find, HALO_PORT_RAGDOLLS, sits before the
+# marker's end, so the block holds it too; it needs Jolt, which the PSP hasn't)
 FIXES_WALKAPART["source/objects/objects.c#walkapart"] = [
 ("""void object_marker_begin(
 	void)
@@ -49618,7 +49628,7 @@ static void psp_wx_report(long now)
 
 	weather_particle_system_update(local_player_index);
 
-	for (type_index = 0;""",
+	/* port: tuning.effects = "minimal" leaves the rain and snow out, outside""",
  """	struct structure_bsp *structure = global_structure_bsp_get();
 	short type_index;
 #ifdef HALO_PSP
@@ -49637,7 +49647,7 @@ static void psp_wx_report(long now)
 	weather_particle_system_update(local_player_index);
 #endif
 
-	for (type_index = 0;"""),
+	/* port: tuning.effects = "minimal" leaves the rain and snow out, outside"""),
 ("""			build_sprites_end(&sprite_data);
 		}
 	}
@@ -52831,15 +52841,16 @@ FIXES_CHUPA090["source/interface/progress_bar.c#loadingscreen"] = [
 ]
 # The model vertices' debug display (new at 6eef2f3) keeps 128 KB of .bss for
 # a console command: the PSP takes the Xbox console's form, allocated the
-# first time the display is turned on
+# first time the display is turned on (v0.9.2c: upstream widened it to
+# HALO_CONSOLE, which the PSP doesn't define; the PSP joins that test)
 FIXES_CHUPA090["source/rasterizer/rasterizer.c#debugvertices"] = [
-("""#ifdef HALO_XBOX_CONSOLE
-	/* (the console: never on the stack""",
- """#if defined(HALO_XBOX_CONSOLE) || defined(HALO_PSP)
-	/* (the console: never on the stack"""),
-("""#ifdef HALO_XBOX_CONSOLE
+("""#if defined(HALO_XBOX_CONSOLE) || defined(HALO_CONSOLE)
+	/* (a console: never on the stack""",
+ """#if defined(HALO_XBOX_CONSOLE) || defined(HALO_CONSOLE) || defined(HALO_PSP)
+	/* (a console: never on the stack"""),
+("""#if defined(HALO_XBOX_CONSOLE) || defined(HALO_CONSOLE)
 	if (rasterizer_debug_model_vertices_enabled && !debug_vertices)""",
- """#if defined(HALO_XBOX_CONSOLE) || defined(HALO_PSP)
+ """#if defined(HALO_XBOX_CONSOLE) || defined(HALO_CONSOLE) || defined(HALO_PSP)
 	if (rasterizer_debug_model_vertices_enabled && !debug_vertices)"""),
 ]
 FIXES_CHUPA090["port/linux/game/structure_culling.h"] = [
