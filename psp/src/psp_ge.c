@@ -20692,6 +20692,120 @@ static int level_transparent_angle(const struct level_stream *stream, const unsi
 	return 1;
 }
 
+#if defined(PSP_SEEDUMP)
+/* d1-rd-see's dump (PSP_SEEDUMP=1, build only, emulator: the foreman's
+05:26 ask): every see-through level call of frames 301 and 601, as queued:
+its texture key, blend, vertices, counts, the copy it took (L LEVEL's, O the
+old copy, - none: dropped or wanted), the copy's origin and its lowest
+vertex in the world, and the draws it made (level, indices, depth nudge,
+compact). Written where the call is carried out (the ME's under gemeon:
+ordinary statics, as the queue's counters), logged by the main CPU at the
+frame's end (seedump_print). Off and on builds give rows to set side by side */
+#define SEEDUMP_ROWS 48
+#define SEEDUMP_DRAWS 4
+static struct seedump_row
+{
+	unsigned int frame, key, lowest, highest;
+	const void *vertices;
+	int vertex_count, draws;
+	long triangles;
+	short blend;
+	char path;
+	float u_scale, v_scale, origin[3], first[5];
+	unsigned char level[SEEDUMP_DRAWS], compact[SEEDUMP_DRAWS];
+	int index_count[SEEDUMP_DRAWS];
+	short depth[SEEDUMP_DRAWS];
+} seedump_rows[SEEDUMP_ROWS];
+static int seedump_count = 0;
+static unsigned long seedump_over = 0;
+static const struct level_stream *seedump_stream = NULL;
+static int seedump_from_level = 0;
+
+static void seedump_note(const void *vertices, int vertex_count, const unsigned short *indices, long triangle_count,
+	unsigned int key, float u_scale, float v_scale, short blend, int first_draw)
+{
+	struct seedump_row *r;
+	long i;
+	int k, axis;
+
+	if (ge_hot.stream_frame != 301 && ge_hot.stream_frame != 601)
+		return;
+	if (seedump_count >= SEEDUMP_ROWS)
+	{
+		seedump_over++;
+		return;
+	}
+	r = &seedump_rows[seedump_count++];
+	memset(r, 0, sizeof(*r));
+	r->frame = ge_hot.stream_frame;
+	r->key = key;
+	r->vertices = vertices;
+	r->vertex_count = vertex_count;
+	r->triangles = triangle_count;
+	r->blend = blend;
+	r->u_scale = u_scale;
+	r->v_scale = v_scale;
+	r->lowest = 0xFFFF;
+	for (i = 0; indices && i < triangle_count * 3; i++)
+	{
+		if (indices[i] < r->lowest) r->lowest = indices[i];
+		if (indices[i] > r->highest) r->highest = indices[i];
+	}
+	r->path = !seedump_stream ? '-' : seedump_from_level ? 'L' : 'O';
+	if (seedump_stream && r->lowest <= r->highest)
+	{
+		const struct ge_vertex *b = &seedump_stream->base[r->lowest];
+
+		for (axis = 0; axis < 3; axis++)
+		{
+			r->origin[axis] = seedump_stream->origin[axis];
+			r->first[2 + axis] = (&b->x)[axis] + seedump_stream->origin[axis];
+		}
+		r->first[0] = b->u;
+		r->first[1] = b->v;
+	}
+	r->draws = transparent_count - first_draw;
+	for (k = 0; k < r->draws && k < SEEDUMP_DRAWS; k++)
+	{
+		const struct transparent_draw *d = &transparent[first_draw + k];
+
+		r->level[k] = d->level;
+		r->index_count[k] = d->index_count;
+		r->depth[k] = d->depth_units;
+#if defined(PSP_DRAWBOX)
+		r->compact[k] = d->drawbox_compact;
+#endif
+	}
+}
+
+/* the main CPU's, at the frame's end once the ME's work is done */
+static void seedump_print(void)
+{
+	int n, k;
+
+	for (n = 0; n < seedump_count; n++)
+	{
+		const struct seedump_row *r = &seedump_rows[n];
+		char draws[96];
+		int at = 0;
+
+		draws[0] = 0;
+		for (k = 0; k < r->draws && k < SEEDUMP_DRAWS && at < (int)sizeof(draws) - 24; k++)
+			at += snprintf(draws + at, sizeof(draws) - at, " L%d i%d d%d c%d", r->level[k], r->index_count[k],
+				r->depth[k], r->compact[k]);
+		platform_log("seedump: frame %u #%d key %08x blend %d verts %p n %d tris %ld idx %u-%u scale %.3f %.3f "
+			"path %c origin %.2f %.2f %.2f low uv %.4f %.4f at %.3f %.3f %.3f; %d draws:%s",
+			r->frame, n, r->key, r->blend, r->vertices, r->vertex_count, r->triangles, r->lowest, r->highest,
+			r->u_scale, r->v_scale, r->path, r->origin[0], r->origin[1], r->origin[2], r->first[0], r->first[1],
+			r->first[2], r->first[3], r->first[4], r->draws, draws);
+	}
+	if (seedump_count || seedump_over)
+		platform_log("seedump: %d rows, %lu calls past the table", seedump_count, seedump_over);
+	seedump_count = 0;
+	seedump_over = 0;
+}
+#endif
+
 static void psp_ge_queue_level_transparent_body(const void *vertices, int vertex_count, const unsigned short *indices,
 	long triangle_count, unsigned int key, float u_scale, float v_scale, float u_offset, float v_offset, short blend,
 	const float *centroid)
@@ -20730,8 +20844,14 @@ static void psp_ge_queue_level_transparent_body(const void *vertices, int vertex
 	from_level = stream != NULL;
 	if (!stream)
 		stream = level_stream_get(vertices, NULL, vertex_count);
+#if defined(PSP_SEEDUMP)
+	seedump_from_level = from_level;
+#endif
 #else
 	stream = level_stream_get(vertices, NULL, vertex_count);
+#endif
+#if defined(PSP_SEEDUMP)
+	seedump_stream = stream;
 #endif
 	if (!stream)
 		return;
@@ -20936,8 +21056,16 @@ void psp_ge_queue_level_transparent(const void *vertices, int vertex_count, cons
 	GE_BENCH_SKIP();
 	ge_kind(KIND_LEVEL_SEETHROUGH); /* build 103 */
 	unsigned int start = ge_clock();
+#if defined(PSP_SEEDUMP)
+	int seedump_first = transparent_count;
+
+	seedump_stream = NULL;
+#endif
 
 	psp_ge_queue_level_transparent_body(vertices, vertex_count, indices, triangle_count, key, u_scale, v_scale, u_offset, v_offset, blend, centroid);
+#if defined(PSP_SEEDUMP)
+	seedump_note(vertices, vertex_count, indices, triangle_count, key, u_scale, v_scale, blend, seedump_first);
+#endif
 	seethrough_next_tint = 0xFFFFFFFF; /* build 116: this call's tint is used */
 	seethrough_next_shader = 0;
 	seethrough_next_doubled = 0;
@@ -27370,6 +27498,9 @@ static void frame_end_show(void)
 					walls_wanted[k].triangle);
 #endif
 			walls_wanted_count = 0;
+#if defined(PSP_SEEDUMP)
+			seedump_print();
+#endif
 			/* and the model buffers it wanted converted */
 			for (k = 0; k < converts_wanted_count; k++)
 			{

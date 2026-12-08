@@ -889,6 +889,10 @@ def compile_one(item):
     if drawbox and os.environ.get("PSP_DRAWBOX_SEEFLOAT", "") == "1":
         drawbox = drawbox + ["-DPSP_DRAWBOX_SEEFLOAT=1"]
     extra = extra + drawbox
+    # PSP_SEEDUMP=1 (d1-rd-see's dump, off and on builds alike): psp_ge.c logs
+    # every see-through level call of frames 301 and 601 as queued
+    if os.environ.get("PSP_SEEDUMP", "") == "1" and rel.replace("\\", "/").startswith("psp/src/"):
+        extra = extra + ["-DPSP_SEEDUMP=1"]
     defines = ["-Dmain=halo_main"] if src.endswith("shell/shell_xbox.c") else []
     if src.endswith("psp_bakecheck.c"):
         defines.append("-DPSP_BAKE_FORMAT=%d" % BAKE_FORMAT)
