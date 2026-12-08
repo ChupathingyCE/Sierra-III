@@ -1606,6 +1606,12 @@ struct emit_count_times
 	unsigned int records[2][EMIT_KINDS], items[2][EMIT_KINDS];
 	unsigned int mark, flush_before;
 	int open;                                /* the record being timed, or -1 */
+	/* step 2: a decal record's own time split: state words (the bind, the
+	texture level, blend and the rest of the state, its restore) and draw
+	words (the list taken, the vertices, the draw); the rest is the cull walk */
+	unsigned long long decal_state[2], decal_draw[2];
+	unsigned int part_mark;
+	int side;
 } __attribute__((aligned(64)));
 static struct emit_count_times emit_counts = { .open = -1 };
 static const char *const emit_kind_names[EMIT_KINDS] =
@@ -1683,8 +1689,29 @@ static __attribute__((noinline)) void emit_count_open(int side, int kind, const 
 	emit_counts.items[side][emit] += items > 0 ? (unsigned int)items : 0;
 	emit_counts.open = emit;
 	emit_counts.flush_before = (unsigned int)replay_kinds.ticks[side][REPLAY_FLUSH];
-	emit_counts.mark = replay_clock(side);
+	emit_counts.side = side;
+	emit_counts.mark = emit_counts.part_mark = replay_clock(side);
 }
+
+/* emitcount step 2: inside an open decal record, the time since the last mark
+to its state words (EMIT_PART_STATE) or draw words (EMIT_PART_DRAW), or left
+in the record's rest (EMIT_PART_REST); outside one, nothing */
+enum { EMIT_PART_REST, EMIT_PART_STATE, EMIT_PART_DRAW };
+static __attribute__((noinline)) void emit_count_decal(int part)
+{
+	int side = emit_counts.side;
+	unsigned int now;
+
+	if (emit_counts.open != EMIT_DECAL)
+		return;
+	now = replay_clock(side);
+	if (part == EMIT_PART_STATE)
+		emit_counts.decal_state[side] += now - emit_counts.part_mark;
+	else if (part == EMIT_PART_DRAW)
+		emit_counts.decal_draw[side] += now - emit_counts.part_mark;
+	emit_counts.part_mark = now;
+}
+#define EMIT_DECAL_MARK(part) do { if (emit_count_on) emit_count_decal(part); } while (0)
 
 /* emitcount: the open record's time, less the see-through flush run inside it */
 static __attribute__((noinline)) void emit_count_close(int side)
@@ -1968,6 +1995,11 @@ static void emit_count_report(int side, float rate, unsigned int frames)
 			(float)emit_counts.items[side][k] / frames, emit_item_names[k],
 			(float)emit_counts.queue[side][k] / rate / frames);
 	platform_log("%s", line);
+	platform_log("GE: emitcount parts, %s, us a frame: decals state %.0f, draw %.0f, rest (cull walk, record) %.0f",
+		side ? "the ME" : "the main CPU", (float)emit_counts.decal_state[side] / rate / frames,
+		(float)emit_counts.decal_draw[side] / rate / frames,
+		(float)(long long)(emit_counts.queue[side][EMIT_DECAL] - emit_counts.decal_state[side] -
+			emit_counts.decal_draw[side]) / rate / frames);
 }
 
 /* mekinds: the frames since the last report by kind, the largest first, each
@@ -2039,6 +2071,8 @@ static void replay_kinds_report(unsigned int frames)
 	memset(emit_counts.queue, 0, sizeof(emit_counts.queue));
 	memset(emit_counts.records, 0, sizeof(emit_counts.records));
 	memset(emit_counts.items, 0, sizeof(emit_counts.items));
+	memset(emit_counts.decal_state, 0, sizeof(emit_counts.decal_state));
+	memset(emit_counts.decal_draw, 0, sizeof(emit_counts.decal_draw));
 }
 
 /* build 112: "gemeon" (with gedefer): the run carried out as the Media
@@ -25125,8 +25159,10 @@ static void psp_ge_decal_body(void const *vertices, int quad_count, unsigned int
 			decals_wholly_left_out++;
 			return;
 		}
+		EMIT_DECAL_MARK(EMIT_PART_REST); /* emitcount step 2: the cull walk to the rest */
 		if (!psp_tex_bind(key, &alpha))
 			return;
+		EMIT_DECAL_MARK(EMIT_PART_STATE); /* the bind */
 #ifdef PSP_DEBUG_TOOLS
 		if (sdump_wanted())
 		{
@@ -25192,6 +25228,7 @@ static void psp_ge_decal_body(void const *vertices, int quad_count, unsigned int
 		}
 		quad_count = kept;
 		DECAL_PROBE(3);
+		EMIT_DECAL_MARK(EMIT_PART_DRAW); /* the list taken and the vertices */
 	}
 	{
 		/* build 58: the texture level by distance, as for the level (a hole
@@ -25286,6 +25323,7 @@ static void psp_ge_decal_body(void const *vertices, int quad_count, unsigned int
 	sceGuFog(fog_near, fog_far, fog);
 	sceGuColor(fragment);
 	level_model(origin);
+	EMIT_DECAL_MARK(EMIT_PART_STATE); /* texture level, blend, fog, colour, model */
 	if (permanent && decal_project && level_compact <= 0 &&
 		(project_start = decal_clock(), project_done = decal_project_draw(in, original_quads),
 		decal_project_us += (decal_clock() - project_start) * DECAL_TIMED_ONE_IN, project_done))
@@ -25296,6 +25334,7 @@ static void psp_ge_decal_body(void const *vertices, int quad_count, unsigned int
 			decals_project_fallback++;
 		sceGumDrawArray(GU_TRIANGLES, GU_TEXTURE_16BIT | GU_VERTEX_32BITF | GU_TRANSFORM_3D, quad_count * 6, NULL, out);
 	}
+	EMIT_DECAL_MARK(EMIT_PART_DRAW); /* the draw (or the projected draw) */
 	world_model();
 	sceGuTexLevelMode(tex_level_mode, tex_bias);
 	sceGuFog(fog_near, fog_far, fog_color);
@@ -25305,6 +25344,7 @@ static void psp_ge_decal_body(void const *vertices, int quad_count, unsigned int
 	sceGuDepthOffset(0);
 	sceGuDepthMask(GU_FALSE);
 	sceGuDisable(GU_TEXTURE_2D);
+	EMIT_DECAL_MARK(EMIT_PART_STATE); /* the state put back */
 	decals_drawn++;
 	DECAL_PROBE(4);
 }
