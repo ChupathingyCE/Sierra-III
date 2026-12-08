@@ -57739,18 +57739,19 @@ def tag_memo_forgets(tree):
     """TAGMEMO: the getters' words are forgotten wherever cache_files.c sets
     the instance table (a map's tags loading or leaving, the menus' tags
     joining them): each assignment is followed by the call. The count is the
-    check that none was missed."""
+    check that none was missed. FIXES_DIET2 is always on, so a cache_files.c
+    without psp_tag_memo_miss (its anchor missed) counts 0 and fails too: at
+    v0.9.2c it forgot at 0 settings and the build went on (task up-c2b)."""
     path = os.path.join(tree, "source/cache/cache_files.c")
     text = open(path, errors="surrogateescape").read()
-    if "psp_tag_memo_miss" not in text:
-        return 0
-    pattern = re.compile(r'^([ \t]*)global_tag_instances = [^;\n]*;[ \t]*$', re.M)
-    text, count = pattern.subn(lambda m: m.group(0) + "\n" + m.group(1) + "#ifdef HALO_PSP\n" + m.group(1) +
-                               "{ extern void psp_tag_memo_forget(void); psp_tag_memo_forget(); } "
-                               "/* psp_fixups.py (TAGMEMO) */\n" + m.group(1) + "#endif", text)
+    count = 0
+    if "psp_tag_memo_miss" in text:
+        pattern = re.compile(r'^([ \t]*)global_tag_instances = [^;\n]*;[ \t]*$', re.M)
+        text, count = pattern.subn(lambda m: m.group(0) + "\n" + m.group(1) + "#ifdef HALO_PSP\n" + m.group(1) +
+                                   "{ extern void psp_tag_memo_forget(void); psp_tag_memo_forget(); } "
+                                   "/* psp_fixups.py (TAGMEMO) */\n" + m.group(1) + "#endif", text)
     if count != 6:
-        sys.exit("psp_fixups: TAGMEMO: %d assignments of global_tag_instances in cache_files.c, not 6: "
-                 "check each still forgets the getters' words" % count)
+        return check_fail("psp_fixups: TAGMEMO: expected 6 settings, found %d" % count)
     open(path, "w", errors="surrogateescape").write(text)
     return count
 
