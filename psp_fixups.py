@@ -45823,9 +45823,14 @@ boolean stubbs_mode_active(void);
 FIXES_V091A["port/linux/src/xinput_sdl.c#testinput"] = [
 ("""		test_input_menu_keys(&input);
 		test_input_debug_camera(&input);
+		test_input_aim();
 """, """#ifndef HALO_PSP
 		test_input_menu_keys(&input);
 		test_input_debug_camera(&input);
+		/* (up-heap7 (d), the lead 2026-12-08 14:3x heap cut (4): test_input_aim
+		reads test_input_menu, the last live reader that kept its 4 KB in the
+		link) */
+		test_input_aim();
 #endif
 """),
 ("""		test_input_gamepad(&state->Gamepad);
