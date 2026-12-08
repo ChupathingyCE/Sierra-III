@@ -27,6 +27,7 @@
 #ifdef PSP_DRAWBOX_EMPTY
 /* PSP_DRAWBOX_EMPTY=1 (psp_build.py; d1bake-boot's bisect): the engine's two
  * calls kept, the unit's body left out */
+#include "drawbox_level.h"
 struct structure_bsp;
 void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index) { (void)bsp; (void)bsp_index; }
 void drawbox_level_free(void) {}
@@ -924,3 +925,21 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 }
 
 #endif /* PSP_DRAWBOX_EMPTY */
+
+/* d1-origin's hop count (merged for d1-pass): built in both forms, as
+ * psp_ge.c's hop block calls it under PSP_DRAWBOX */
+static unsigned long drawbox_level_hops;
+
+void drawbox_level_origin_hop(const float held_at[3])
+{
+	/* TODO(d1-pass): rewrite the material matrix table (d1-bake's) relative
+	 * to held_at once d1-pass draws the level from it; until then this only
+	 * counts (task d1-origin) */
+	(void)held_at;
+	drawbox_level_hops++;
+}
+
+unsigned long drawbox_level_hop_count(void)
+{
+	return drawbox_level_hops;
+}

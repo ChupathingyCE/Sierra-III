@@ -29,4 +29,11 @@ void drawbox_level_free(void);
 /* the material matrix table rewritten from a new held origin (spec section 4) */
 void drawbox_level_matrices(float const origin[3]);
 
+/* the held origin moved to held_at (a point of the 8-unit grid; also called
+ * once when it is first set): the level's material matrix table is relative
+ * to it and is rewritten here */
+void drawbox_level_origin_hop(const float held_at[3]);
+/* calls of drawbox_level_origin_hop since the map began, for the 300-frame line */
+unsigned long drawbox_level_hop_count(void);
+
 #endif
