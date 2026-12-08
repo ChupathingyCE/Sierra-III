@@ -25765,6 +25765,167 @@ static void light_split_carry_root(float p[3][3], float uv[3][2], const unsigned
 	light_split_carry(c, normal, 0, out, kept_count, cut_count);
 }
 
+#if defined(PSP_DRAWBOX)
+/* d1-rd-light: the lit surface from LEVEL, no copy, as d1-rd-shadow's wall.
+Its material by the vertices (drawbox_level_find); the stencil bake's swap on
+LEVEL's terms (the wall's original + added equal to the material's pooled
+count; bake_substitute reads only the wall); then the swapped triangles'
+vertices lowest..highest decoded (drawbox_see_fill) and their normal words
+(drawbox_level_normal) into the display list, base[i] and normals[i] vertex i,
+origin LEVEL's held one. So the cone test, the split, the reach memo, the
+corners and mode 2's pieces read material + index as they read a copy.
+"drawboxcmp": each decoded vertex and normal word against the old copy's
+(positions in the world). One line a report window, printed by the main
+CPU's report, as the draw may be the ME's */
+static unsigned long drawbox_light_calls, drawbox_light_found, drawbox_light_missed, drawbox_light_past,
+	drawbox_light_no_room, drawbox_light_baked, drawbox_light_compact, drawbox_light_unheld,
+	drawbox_light_corners, drawbox_light_nocopy, drawbox_light_normal_mismatches;
+static float drawbox_light_position_worst, drawbox_light_uv_worst;
+static unsigned int drawbox_light_window;
+
+static void drawbox_light_line(void)
+{
+	if (!drawbox_light_calls)
+		return;
+	platform_log("drawbox light: frames %u-%u: %lu calls, %lu found on LEVEL, %lu not found, %lu past the pool, "
+		"%lu no room, %lu baked; mode 1 %lu compact, %lu unheld; cmp %lu vertices, %lu no copy, worst position %.6f "
+		"uv %.6f, %lu normal mismatches",
+		drawbox_light_window, ge_hot.stream_frame, drawbox_light_calls, drawbox_light_found, drawbox_light_missed,
+		drawbox_light_past, drawbox_light_no_room, drawbox_light_baked, drawbox_light_compact, drawbox_light_unheld,
+		drawbox_light_corners, drawbox_light_nocopy, (double)drawbox_light_position_worst,
+		(double)drawbox_light_uv_worst, drawbox_light_normal_mismatches);
+	drawbox_light_calls = drawbox_light_found = drawbox_light_missed = drawbox_light_past = 0;
+	drawbox_light_no_room = drawbox_light_baked = drawbox_light_compact = drawbox_light_unheld = 0;
+	drawbox_light_corners = drawbox_light_nocopy = drawbox_light_normal_mismatches = 0;
+	drawbox_light_position_worst = drawbox_light_uv_worst = 0.0f;
+	drawbox_light_window = ge_hot.stream_frame;
+}
+
+static void drawbox_light_compare(const void *vertices, const struct level_stream *copy, unsigned int lowest,
+	unsigned int highest)
+{
+	const struct level_stream *old = level_stream_find(vertices);
+	unsigned int i;
+	int axis;
+
+	if (!old)
+	{
+		drawbox_light_nocopy++;
+		return;
+	}
+	for (i = lowest; i <= highest && (int)i < old->count; i++)
+	{
+		const struct ge_vertex *a = &copy->base[i], *b = &old->base[i];
+		float du = fabsf(a->u - b->u), dv = fabsf(a->v - b->v);
+
+		for (axis = 0; axis < 3; axis++)
+		{
+			float d = fabsf((&a->x)[axis] + copy->origin[axis] - ((&b->x)[axis] + old->origin[axis]));
+
+			if (d > drawbox_light_position_worst)
+				drawbox_light_position_worst = d;
+		}
+		if (du > drawbox_light_uv_worst) drawbox_light_uv_worst = du;
+		if (dv > drawbox_light_uv_worst) drawbox_light_uv_worst = dv;
+		if (old->normals && copy->normals[i] != old->normals[i])
+			drawbox_light_normal_mismatches++;
+		drawbox_light_corners++;
+	}
+}
+
+static struct level_stream *drawbox_light_stream(const void *vertices, const unsigned short **indices,
+	long *triangle_count, int *vertex_count)
+{
+	struct drawbox_material const *material = drawbox_level_find(vertices);
+	struct level_stream swap, *copy;
+	struct ge_vertex *room;
+	unsigned int *normals, lowest, highest, i;
+	const void *pool;
+	const unsigned int *matrix_words;
+	float uv_scale[2];
+	int pooled;
+
+	drawbox_light_calls++;
+	if (!material)
+	{
+		drawbox_light_missed++;
+		return NULL;
+	}
+	drawbox_light_found++;
+	pooled = drawbox_level_draw_words(material, &pool, uv_scale, &matrix_words);
+	memset(&swap, 0, sizeof(swap));
+	swap.bake = bake_wall_of((unsigned int)stream_key(vertices));
+	if (swap.bake && swap.bake->original + swap.bake->added == (unsigned int)pooled)
+	{
+		const unsigned short *swapped = bake_substitute(&swap, *indices, triangle_count, 0);
+
+		if (swapped != *indices)
+		{
+			*indices = swapped;
+			*vertex_count = pooled;
+			drawbox_light_baked++;
+		}
+	}
+	drawbox_see_range(*indices, *triangle_count, &lowest, &highest);
+	if (highest < lowest)
+		return NULL;
+	copy = (struct level_stream *)list_take((int)(sizeof(struct level_stream) + 15) & ~15);
+	room = copy ? (struct ge_vertex *)list_take((int)((highest - lowest + 1) * sizeof(struct ge_vertex))) : NULL;
+	normals = room ? (unsigned int *)list_take((int)((highest - lowest + 1) * sizeof(unsigned int))) : NULL;
+	if (!normals)
+	{
+		drawbox_light_no_room++;
+		return NULL;
+	}
+	copy = drawbox_see_fill(material, lowest, highest, room, copy, &drawbox_light_past);
+	if (!copy)
+		return NULL;
+	for (i = lowest; i <= highest; i++)
+		normals[i - lowest] = drawbox_level_normal(material, (int)i);
+	copy->normals = normals - lowest;
+	if (drawboxcmp_on < 0)
+		drawboxcmp_on = psp_keep("drawboxcmp") != 0;
+	if (drawboxcmp_on)
+		drawbox_light_compare(vertices, copy, lowest, highest);
+	return copy;
+}
+
+/* mode 1 from LEVEL's pool, as drawbox_shadow_compact_matrix: only while the
+held origin is ge_eye. A projected cone's texture matrix takes the position
+(GU_POSITION), the pool's s/32768, so a copy of it is pre-multiplied by the
+lattice's (p = s/32768 * COMPACT_STEP * 32768 + compact_origin - held
+origin); the float pieces after keep the original. uv_scale for the base
+texture's coordinates, applied with sceGuTexScale as compact_begin does */
+static int drawbox_light_compact_matrix(const struct level_stream *stream, const ScePspFMatrix4 *cone,
+	ScePspFMatrix4 *m, const void **pool, const unsigned int **matrix_words, float uv_scale[2])
+{
+	float lattice[3], held[3], *f = (float *)m;
+	int i, c;
+
+	drawbox_level_origin(held);
+	if (held[0] != ge_eye[0] || held[1] != ge_eye[1] || held[2] != ge_eye[2])
+	{
+		drawbox_light_unheld++;
+		return 0;
+	}
+	if (drawbox_level_draw_words((struct drawbox_material const *)stream->source, pool, uv_scale, matrix_words) <= 0 ||
+		!drawbox_level_compact_origin((struct drawbox_material const *)stream->source, lattice))
+		return 0;
+	if (cone)
+	{
+		*m = *cone;
+		for (c = 0; c < 4; c++)
+			for (i = 0; i < 3; i++)
+			{
+				f[12 + c] += f[4 * i + c] * (lattice[i] - held[i]);
+				f[4 * i + c] *= COMPACT_STEP * 32768.0f;
+			}
+	}
+	drawbox_light_compact++;
+	return 1;
+}
+#endif
+
 static void psp_ge_light_draw_body(const void *vertices, int vertex_count, const unsigned short *indices, long triangle_count,
 	unsigned int base_key)
 {
@@ -25790,7 +25951,11 @@ static void psp_ge_light_draw_body(const void *vertices, int vertex_count, const
 		return;
 	}
 	cut_store_begin(&light_pieces, cut_corners, MAXIMUM_CUT_CORNERS, CUT_OTHER);
+#if defined(PSP_DRAWBOX)
+	stream = drawbox_light_stream(vertices, &indices, &triangle_count, &vertex_count);
+#else
 	stream = level_stream_find(vertices);
+#endif
 	if (!stream)
 		return;
 	/* the light from the copy's origin, as its positions are
@@ -26241,8 +26406,32 @@ static void psp_ge_light_draw_body(const void *vertices, int vertex_count, const
 		sceGuColor(light.gel ? light_color_gel(gel_sum[0] / (float)(whole_count * 3),
 			gel_sum[1] / (float)(whole_count * 3), gel_sum[2] / (float)(whole_count * 3)) :
 			light_color(reach_sum / (float)(whole_count * 3)));
+#if defined(PSP_DRAWBOX)
+		{
+			ScePspFMatrix4 compact_cone;
+			const void *pool = NULL;
+			const unsigned int *matrix_words = NULL;
+			float uv_scale[2];
+
+			if (drawbox_light_compact_matrix(stream, cone_tex ? &cone_projection : NULL, &compact_cone, &pool,
+				&matrix_words, uv_scale))
+			{
+				if (cone_tex)
+					sceGuSetMatrix(GU_TEXTURE, &compact_cone);
+				sceGuTexScale(uv_scale[0], uv_scale[1]);
+				drawbox_shadow_compact_draw(pool, matrix_words, (int)whole_count * 3, whole, stream->origin);
+				sceGuTexScale(1.0f, 1.0f);
+				if (cone_tex)
+					sceGuSetMatrix(GU_TEXTURE, &cone_projection);
+			}
+			else
+				sceGumDrawArray(GU_TRIANGLES, GU_TEXTURE_32BITF | GU_VERTEX_32BITF | GU_INDEX_16BIT | GU_TRANSFORM_3D,
+					(int)whole_count * 3, whole, stream->base);
+		}
+#else
 		sceGumDrawArray(GU_TRIANGLES, GU_TEXTURE_32BITF | GU_VERTEX_32BITF | GU_INDEX_16BIT | GU_TRANSFORM_3D,
 			(int)whole_count * 3, whole, stream->base);
+#endif
 		sceGuColor(0xFFFFFFFF);
 		light_index_triangles += whole_count;
 	}
@@ -29406,6 +29595,7 @@ static void frame_end_show(void)
 						drawbox_flush_compact, drawbox_flush_unheld);
 				drawbox_flush_compact = drawbox_flush_unheld = 0;
 				drawbox_shadow_line(); /* d1-rd-shadow: here, as the draw may be the ME's */
+				drawbox_light_line(); /* d1-rd-light: likewise */
 #endif
 				if (level_pretouches)
 					platform_log("GE: levelpretouch: %lu level copies built as their draws were written down, %lu without room",
