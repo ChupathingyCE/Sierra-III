@@ -848,6 +848,19 @@ def defines_missed():
     return sorted((os.path.basename(src), d) for src, (tested, given) in DEFINES_SEEN.items()
                   for d in (tested & given_any) - given)
 
+def report_defines_missed():
+    """Each defines_missed() pair printed as an error; returns them, so main stops before the link (lesson
+    psp-unit-define: a warning here was read past, and the unit built with its switch off)"""
+    missed = defines_missed()
+    for unit, define in missed:
+        print("psp_build: error: %s tests %s, which this build gives other units but not this one (psp_build.py's "
+              "defines for it)" % (unit, define))
+    return missed
+
+def refuse_defines_missed(missed):
+    if missed:
+        sys.exit("not linking: %d units test a define they aren't given (psp_build: error lines above)" % len(missed))
+
 def compile_one(item):
     src, flags, extra = item
     rel = os.path.relpath(src, HERE) if src.startswith("/") else src
@@ -1633,9 +1646,7 @@ def main():
     with open(os.path.join(OUT, "compile_errors.txt"), "w") as f:
         for s, e in bad:
             f.write("=== %s\n%s\n" % (s, e))
-    for unit, define in defines_missed():
-        print("psp_build: warning: %s tests %s, which this build gives other units but not this one (psp_build.py's "
-              "defines for it)" % (unit, define))
+    missed = report_defines_missed()
     print("compiled %d of %d%s" % (len(results) - len(bad), len(results),
           "; failures in compile_errors.txt: " + ", ".join(os.path.basename(s) for s, e in bad) if bad else ""))
     if LTO_OBJS:
@@ -1646,6 +1657,7 @@ def main():
               ", ".join(sorted(os.path.relpath(o, OBJ) for o in plain)) if plain else ""))
     if bad:
         sys.exit("not linking: %d units failed to compile" % len(bad))
+    refuse_defines_missed(missed)
     if not MULTIPLAYER:
         seed_profile(items)
     if PGO == "use":
