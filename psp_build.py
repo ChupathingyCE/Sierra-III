@@ -958,6 +958,10 @@ def compile_one(item):
     # block would then name phases it can't see)
     if FRAMEPIC and not rel.replace("\\", "/").endswith(("source/objects/objects.c", "source/physics/physics.c")):
         extra = extra + ["-DHALO_PERF_LOG=1"]
+    # PSP_VBWATCH: psp_memory.c is built here, not by the plain-C command below
+    # (upheap5-on 48151630406 linked no vb_table with the define put there)
+    if VBWATCH and src.endswith("psp_memory.c"):
+        extra = extra + ["-DPSP_VBWATCH=1"]
     cmd = PSP + flags + extra + defines + ["-include", os.path.join(HERE, "psp_post.h"), "-c", src, "-o", out]
     if src.endswith(("psp_sdl.c", "psp_libc.c", "psp_ge.c", "psp_tex.c", "psp_vfpu.c", "psp_vfpu_quat.c", "psp_vfputrig.c", "psp_menu.c", "psp_geo.c", "psp_anim.c",
                      "psp_debug.c", "psp_me.c", "psp_trace.c", "psp_crash.c", "psp_watch.c", "psp_net.c", "psp_net_adhoc.c",
@@ -982,7 +986,6 @@ def compile_one(item):
                ["-DPSP_RECON=1"] if RECON else []) + (
                ["-DPSP_PADPATH=1"] if PADPATH else []) + (
                ["-DPSP_HEAPWATCH=1"] if HEAPWATCH and src.endswith("psp_libc.c") else []) + (
-               ["-DPSP_VBWATCH=1"] if VBWATCH and src.endswith("psp_memory.c") else []) + (
                ["-DPSP_FRAMEPIC=1"] if FRAMEPIC else []) + (
                ["-DPSP_MEPROBE=1"] if MEPROBE else []) + (
                ["-DPSP_MEAICOL=1"] if MEAICOL and src.endswith("psp_me.c") else []) + (
