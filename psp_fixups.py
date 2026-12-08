@@ -12875,11 +12875,41 @@ upstream's own in-place mode, below, on for this file only */
 FIXES_CHUPA["source/saved games/game_state_xbox.c#storage"] = [
 ("""#define PERSISTENT_STORAGE_BUFFER_SIZE (128*1024)""",
  """#ifdef HALO_PSP
-/* psp_fixups.py (FIXES_CHUPA #storage): the zeroes' 16 KB; the reads loop */
-#define PERSISTENT_STORAGE_BUFFER_SIZE (16*1024)
+/* psp_fixups.py (FIXES_CHUPA #storage): 4 KB; the zeroes (#zeroes) and the reads loop */
+#define PERSISTENT_STORAGE_BUFFER_SIZE (4*1024)
 #else
 #define PERSISTENT_STORAGE_BUFFER_SIZE (128*1024)
 #endif"""),
+]
+# up-heap7 (b) (the lead 2026-12-08 14:3x, heap cut (4)): the buffer is 4 KB
+# on the PSP (#storage above, was 16 KB from up-heap3), so the 16 KB of zeroes
+# that open a new savegame.bin go in 4 KB pieces from it: the same 16 KB on
+# disk, three more writes when the file is made, -12,288 B of .bss
+FIXES_CHUPA["source/saved games/game_state_xbox.c#zeroes"] = [
+("""				memset(zeroes, 0, ZEROES_SIZE);
+				if (!WriteFile(file, zeroes, ZEROES_SIZE, &bytes_written, NULL) ||
+					bytes_written != ZEROES_SIZE ||
+""",
+ """#ifdef HALO_PSP
+				/* psp_fixups.py (FIXES_CHUPA #zeroes): ZEROES_SIZE in
+				PERSISTENT_STORAGE_BUFFER_SIZE pieces (4 KB on the PSP) */
+				boolean zeroes_written = TRUE;
+				long zeroes_left;
+				typedef char zeroes_in_pieces[(ZEROES_SIZE % PERSISTENT_STORAGE_BUFFER_SIZE) == 0 ? 1 : -1];
+				memset(zeroes, 0, PERSISTENT_STORAGE_BUFFER_SIZE);
+				for (zeroes_left = ZEROES_SIZE; zeroes_written && zeroes_left > 0;
+					zeroes_left -= PERSISTENT_STORAGE_BUFFER_SIZE)
+				{
+					zeroes_written = WriteFile(file, zeroes, PERSISTENT_STORAGE_BUFFER_SIZE, &bytes_written, NULL) &&
+						bytes_written == PERSISTENT_STORAGE_BUFFER_SIZE;
+				}
+				if (!zeroes_written ||
+#else
+				memset(zeroes, 0, ZEROES_SIZE);
+				if (!WriteFile(file, zeroes, ZEROES_SIZE, &bytes_written, NULL) ||
+					bytes_written != ZEROES_SIZE ||
+#endif
+"""),
 ]
 # (game_state.c's own copy is skipped upstream since 0.9.1a when the image is
 # the game state: FIXES_CHUPA's #image pair there retired)

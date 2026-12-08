@@ -546,6 +546,12 @@ PSP = ["psp-gcc", "-G%d" % SMALLDATA, GAME_OPT, "-march=allegrex", "-ffp-contrac
        # halo_port_features.h:164-174 turns off only under HALO_CONSOLE (the
        # PSP builds as HALO_ANDROID): off, as on the consoles
        "-DHALO_CONSOLE_NO_DRAW_HASH=1", "-DHALO_CONSOLE_NO_GPU_TRACE=1",
+       # up-heap7 (a) (the lead 2026-12-08 14:3x, heap cut (4)): the consoles'
+       # high-res text switch (halo_port_features.h:75-80): terminal.c's
+       # drop-down console (TERMINAL_DROPDOWN, ~14-16 KB) and the high-res
+       # text/HUD hooks go; the PSP has no keyboard to open it, and draws
+       # retail's console and the maps' own fonts
+       "-DHALO_CONSOLE_NO_HIRES=1",
        # up-heap3 (the lead 2026-12-08 12:3x): Forge, the multiplayer bots and
        # their navigation, which halo_port_features.h (:189-191, :341-361)
        # leaves out only on the consoles, out of the campaign build as there
