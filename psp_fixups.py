@@ -12836,6 +12836,16 @@ FIXES_CHUPA["source/cache/physical_memory_map.h#window"] = [
 #else
 #define TAG_CACHE_SIZE 0x1600000
 #endif"""),
+# (v0.9.2c: the window is made TAG_CACHE_MAXIMUM_SIZE, 0x1648000 for the
+# Japanese build's maps, and 0x09600000 + 22 MB is past the PSP's RAM, so
+# XPhysicalAlloc gave NULL and b30's tags were read into 0x0: upb3-c2
+# 48091197949, csmemset +0x6c after cseries.c #279's "buffer" assert. The
+# PSP keeps its window's size, as upstream's consoles do, and refuses
+# those maps plainly: cache_files.c's build check)
+("""#ifdef HALO_CONSOLE_XBOX_TAG_CACHE
+#define TAG_CACHE_MAXIMUM_SIZE TAG_CACHE_SIZE""",
+ """#if defined(HALO_CONSOLE_XBOX_TAG_CACHE) || defined(HALO_PSP)
+#define TAG_CACHE_MAXIMUM_SIZE TAG_CACHE_SIZE"""),
 ]
 # ChupathingyCE names a code address with the dynamic loader's dladdr
 # (posix_describe_address, for the game's stack dump); the PSP has none
