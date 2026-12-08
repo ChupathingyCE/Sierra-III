@@ -1612,8 +1612,16 @@ struct emit_count_times
 	unsigned long long decal_state[2], decal_draw[2];
 	unsigned int part_mark;
 	int side;
+	/* step 3: the see-through flush's items by derived kind (EMIT_FLUSH_*):
+	items, distinct bitmap keys and blend states within each flush (summed
+	over flushes), and their state and draw time */
+	unsigned long long flush_state[2][4], flush_draw[2][4];
+	unsigned int flush_items[2][4], flush_keys[2][4], flush_states[2][4], flush_runs[2];
+	unsigned int flush_mark;
+	int flush_kind;                          /* the item being timed, or -1 */
 } __attribute__((aligned(64)));
-static struct emit_count_times emit_counts = { .open = -1 };
+static struct emit_count_times emit_counts = { .open = -1, .flush_kind = -1 };
+static const char *const emit_flush_names[4] = { "contrails", "particles", "level", "models" };
 static const char *const emit_kind_names[EMIT_KINDS] =
 {
 	"contrails", "sprites", "decals", "see-through queued", "see-through level queued", "tint"
@@ -2000,6 +2008,26 @@ static void emit_count_report(int side, float rate, unsigned int frames)
 		(float)emit_counts.decal_draw[side] / rate / frames,
 		(float)(long long)(emit_counts.queue[side][EMIT_DECAL] - emit_counts.decal_state[side] -
 			emit_counts.decal_draw[side]) / rate / frames);
+	/* step 3: the see-through flush by item kind, beside mekinds' flush
+	total (the items' state + draw are inside it; the rest is the sort, the
+	served ring, skipped items and the flush's own state) */
+	{
+		unsigned long long timed = 0;
+
+		for (k = 0; k < 4; k++)
+			timed += emit_counts.flush_state[side][k] + emit_counts.flush_draw[side][k];
+		length = snprintf(line, sizeof(line), "GE: emitcount flush, %s, a frame (%.2f flushes): all %.0f us, items' %.0f us;",
+			side ? "the ME" : "the main CPU", (float)emit_counts.flush_runs[side] / frames,
+			(float)replay_kinds.ticks[side][REPLAY_FLUSH] / rate / frames, (float)timed / rate / frames);
+		for (k = 0; k < 4 && length < (int)sizeof(line); k++)
+			length += snprintf(line + length, sizeof(line) - length,
+				" %s %.1f items %.1f keys %.1f states, state %.0f us draw %.0f us;", emit_flush_names[k],
+				(float)emit_counts.flush_items[side][k] / frames, (float)emit_counts.flush_keys[side][k] / frames,
+				(float)emit_counts.flush_states[side][k] / frames,
+				(float)emit_counts.flush_state[side][k] / rate / frames,
+				(float)emit_counts.flush_draw[side][k] / rate / frames);
+		platform_log("%s", line);
+	}
 }
 
 /* mekinds: the frames since the last report by kind, the largest first, each
@@ -2073,6 +2101,12 @@ static void replay_kinds_report(unsigned int frames)
 	memset(emit_counts.items, 0, sizeof(emit_counts.items));
 	memset(emit_counts.decal_state, 0, sizeof(emit_counts.decal_state));
 	memset(emit_counts.decal_draw, 0, sizeof(emit_counts.decal_draw));
+	memset(emit_counts.flush_state, 0, sizeof(emit_counts.flush_state));
+	memset(emit_counts.flush_draw, 0, sizeof(emit_counts.flush_draw));
+	memset(emit_counts.flush_items, 0, sizeof(emit_counts.flush_items));
+	memset(emit_counts.flush_keys, 0, sizeof(emit_counts.flush_keys));
+	memset(emit_counts.flush_states, 0, sizeof(emit_counts.flush_states));
+	memset(emit_counts.flush_runs, 0, sizeof(emit_counts.flush_runs));
 }
 
 /* build 112: "gemeon" (with gedefer): the run carried out as the Media
@@ -20817,6 +20851,78 @@ static void transparent_occluder_depth(int index)
 	sceGuPixelMask(0);
 }
 
+/* emitcount step 3 (task e-count): the see-through flush's items, counted only
+in a flush the replay times (mekinds' replay_timing, its side). Distinct keys
+and blend states are within a flush, the first EMIT_FLUSH_SEEN of each a kind
+told apart (past that each counts as new) */
+#define EMIT_FLUSH_SEEN 64
+static unsigned int emit_flush_seen_keys[4][EMIT_FLUSH_SEEN], emit_flush_seen_states[4][EMIT_FLUSH_SEEN];
+static unsigned char emit_flush_key_count[4], emit_flush_state_count[4];
+
+static __attribute__((noinline)) void emit_flush_open(void)
+{
+	emit_counts.flush_kind = -1;
+	if (!replay_timing)
+		return;
+	memset(emit_flush_key_count, 0, sizeof(emit_flush_key_count));
+	memset(emit_flush_state_count, 0, sizeof(emit_flush_state_count));
+	emit_counts.flush_runs[replay_timing_side]++;
+}
+
+/* 1 if word is new to seen (count of them), and kept while there's room */
+static int emit_flush_new(unsigned int *seen, unsigned char *count, unsigned int word)
+{
+	int k;
+
+	for (k = 0; k < *count; k++)
+		if (seen[k] == word)
+			return 0;
+	if (*count < EMIT_FLUSH_SEEN)
+		seen[(*count)++] = word;
+	return 1;
+}
+
+/* an item's state words begin: its kind derived, its key and blend state
+counted; the time since the flush's last mark is left out */
+static __attribute__((noinline)) void emit_flush_item(const struct transparent_draw *draw)
+{
+	int side = replay_timing_side, kind;
+	unsigned int state;
+
+	if (!replay_timing)
+		return;
+	kind = draw->sprites ? (draw->strip ? 0 : 1) : draw->level ? 2 : 3;
+	state = (unsigned int)(unsigned short)draw->blend | (unsigned int)draw->tint_model << 16 |
+		(unsigned int)draw->doubled << 24 | (draw->clut ? 1u << 25 : 0);
+	emit_counts.flush_items[side][kind]++;
+	emit_counts.flush_keys[side][kind] += emit_flush_new(emit_flush_seen_keys[kind], &emit_flush_key_count[kind], draw->key);
+	emit_counts.flush_states[side][kind] += emit_flush_new(emit_flush_seen_states[kind], &emit_flush_state_count[kind], state);
+	emit_counts.flush_kind = kind;
+	emit_counts.flush_mark = replay_clock(side);
+}
+
+/* the open item's time since the last mark to its state words (EMIT_PART_STATE)
+or draw words (EMIT_PART_DRAW); EMIT_PART_REST closes it (an item left out
+after its bind keeps what it took as state) */
+static __attribute__((noinline)) void emit_flush_mark(int part)
+{
+	int side = replay_timing_side, kind = emit_counts.flush_kind;
+	unsigned int now;
+
+	if (kind < 0)
+		return;
+	now = replay_clock(side);
+	if (part == EMIT_PART_DRAW)
+		emit_counts.flush_draw[side][kind] += now - emit_counts.flush_mark;
+	else
+		emit_counts.flush_state[side][kind] += now - emit_counts.flush_mark;
+	emit_counts.flush_mark = now;
+	if (part == EMIT_PART_REST)
+		emit_counts.flush_kind = -1;
+}
+#define EMIT_FLUSH_ITEM(draw) do { if (emit_count_on) emit_flush_item(draw); } while (0)
+#define EMIT_FLUSH_MARK(part) do { if (emit_count_on) emit_flush_mark(part); } while (0)
+
 static void transparent_flush_body(void)
 {
 	int saved_limit = list_limit;
@@ -20861,6 +20967,8 @@ static void transparent_flush_body(void)
 	sceGuTexWrap(GU_REPEAT, GU_REPEAT);
 	sceGuColor(0xFFFFFFFF);
 	sceGumMatrixMode(GU_MODEL);
+	if (emit_count_on)
+		emit_flush_open(); /* emitcount step 3 */
 	for (index = 0; index < transparent_count; index++)
 	{
 		struct transparent_draw const *draw = &transparent[transparent_order[index]];
@@ -20939,6 +21047,7 @@ static void transparent_flush_body(void)
 		if (draw->occluder && draw->occluder != occluder_drawn)
 			transparent_occluder_depth(index);
 		occluder_drawn = draw->occluder;
+		EMIT_FLUSH_ITEM(draw); /* emitcount step 3: the item's state words from here (the bind on) */
 		if ((draw->first_person ? list_full_first_person() : list_full()) || (draw->level && overlays_off) ||
 			!psp_tex_bind(draw->key, NULL))
 			continue;
@@ -21100,6 +21209,7 @@ static void transparent_flush_body(void)
 		draws carry their own) */
 		if (draw->color != 0xFFFFFFFF && !draw->sprites && !draw->colored)
 			sceGuColor(flat_color ? flat_color : draw->color);
+		EMIT_FLUSH_MARK(EMIT_PART_STATE); /* the bind and the item's state */
 		if (draw->sprites)
 			/* (build 113: a contrail is a strip; sprites and widgets lists) */
 			sceGumDrawArray(draw->strip ? GU_TRIANGLE_STRIP : GU_TRIANGLES,
@@ -21125,6 +21235,7 @@ static void transparent_flush_body(void)
 				sceGumDrawArray(GU_TRIANGLES, GU_TEXTURE_32BITF | middle | GU_VERTEX_32BITF | GU_TRANSFORM_3D,
 					draw->cut_count, NULL, draw->cut_vertices);
 		}
+		EMIT_FLUSH_MARK(EMIT_PART_DRAW); /* the draw */
 		if (draw->color != 0xFFFFFFFF && !draw->sprites && !draw->colored)
 			sceGuColor(0xFFFFFFFF);
 		if (draw->one_sided)
@@ -21157,6 +21268,7 @@ static void transparent_flush_body(void)
 			sceGuEnable(GU_DEPTH_TEST);
 		else if (draw->sky)
 			sceGuDepthRange(WORLD_DEPTH_NEAR, 0);
+		EMIT_FLUSH_MARK(EMIT_PART_REST); /* the state put back, as state; the item closed */
 		transparent_drawn++;
 	}
 	world_model();
