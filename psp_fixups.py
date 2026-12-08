@@ -15845,7 +15845,7 @@ FIXES_118["source/units/units.c#verify"] = [
 {
 	char buffer[512];
 
-	if (!unit_vectors_are_valid(unit_index))""",
+	/* port: a console's release-style build (HALO_ASSERTS_COMPILED_OUT)""",
  """static void unit_verify_vectors(
 	long unit_index,
 	char const *debugstring)
@@ -15863,7 +15863,7 @@ FIXES_118["source/units/units.c#verify"] = [
 			return;
 	}
 #endif
-	if (!unit_vectors_are_valid(unit_index))"""),
+	/* port: a console's release-style build (HALO_ASSERTS_COMPILED_OUT)"""),
 ]
 # build 118 (X9): the level sphere queries' answers remembered. A query
 # (collision_bsp_test_sphere: a biped's or vehicle's features as it moves, a
@@ -16168,13 +16168,13 @@ FIXES_118["source/units/bipeds.c#verify"] = [
 	long biped_index,
 	char const *state)
 {
-	struct biped_datum *biped = biped_get(biped_index);
+	struct biped_datum *biped;
 """,
  """static void biped_verify_object_vectors(
 	long biped_index,
 	char const *state)
 {
-	struct biped_datum *biped = biped_get(biped_index);
+	struct biped_datum *biped;
 #ifdef HALO_PSP
 	{
 		/* (units.c's #verify, psp_fixups.py) */
@@ -24990,29 +24990,21 @@ static void psp_unithoist_check(long biped_index, struct biped_datum *biped, str
 }
 #endif
 """),
-("""	struct biped_datum *biped = biped_get(biped_index);
-#ifdef HALO_PSP
-	{
-		/* (units.c's #verify, psp_fixups.py) */
-""", """	struct biped_datum *biped;
-#ifdef HALO_PSP
-	{
-		/* (units.c's #verify, psp_fixups.py) */
-"""),
 ("""		if (!psp_verify)
 			return;
 	}
 #endif
 """, """		if (!psp_verify)
 		{
-			/* psp_fixups.py (FIXES_UNITHOIST): the lookup waits for a verify that runs */
+			/* psp_fixups.py (FIXES_UNITHOIST): the lookup waits for a verify
+			that runs (v0.9.2c's own code looks the biped up after this gate,
+			2a799a85, so only the old call is added here) */
 			if (PSP_KEEP_ONCE("unithoistold"))
 				(void)biped_get(biped_index);
 			return;
 		}
 	}
 #endif
-	biped = biped_get(biped_index);
 """),
 ("""	struct biped_datum *biped = biped_get(biped_index);
 	struct biped_definition *definition = biped_definition_get(biped->definition_index);
@@ -55951,14 +55943,18 @@ psp_bs3_resume_call:
 	if (TEST_FLAG(biped->object.flags, _object_at_rest_bit) &&
 		TEST_FLAG(biped->object.damage_flags, _object_dead_bit) &&
 """),
-("""	physics.in_flags = in_flags;
-
+("""	HALO_PERF_BEGIN(_halo_perf_tick_physics);
+	HALO_PERF_BEGIN(_halo_perf_bipeds_physics);
 	biped_update_physics(&physics);
+	HALO_PERF_END(_halo_perf_bipeds_physics);
+	HALO_PERF_END(_halo_perf_tick_physics);
 """,
- """	physics.in_flags = in_flags;
-
-psp_bs3_resume_physics:
+ """psp_bs3_resume_physics: /* (v0.9.2c's perf stamps, f856568f, stay paired either way) */
+	HALO_PERF_BEGIN(_halo_perf_tick_physics);
+	HALO_PERF_BEGIN(_halo_perf_bipeds_physics);
 	biped_update_physics(&physics);
+	HALO_PERF_END(_halo_perf_bipeds_physics);
+	HALO_PERF_END(_halo_perf_tick_physics);
 	if (psp_bipedstage_phase == 3 && psp_bs3_cur && psp_bs3_cur->stop == 1)
 	{
 		psp_bs3_cur->physics = physics;
