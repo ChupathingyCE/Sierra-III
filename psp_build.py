@@ -888,6 +888,10 @@ def compile_one(item):
     # see-through level draw from the scratch floats, as at step 2
     if drawbox and os.environ.get("PSP_DRAWBOX_SEEFLOAT", "") == "1":
         drawbox = drawbox + ["-DPSP_DRAWBOX_SEEFLOAT=1"]
+    # PSP_DRAWBOX_HELDEXACT=1 (d1-rd-see's bisect): the held origin follows
+    # the eye exactly (off's ge_eye), a hop every frame it moves
+    if drawbox and os.environ.get("PSP_DRAWBOX_HELDEXACT", "") == "1":
+        drawbox = drawbox + ["-DPSP_DRAWBOX_HELDEXACT=1"]
     extra = extra + drawbox
     # PSP_SEEDUMP=1 (d1-rd-see's dump, off and on builds alike): psp_ge.c logs
     # every see-through level call of frames 301 and 601 as queued

@@ -6770,12 +6770,24 @@ static void window_begin_list(const float *position, const float *forward, const
 		{
 			int hop = !origin_held_set;
 
+#if defined(PSP_DRAWBOX_HELDEXACT)
+			/* d1-rd-see's bisect (build only): the held origin is the
+			eye-following one (off's ge_eye) every frame, a hop whenever it
+			moves, so no grid rounding is left between step 3 and off */
+			for (k = 0; k < 3 && !hop; k++)
+				hop = origin_follow[k] != origin_held_at[k];
+#else
 			for (k = 0; k < 3 && !hop; k++)
 				hop = fabsf(position[k] - origin_held_at[k]) > 0.75f * origin_held_cell;
+#endif
 			if (hop)
 			{
 				for (k = 0; k < 3; k++)
+#if defined(PSP_DRAWBOX_HELDEXACT)
+					origin_held_at[k] = origin_follow[k];
+#else
 					origin_held_at[k] = floorf(position[k] / origin_held_cell + 0.5f) * origin_held_cell;
+#endif
 				origin_held_hops += origin_held_set;
 				origin_held_set = 1;
 #ifdef PSP_DRAWBOX
