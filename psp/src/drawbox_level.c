@@ -66,6 +66,10 @@ unsigned int sceKernelMaxFreeMemSize(void);
 int psp_geo_external(unsigned int address);
 int psp_geo_pack_read(unsigned int address, void *to, unsigned int size);
 unsigned int psp_geo_level_stride(void);
+/* d1-bakepool: the stencil bake's added vertices of a material's wall, by the
+ * copies' key (psp_ge.c) */
+unsigned int psp_ge_bake_vertices(unsigned int key, unsigned int original, const float **vertices);
+unsigned int psp_ge_bake_totals(unsigned int *walls, int *pending);
 
 struct bitmap_data;
 struct bitmap_data *bitmap_group_try_and_get_bitmap(long bitmap_group_index, short bitmap_index);
@@ -653,7 +657,8 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 	struct structure_lightmap *lightmap;
 	struct structure_material *material, **material_of = NULL;
 	long lightmap_index, material_index, k, materials = 0, pooled = 0, wide = 0, unpacked = 0, most = 0, sorted = 1;
-	unsigned int stride, bytes, at, vertex_bytes = 0, normal_bytes = 0, record_bytes, list_room = 0;
+	long most_all = 0, bake_walls = 0, bake_vertices = 0, bake_unpooled = 0;
+	unsigned int stride, bytes, at, vertex_bytes = 0, normal_bytes = 0, bake_bytes = 0, record_bytes, list_room = 0;
 	unsigned int *keys = NULL, cull, front;
 	long key_count = 0, slots = 0, listed = 0;
 	float *scratch = NULL;
@@ -762,16 +767,27 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 	list_room = (unsigned int)walk.chunks * (LIST_FIXED_WORDS + 2) + 2 * (walk.indices / GE_PRIM_MOST);
 	bytes = record_bytes + DRAWBOX_ALIGN(walk.indices * sizeof(unsigned short)) + DRAWBOX_ALIGN(list_room * 4);
 	FOR_EACH_MATERIAL(bsp, k, material)
-		if (material_address(material, &lit))
+	{
+		unsigned int address = material_address(material, &lit);
+
+		if (address)
 		{
-			bytes += DRAWBOX_ALIGN(material->vertices.count * DRAWBOX_COMPACT_BYTES) * (lit ? 2 : 1) +
-				DRAWBOX_ALIGN(material->vertices.count * 4);
+			/* d1-bakepool: its wall's bake vertices after its own, in the
+			 * pools and the normals */
+			const float *added_vertices;
+			long all = material->vertices.count +
+				(long)psp_ge_bake_vertices(address, (unsigned int)material->vertices.count, &added_vertices);
+
+			bytes += DRAWBOX_ALIGN(all * DRAWBOX_COMPACT_BYTES) * (lit ? 2 : 1) + DRAWBOX_ALIGN(all * 4);
 			if (material->vertices.count > most)
 				most = material->vertices.count;
+			if (all > most_all)
+				most_all = all;
 		}
+	}
 	level.allocated = malloc(bytes + 15);
 	level.block = level.allocated ? (char *)(((unsigned int)level.allocated + 15u) & ~15u) : NULL;
-	scratch = most > 0 ? (float *)malloc(most * 2 * DRAWBOX_GE_VERTEX_BYTES) : NULL;
+	scratch = most_all > 0 ? (float *)malloc(most_all * 2 * DRAWBOX_GE_VERTEX_BYTES) : NULL;
 	/* d1-pool: the pack's bytes come in by a synchronous read into one reusable
 	 * buffer, the largest material's count * (stride + 8); psp_geo_lock, the
 	 * streaming cache, read at most SYNC_FRAME_BUDGET a frame and gave NULL on
@@ -779,7 +795,7 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 	pack_bytes = most > 0 ? (char *)malloc((unsigned int)most * (stride + 8u)) : NULL;
 	if (steps)
 		platform_log("bakesteps: block %u bytes at %08x, scratch %ld vertices at %08x, pack bytes %08x", bytes,
-			(unsigned int)level.block, most, (unsigned int)scratch, (unsigned int)pack_bytes);
+			(unsigned int)level.block, most_all, (unsigned int)scratch, (unsigned int)pack_bytes);
 	if (!level.block || (most > 0 && (!scratch || !pack_bytes)))
 	{
 		platform_log("drawbox level: bsp %d: no memory for %u bytes", (int)bsp_index, bytes);
@@ -824,14 +840,21 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 	{
 		struct drawbox_material *pool = &level.materials[k];
 		unsigned int address = material_address(material, &lit);
-		long count = material->vertices.count, i, axis;
+		long count = material->vertices.count, i, axis, added, all;
 		float low[3] = {1e30f, 1e30f, 1e30f}, high[3] = {-1e30f, -1e30f, -1e30f};
 		static float const origin[3] = {0.0f, 0.0f, 0.0f};
-		float *base = scratch, *lightmap_uv = scratch + count * 5;
+		const float *added_vertices = NULL;
+		float *base, *lightmap_uv;
 		char const *raw = pack_bytes;
 		unsigned int uv_at = (stride - 8) / 4, raw_bytes = (unsigned int)count * (stride + (lit ? 8u : 0u));
 		int got;
 
+		/* d1-bakepool: as level_stream_get, the wall's bake vertices after
+		 * the material's own (indices count..all-1, the pieces' indices) */
+		added = address ? (long)psp_ge_bake_vertices(address, (unsigned int)count, &added_vertices) : 0;
+		all = count + added;
+		base = scratch;
+		lightmap_uv = scratch + all * 5;
 		memset(pool, 0, sizeof(*pool));
 		pool->base_at = pool->lightmap_at = pool->normals_at = DRAWBOX_NONE;
 		pool->matrix_at = (unsigned int)((char *)(level.matrices + DRAWBOX_MATRIX_WORDS * k) - level.block);
@@ -851,6 +874,7 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 			platform_log("drawbox level: bsp %d: material %ld not in the pack, address %08x, read %d of %u",
 				(int)bsp_index, k, address, got, raw_bytes);
 			unpacked++;
+			bake_unpooled += added;
 			continue;
 		}
 		for (i = 0; i < count; i++)
@@ -874,31 +898,61 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 				l[1] = (texcoord[1] * 2.0f + 1.0f) * (1.0f / 65535.0f);
 			}
 		}
-		if (!psp_ge_compact_fit(low, high, base, (int)count, pool->compact_origin, pool->uv_scale))
+		/* d1-bakepool: the bake's vertices, in the copy's order (psp_ge.c's
+		 * level_stream_get: x y z u v, lightmap u v as floats, word 7 the
+		 * normal). Inside the wall, so as there the box is the material's own
+		 * (low, high); the uv scale is fitted over all, as compact_build's */
+		for (i = 0; i < added; i++)
+		{
+			float const *a = added_vertices + 8 * i;
+			float *b = base + 5 * (count + i);
+
+			b[0] = a[3]; b[1] = a[4];
+			b[2] = a[0]; b[3] = a[1]; b[4] = a[2];
+			if (lit)
+			{
+				float *l = lightmap_uv + 5 * (count + i);
+
+				l[0] = a[5]; l[1] = a[6];
+			}
+		}
+		if (!psp_ge_compact_fit(low, high, base, (int)all, pool->compact_origin, pool->uv_scale))
 		{
 			wide++;
+			bake_unpooled += added;
 			continue;
 		}
-		pool->count = count;
+		pool->count = all;
 		pool->base_at = at;
-		at += DRAWBOX_ALIGN(count * DRAWBOX_COMPACT_BYTES);
+		at += DRAWBOX_ALIGN(all * DRAWBOX_COMPACT_BYTES);
 		if (lit)
 		{
 			pool->lightmap_at = at;
-			at += DRAWBOX_ALIGN(count * DRAWBOX_COMPACT_BYTES);
+			at += DRAWBOX_ALIGN(all * DRAWBOX_COMPACT_BYTES);
 		}
 		/* world positions, origin 0: the held origin (spec section 4) is the
 		 * material matrix table's (drawbox_level_matrices) */
-		psp_ge_compact_encode(base, lit ? lightmap_uv : NULL, (int)count, origin, pool->compact_origin, pool->uv_scale,
+		psp_ge_compact_encode(base, lit ? lightmap_uv : NULL, (int)all, origin, pool->compact_origin, pool->uv_scale,
 			(short *)(level.block + pool->base_at), lit ? (short *)(level.block + pool->lightmap_at) : NULL);
 		vertex_bytes += DRAWBOX_ALIGN(count * DRAWBOX_COMPACT_BYTES) * (lit ? 2 : 1);
 		/* d1-normals: the normals beside the pool, 4 B a vertex, the word the
-		 * copy keeps (psp_ge.c's level_stream_get: ((const unsigned int *)vertex)[3]) */
+		 * copy keeps (psp_ge.c's level_stream_get: ((const unsigned int *)vertex)[3];
+		 * a bake vertex's is its word 7) */
 		pool->normals_at = at;
 		for (i = 0; i < count; i++)
 			((unsigned int *)(level.block + at))[i] = ((unsigned int const *)(raw + stride * i))[3];
-		at += DRAWBOX_ALIGN(count * 4);
+		for (i = 0; i < added; i++)
+			((unsigned int *)(level.block + at))[count + i] = ((unsigned int const *)(added_vertices + 8 * i))[7];
+		at += DRAWBOX_ALIGN(all * 4);
 		normal_bytes += DRAWBOX_ALIGN(count * 4);
+		if (added)
+		{
+			bake_walls++;
+			bake_vertices += added;
+			/* what the bake adds to the block: its share of the pools and normals */
+			bake_bytes += DRAWBOX_ALIGN(all * DRAWBOX_COMPACT_BYTES) * (lit ? 2 : 1) + DRAWBOX_ALIGN(all * 4) -
+				(DRAWBOX_ALIGN(count * DRAWBOX_COMPACT_BYTES) * (lit ? 2 : 1) + DRAWBOX_ALIGN(count * 4));
+		}
 		pooled++;
 	}
 	DRAWBOX_FREE(pack_bytes);
@@ -970,7 +1024,17 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 		/* the port's <malloc.h> has no struct mallinfo (build 3 of sierra-batch 47930004046 failed on it);
 		psp_libc.c's room helper reads it there, as psp_ge.c's heap figure does */
 		extern unsigned long psp_heap_room_kb(void);
+		unsigned int file_walls, file_vertices;
+		int file_pending;
 
+		/* d1-bakepool: the bake's vertices pooled (walls, vertices, KB they add
+		 * to the block), those whose material isn't pooled, and the stencil
+		 * file's whole (every wall, pooled or not; "pending": it waits for the
+		 * load's end, after this bake, so LEVEL has none of them) */
+		file_vertices = psp_ge_bake_totals(&file_walls, &file_pending);
+		platform_log("drawbox level: bsp %d: bake %ld walls, %ld vertices, %u KB (%ld vertices not pooled; the file's %u walls, "
+			"%u vertices%s)", (int)bsp_index, bake_walls, bake_vertices, bake_bytes / 1024, bake_unpooled, file_walls,
+			file_vertices, file_pending ? ", pending" : "");
 		platform_log("drawbox level: bsp %d: %ld clusters, %ld chunks (%ld opaque/%ld fog/%ld see-through, %ld listed), "
 			"%ld materials (%ld pooled, %ld too wide, %ld not in the pack), %ld bind slots, %u KB vertices, %u KB normals, %u KB indices, "
 			"%u KB lists, %u KB records, %u KB block; list words %u (r1 light block %u, r2 switch %u pass %u, "
