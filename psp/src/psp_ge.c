@@ -81,10 +81,30 @@ light draw before, in and after its triangle loop, the decal calls by
 piece). Each reading costs ~0.6 us on the PSP, so they are off unless the
 word is set: off, they read no clock and log nothing. Read at launch
 (gebusy_start) */
-static int probes_on = 0;
+static PSP_MAIN_SIDE int probes_on = 0;
+/* e-probesme: ge_clock reads 0 on the ME, so a probe there reads the ME's
+own cycle counter (as replay_clock does) in microseconds: the counts a
+microsecond rounded (psp_me_cycles_per_us; set in gebusy_start, after the
+ME's start measured it), the counter's wraps (~13 s) carried in a high word.
+0 while the rate is 0; gemesim's main CPU stays 0 (it can't read $9) */
+static PSP_MAIN_SIDE unsigned int probe_me_rate = 0;
+static PSP_AIME_ME_SIDE unsigned int probe_me_last = 0;
+static PSP_AIME_ME_SIDE unsigned int probe_me_high = 0;
 static inline unsigned int probe_clock(void)
 {
-	return probes_on ? ge_clock() : 0;
+	unsigned int count;
+
+	if (!probes_on)
+		return 0;
+	if (!psp_on_me())
+		return ge_clock();
+	if (!probe_me_rate)
+		return 0;
+	__asm__ __volatile__("mfc0 %0, $9" : "=r"(count));
+	if (count < probe_me_last)
+		probe_me_high++;
+	probe_me_last = count;
+	return (unsigned int)((((unsigned long long)probe_me_high << 32) | count) / probe_me_rate);
 }
 
 /* build 112: a range written back from the data cache for the GE to read:
@@ -4469,6 +4489,11 @@ static void gebusy_start(void)
 		platform_log("GE: gereads on (what each draw makes the GE read, by where it lives: a report every 300 frames)");
 	}
 	probes_on = psp_keep("probes") ? 1 : 0; /* build 119 */
+	{
+		extern float psp_me_cycles_per_us(void);
+
+		probe_me_rate = (unsigned int)(psp_me_cycles_per_us() + 0.5f); /* e-probesme */
+	}
 	if (probes_on)
 		platform_log("GE: probes on (the near corner loop, the level's passes, the light draw and the decal calls split by piece)");
 	me_tail_on = psp_keep("metail") ? 1 : 0;
