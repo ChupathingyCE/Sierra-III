@@ -4035,8 +4035,14 @@ static unsigned int list_filling_from = 0;
 static unsigned long list_lines_back = 0;
 
 /* right after the frame's sceGuStart */
+#if defined(PSP_SEEDUMP)
+static void seege_frame_start(void);
+#endif
 static void list_cached_frame_start(int in_vram)
 {
+#if defined(PSP_SEEDUMP)
+	seege_frame_start(); /* the frame list's real start (show3_room moves gu_list->start) */
+#endif
 	if (list_all_cached < 0)
 		list_all_cached = psp_keep("listcachedall") && !psp_keep("gemeon") && !psp_keep("listuncached");
 	list_cached_frame = list_all_cached && !in_vram;
@@ -21052,6 +21058,235 @@ static void seeflush_note(const struct transparent_draw *draw, int order)
 	SEEDUMP_WORD[3] = n + 1;
 }
 
+/* seege (d1rdsee10's read, foreman 07:00: shot 29's blue blocks are a wrong
+colour drawn on L only, while the beams' draws themselves are the same): the
+GE state in force at each level-1 draw of frames 61 and 62, as the GE would
+take it. The frame's list is walked from its start (seege_start, kept at each
+frame's sceGuStart) up to the writer's word just past the draw, following
+BASE, JUMP, CALL and RET, and each command's last argument is kept: texture,
+CLUT, texture function, enables, blend, the tests, stencil, masks, the frame
+buffer, viewport, scissor, depth range, material colour, and a hash of the
+world, view and projection matrices. List words are read through the writer's
+own view (its cache sees its stores), a CALL's target outside the list from
+memory, as the GE does. Rows to an uncached table (the flush may be the ME's
+under gemeon), printed at the frame's end */
+static const unsigned char seege_cmds[] = {
+	/* texture, CLUT, function (16) */
+	0x1E, 0xA0, 0xA8, 0xB8, 0xC0, 0xC2, 0xC3, 0xC6, 0xC7, 0xC9, 0xCA, 0xB0, 0xB1, 0xC4, 0xC5, 0x12,
+	/* fragment: enables, tests, blend, masks, frame buffer (27) */
+	0x17, 0x1D, 0x1F, 0x20, 0x21, 0x22, 0x23, 0x24, 0x27, 0x28, 0xD3, 0xDB, 0xDC, 0xDD, 0xDE, 0xDF,
+	0xE0, 0xE1, 0xE6, 0xE7, 0xE8, 0xE9, 0x9B, 0x9C, 0x9D, 0x9E, 0xD2,
+	/* view: viewport, offset, scissor, depth range, tex scale, colour, matrices (22) */
+	0x42, 0x43, 0x44, 0x45, 0x46, 0x47, 0x4C, 0x4D, 0xD4, 0xD5, 0xD6, 0xD7, 0x48, 0x49, 0x4A, 0x4B,
+	0x53, 0x55, 0x58, 0x3B, 0x3D, 0x3F
+};
+#define SEEGE_REGS ((int)sizeof(seege_cmds))
+#define SEEGE_TEX 16
+#define SEEGE_FRAG 27
+#define SEEGE_ROWS 16
+#define SEEGE_ROW_WORDS (6 + SEEGE_REGS)
+/* [0] the frame list's start, [1] rows, [2] past the table */
+static unsigned int seege_words[16] __attribute__((aligned(64)));
+static unsigned int seege_table[SEEGE_ROWS][SEEGE_ROW_WORDS] __attribute__((aligned(64)));
+#define SEEGE_WORD ((volatile unsigned int *)(0x40000000u | (unsigned int)seege_words))
+#define SEEGE_ROW(n) ((volatile unsigned int *)(0x40000000u | (unsigned int)seege_table[n]))
+
+static void seege_frame_start(void)
+{
+	SEEGE_WORD[0] = (unsigned int)gu_list->start;
+}
+
+static int seege_slot(unsigned int cmd)
+{
+	int k;
+
+	for (k = 0; k < SEEGE_REGS; k++)
+		if (seege_cmds[k] == cmd)
+			return k;
+	return -1;
+}
+
+/* row: frame, order, key, end (1 reached the writer, 2 END/FINISH, 3 cap,
+4 stack, 5 RET with none, 6 an address outside RAM/VRAM), words walked, calls followed; then the registers,
+0xFFFFFFFF never set */
+static void seege_note(const struct transparent_draw *draw, int order)
+{
+	unsigned int frame = SEEDUMP_WORD[0], n = SEEGE_WORD[1], regs[SEEGE_REGS], stack[8];
+	unsigned int view = (unsigned int)gu_list->current & 0x40000000u;
+	unsigned int stop = (unsigned int)gu_list->current & 0x0FFFFFFFu, base = 0, at, end = 3, walked = 0, calls = 0;
+	unsigned int list_low = (unsigned int)display_list & 0x0FFFFFFFu, list_high = list_low + (unsigned int)display_list_size;
+	int depth = 0, k;
+	signed char slot[256];
+
+	if (frame != 61 && frame != 62)
+		return;
+	if (n >= SEEGE_ROWS)
+	{
+		SEEGE_WORD[2] = SEEGE_WORD[2] + 1;
+		return;
+	}
+	for (k = 0; k < 256; k++)
+		slot[k] = (signed char)seege_slot((unsigned int)k);
+	for (k = 0; k < SEEGE_REGS; k++)
+		regs[k] = 0xFFFFFFFFu;
+	at = SEEGE_WORD[0] & 0x0FFFFFFFu;
+	while (walked < 600000u)
+	{
+		unsigned int word, cmd, arg, target, read_view;
+
+		if (at == stop)
+		{
+			end = 1;
+			break;
+		}
+		if (!((at >= 0x08000000u && at < 0x0C000000u) || (at >= 0x04000000u && at < 0x04200000u)))
+		{
+			end = 6; /* never read outside RAM and VRAM (a walk gone astray, or no start kept) */
+			break;
+		}
+		read_view = depth == 0 || (at >= list_low && at < list_high) ? view : 0x40000000u;
+		word = *(volatile const unsigned int *)(at | read_view);
+		walked++;
+		at += 4;
+		cmd = word >> 24;
+		arg = word & 0xFFFFFFu;
+		target = ((base & 0x0F0000u) << 8) | (arg & 0xFFFFFCu);
+		if (cmd == 0x10)
+			base = arg;
+		else if (cmd == 0x08)
+			at = target;
+		else if (cmd == 0x0A)
+		{
+			if (depth == 8)
+			{
+				end = 4;
+				break;
+			}
+			stack[depth++] = at;
+			calls++;
+			at = target;
+		}
+		else if (cmd == 0x0B)
+		{
+			if (depth == 0)
+			{
+				end = 5;
+				break;
+			}
+			at = stack[--depth];
+		}
+		else if (cmd == 0x0C || cmd == 0x0F)
+		{
+			end = 2;
+			break;
+		}
+		else if (cmd == 0x3A || cmd == 0x3C || cmd == 0x3E)
+			regs[slot[cmd + 1]] = arg; /* a matrix's number starts its hash */
+		else if (cmd == 0x3B || cmd == 0x3D || cmd == 0x3F)
+			regs[slot[cmd]] = regs[slot[cmd]] * 31u + arg;
+		else if (slot[cmd] >= 0)
+			regs[slot[cmd]] = arg;
+	}
+	SEEGE_ROW(n)[0] = frame;
+	SEEGE_ROW(n)[1] = (unsigned int)order;
+	SEEGE_ROW(n)[2] = draw->key;
+	SEEGE_ROW(n)[3] = end;
+	SEEGE_ROW(n)[4] = walked;
+	SEEGE_ROW(n)[5] = calls;
+	for (k = 0; k < SEEGE_REGS; k++)
+		SEEGE_ROW(n)[6 + k] = regs[k];
+	SEEGE_WORD[1] = n + 1;
+}
+
+/* three lines a row: texture, fragment, view; each register as cmd:arg */
+static void seege_print(void)
+{
+	unsigned int count = SEEGE_WORD[1], n, row[SEEGE_ROW_WORDS];
+	int k, part;
+
+	for (n = 0; n < count && n < SEEGE_ROWS; n++)
+	{
+		for (k = 0; k < SEEGE_ROW_WORDS; k++)
+			row[k] = SEEGE_ROW(n)[k];
+		for (part = 0; part < 3; part++)
+		{
+			char text[400];
+			int from = part == 0 ? 0 : part == 1 ? SEEGE_TEX : SEEGE_TEX + SEEGE_FRAG;
+			int to = part == 0 ? SEEGE_TEX : part == 1 ? SEEGE_TEX + SEEGE_FRAG : SEEGE_REGS, used = 0;
+
+			for (k = from; k < to && used < (int)sizeof(text) - 12; k++)
+				used += snprintf(text + used, sizeof(text) - (size_t)used, " %02x:%x", seege_cmds[k], row[6 + k]);
+			text[used] = 0;
+			platform_log("seege: frame %u #%u order %u key %08x end %u walked %u calls %u %s%s", row[0], n, row[1],
+				row[2], row[3], row[4], row[5], part == 0 ? "tex" : part == 1 ? "frag" : "view", text);
+		}
+	}
+	if (count || SEEGE_WORD[2])
+		platform_log("seege: %u rows, %u past the table", count, SEEGE_WORD[2]);
+	SEEGE_WORD[1] = 0;
+	SEEGE_WORD[2] = 0;
+}
+
+/* (2): each bake wall's copy the ME wanted, built at a frame's end, up to
+frame 300: frames wanted, first and last, builds made and failed, the last
+built (a copy built twice was let go between); printed once at frame 300 */
+#define SEECOPY_ROWS 24
+static struct
+{
+	const void *vertices;
+	int wall;
+	unsigned int wants, first, last, built, failed, last_built;
+} seecopy_rows[SEECOPY_ROWS];
+static unsigned int seecopy_count, seecopy_over;
+
+static void seecopy_note(const void *vertices, int built)
+{
+	unsigned int f = ge_hot.stream_frame, k;
+	struct bake_wall *w;
+
+	if (f > 300 || !vertices)
+		return;
+	w = bake_wall_of((unsigned int)stream_key(vertices));
+	if (!w)
+		return;
+	for (k = 0; k < seecopy_count && seecopy_rows[k].vertices != vertices; k++)
+		;
+	if (k == seecopy_count)
+	{
+		if (k == SEECOPY_ROWS)
+		{
+			seecopy_over++;
+			return;
+		}
+		seecopy_rows[k].vertices = vertices;
+		seecopy_rows[k].wall = (int)(w - bake.walls);
+		seecopy_rows[k].first = f;
+		seecopy_count++;
+	}
+	seecopy_rows[k].wants++;
+	seecopy_rows[k].last = f;
+	if (built)
+	{
+		seecopy_rows[k].built++;
+		seecopy_rows[k].last_built = f;
+	}
+	else
+		seecopy_rows[k].failed++;
+}
+
+static void seecopy_print(void)
+{
+	unsigned int k;
+
+	if (ge_hot.stream_frame != 300)
+		return;
+	for (k = 0; k < seecopy_count; k++)
+		platform_log("seecopy: #%u wall %d at %08x wanted %u frames %u-%u, built %u (last at %u), failed %u", k,
+			seecopy_rows[k].wall, (unsigned int)seecopy_rows[k].vertices, seecopy_rows[k].wants, seecopy_rows[k].first,
+			seecopy_rows[k].last, seecopy_rows[k].built, seecopy_rows[k].last_built, seecopy_rows[k].failed);
+	platform_log("seecopy: %u bake walls wanted from the ME to frame 300, %u past the table", seecopy_count, seecopy_over);
+}
+
 /* the main CPU's, at the frame's end with seedump_print (before it clears
 the frame's counts) */
 static void seeflush_print(void)
@@ -21749,7 +21984,10 @@ static void transparent_flush_body(void)
 		}
 #if defined(PSP_SEEDUMP)
 		if (draw->level == 1 && !draw->sprites)
+		{
 			seeflush_note(draw, index);
+			seege_note(draw, index);
+		}
 #endif
 		if (draw->color != 0xFFFFFFFF && !draw->sprites && !draw->colored)
 			sceGuColor(0xFFFFFFFF);
@@ -27790,7 +28028,12 @@ static void frame_end_show(void)
 			for (k = 0; k < streams_wanted_count; k++)
 			{
 				stream_asked_texture = streams_wanted[k].texture;
+#if defined(PSP_SEEDUMP)
+				seecopy_note(streams_wanted[k].vertices,
+					level_stream_get(streams_wanted[k].vertices, streams_wanted[k].lightmap_vertices, streams_wanted[k].count) != NULL);
+#else
 				level_stream_get(streams_wanted[k].vertices, streams_wanted[k].lightmap_vertices, streams_wanted[k].count);
+#endif
 			}
 			streams_wanted_count = 0;
 			/* the see-through level triangles it wanted asked */
@@ -27811,6 +28054,8 @@ static void frame_end_show(void)
 #if defined(PSP_SEEDUMP)
 			seedump_print();
 			seeflush_print();
+			seege_print();
+			seecopy_print();
 #endif
 			/* and the model buffers it wanted converted */
 			for (k = 0; k < converts_wanted_count; k++)
