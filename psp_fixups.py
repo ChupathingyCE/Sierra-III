@@ -1183,6 +1183,50 @@ static void *allocate_resource_memory(unsigned long size)
 	return create_texture(edge_length, edge_length, 1, levels, format, TRUE, (D3DBaseTexture **)texture);
 #endif
 }"""),
+# up-b3 round 6 (upb3-e6), debug words vbstamp and vbguard (psp_memory.c): each
+# vertex buffer made and its locks; a guard after its storage
+("""	(void)fvf;
+	(void)pool;
+	if (!buffer)
+		return E_OUTOFMEMORY;
+	memory = allocate_resource_memory(length ? length : 1);""",
+"""	(void)fvf;
+	(void)pool;
+	if (!buffer)
+		return E_OUTOFMEMORY;
+#ifdef HALO_PSP
+	{
+		extern void psp_vb_making(void *creator);
+
+		psp_vb_making(__builtin_return_address(0));
+	}
+#endif
+	memory = allocate_resource_memory(length ? length : 1);"""),
+("""	buffer->Data = PLATFORM_VIRTUAL_TO_PHYSICAL(memory);
+	if (usage & D3DUSAGE_DYNAMIC)
+		dynamic_vertex_buffer_note(buffer, length);""",
+"""	buffer->Data = PLATFORM_VIRTUAL_TO_PHYSICAL(memory);
+	if (usage & D3DUSAGE_DYNAMIC)
+		dynamic_vertex_buffer_note(buffer, length);
+#ifdef HALO_PSP
+	{
+		extern void psp_vb_made(unsigned long storage, unsigned long length, unsigned long usage, unsigned long fvf,
+			void *creator);
+
+		psp_vb_made((unsigned long)memory, length, usage, fvf, __builtin_return_address(0));
+	}
+#endif"""),
+("""	*data = buffer->Data ? (BYTE *)resource_data(buffer->Data) + offset : NULL;""",
+"""	*data = buffer->Data ? (BYTE *)resource_data(buffer->Data) + offset : NULL;
+#ifdef HALO_PSP
+	if (*data)
+	{
+		extern void psp_vb_locked(unsigned long storage, unsigned long offset, unsigned long size, unsigned long flags,
+			void *caller);
+
+		psp_vb_locked((unsigned long)resource_data(buffer->Data), offset, size, flags, __builtin_return_address(0));
+	}
+#endif"""),
 ],
 "source/main/main.c": [
 ("""					main_game_render((double)main_globals.seconds_elapsed);

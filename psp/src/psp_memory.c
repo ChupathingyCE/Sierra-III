@@ -61,7 +61,15 @@ block.
 "guardw" (H6): each placed block (the game state, the tag window) is taken
 with GUARD_BYTES more below and above, filled with a known word; the
 heartbeat checks every guard (psp_memguard_check) and names the first one
-broken, so the first broken one names the region written past */
+broken, so the first broken one names the region written past.
+up-b3 round 6 (upb3-e6; upb3-d5: a writer ran up from the 96 KB vertex
+buffer at 0x092e7f00, D3DDevice_CreateVertexBuffer):
+"vbstamp" (H7): each vertex buffer made (length, usage, FVF, storage, the
+game's caller) and its first two locks; any lock reaching past the storage's
+length, LOCK PAST END, with both callers (psp_fixups.py's d3d8_resources.c).
+"vbguard" (H8): each vertex buffer's storage is taken GUARD_BYTES longer and
+the guard after it checked with guardw's (each heartbeat and tick, and at
+each free); a broken one names the buffer and who made it */
 extern int psp_keep(const char *word);
 extern int psp_keep_loaded(void);
 extern char _end[];
@@ -69,12 +77,14 @@ extern char *__malloc_sbrk_base;
 extern int sce_newlib_heap_kb_size;
 #define GUARD_BYTES 0x100UL
 #define GUARD_WORD(address) (0x6A7D0000UL ^ ((unsigned long)(address) >> 2 & 0xFFFFUL))
-static int memstamp_word = -1, guardw_word = -1;
+static int memstamp_word = -1, guardw_word = -1, vbstamp_word = -1, vbguard_word = -1;
+#define VB_GUARDS 512
 static struct
 {
 	unsigned long address, block_start, block_end; /* the block between the guards */
-	int broken;
-} guards[2 * MAXIMUM_PLACED_BLOCKS];
+	int broken; /* 1 broken (said), 2 its block freed (the slot free again) */
+	void *creator; /* vbguard: the vertex buffer's maker */
+} guards[2 * MAXIMUM_PLACED_BLOCKS + VB_GUARDS];
 static int guard_count = 0;
 
 static int keep_word(int *word, const char *name)
@@ -92,6 +102,118 @@ int psp_memstamp_on(void)
 int psp_guardw_on(void)
 {
 	return keep_word(&guardw_word, "guardw");
+}
+
+int psp_vbstamp_on(void)
+{
+	return keep_word(&vbstamp_word, "vbstamp");
+}
+
+int psp_vbguard_on(void)
+{
+	return keep_word(&vbguard_word, "vbguard");
+}
+
+/* vbstamp's table: each vertex buffer's storage (virtual), length, maker */
+#define VB_TABLE 1024
+static struct
+{
+	unsigned long storage, length, locks;
+	void *creator;
+} vb_table[VB_TABLE];
+static int vb_count = 0, vb_made = 0;
+/* vbguard: the next contiguous block this thread takes is a vertex buffer's */
+static int vb_pending = 0;
+static pthread_t vb_pending_thread;
+static void *vb_pending_creator = NULL;
+
+/* (D3DDevice_CreateVertexBuffer, before it takes its storage) */
+void psp_vb_making(void *creator)
+{
+	if (!psp_vbguard_on())
+		return;
+	pthread_mutex_lock(&memory_lock);
+	vb_pending = 1;
+	vb_pending_thread = pthread_self();
+	vb_pending_creator = creator;
+	pthread_mutex_unlock(&memory_lock);
+}
+
+/* (D3DDevice_CreateVertexBuffer, once made) */
+void psp_vb_made(unsigned long storage, unsigned long length, unsigned long usage, unsigned long fvf, void *creator)
+{
+	void platform_log(const char *format, ...);
+	static int said_full;
+	int k, slot = -1;
+
+	if (!psp_vbstamp_on())
+		return;
+	pthread_mutex_lock(&memory_lock);
+	for (k = 0; k < vb_count && slot < 0; k++)
+		if (!vb_table[k].storage)
+			slot = k;
+	if (slot < 0 && vb_count < VB_TABLE)
+		slot = vb_count++;
+	if (slot >= 0)
+	{
+		vb_table[slot].storage = storage;
+		vb_table[slot].length = length;
+		vb_table[slot].locks = 0;
+		vb_table[slot].creator = creator;
+	}
+	vb_made++;
+	pthread_mutex_unlock(&memory_lock);
+	platform_log("vbstamp: made %lu B usage 0x%lx fvf 0x%lx at 0x%08lx-0x%08lx for %p (%d made)%s", length, usage, fvf,
+		storage, storage + length, creator, vb_made, slot < 0 && !said_full++ ? "; the table is full, not followed" : "");
+}
+
+/* (D3DVertexBuffer_Lock, once *data is set; size 0 is the whole buffer) */
+void psp_vb_locked(unsigned long storage, unsigned long offset, unsigned long size, unsigned long flags, void *caller)
+{
+	void platform_log(const char *format, ...);
+	extern long psp_game_time_peek(void);
+	static int said_unknown, said_past;
+	int k;
+
+	if (!psp_vbstamp_on())
+		return;
+	for (k = 0; k < vb_count; k++)
+	{
+		unsigned long lock;
+		int past;
+
+		if (vb_table[k].storage != storage)
+			continue;
+		lock = ++vb_table[k].locks;
+		past = offset > vb_table[k].length || (size && offset + size > vb_table[k].length);
+		if (lock <= 2 || (past && said_past < 64))
+		{
+			said_past += past;
+			platform_log("vbstamp: lock%s 0x%08lx +%lu, %lu B (flags 0x%lx) of %lu B made by %p, by %p, lock %lu, game time %ld",
+				past ? " PAST END" : "", storage, offset, size, flags, vb_table[k].length, vb_table[k].creator, caller,
+				lock, psp_game_time_peek());
+		}
+		return;
+	}
+	if (said_unknown++ < 8)
+		platform_log("vbstamp: lock of storage 0x%08lx not in the table +%lu, %lu B, by %p", storage, offset, size, caller);
+}
+
+/* (platform_contiguous_free, under memory_lock) */
+static void vb_forget(unsigned long address)
+{
+	void psp_memguard_check(const char *where);
+	int k;
+
+	for (k = 0; k < vb_count; k++)
+		if (vb_table[k].storage == address)
+			vb_table[k].storage = 0;
+	for (k = 0; k < guard_count; k++)
+		if (guards[k].creator && guards[k].block_start == address && guards[k].broken != 2)
+		{
+			psp_memguard_check("free");
+			guards[k].broken = 2;
+		}
 }
 
 /* what [start, end) runs into, for a memstamp line; skip: a placed block's
@@ -181,27 +303,46 @@ void psp_memguard_check(const char *where)
 		if (w == GUARD_BYTES / 4)
 			continue;
 		guards[k].broken = 1;
-		platform_log("guardw: BROKEN %s the block 0x%08lx-0x%08lx: first at 0x%08lx (%08lx, wanted %08lx), at %s, game time %ld; there: %08lx %08lx %08lx %08lx %08lx %08lx %08lx %08lx",
-			guards[k].address < guards[k].block_start ? "below" : "above", guards[k].block_start, guards[k].block_end,
+		platform_log("guardw: BROKEN %s the %s 0x%08lx-0x%08lx (made by %p): first at 0x%08lx (%08lx, wanted %08lx), at %s, game time %ld; there: %08lx %08lx %08lx %08lx %08lx %08lx %08lx %08lx",
+			guards[k].address < guards[k].block_start ? "below" : "above",
+			guards[k].creator ? "vertex buffer" : "block", guards[k].block_start, guards[k].block_end, guards[k].creator,
 			(unsigned long)&word[w], word[w], GUARD_WORD(&word[w]), where, psp_game_time_peek(),
 			word[w & ~7ul], word[(w & ~7ul) + 1], word[(w & ~7ul) + 2], word[(w & ~7ul) + 3],
 			word[(w & ~7ul) + 4], word[(w & ~7ul) + 5], word[(w & ~7ul) + 6], word[(w & ~7ul) + 7]);
 	}
 }
 
-static void guard_fill(unsigned long address, unsigned long block_start, unsigned long block_end)
+static void guard_fill(unsigned long address, unsigned long block_start, unsigned long block_end, void *creator)
 {
+	void platform_log(const char *format, ...);
+	static int said_full;
 	unsigned long *word = (unsigned long *)address, w;
+	int k, slot = -1;
 
-	if (guard_count >= (int)(sizeof(guards) / sizeof(guards[0])))
-		return;
+	/* vbguard: a freed vertex buffer's slot is taken again */
+	for (k = 0; k < guard_count && slot < 0; k++)
+		if (guards[k].broken == 2)
+			slot = k;
+	if (slot < 0)
+	{
+		if (guard_count >= (int)(sizeof(guards) / sizeof(guards[0])))
+		{
+			if (!said_full++)
+				platform_log("guardw: the guard table is full (%d): 0x%08lx-0x%08lx and later blocks unguarded", guard_count,
+					block_start, block_end);
+			return;
+		}
+		slot = guard_count;
+	}
 	for (w = 0; w < GUARD_BYTES / 4; w++)
 		word[w] = GUARD_WORD(&word[w]);
-	guards[guard_count].address = address;
-	guards[guard_count].block_start = block_start;
-	guards[guard_count].block_end = block_end;
-	guards[guard_count].broken = 0;
-	guard_count++;
+	guards[slot].address = address;
+	guards[slot].block_start = block_start;
+	guards[slot].block_end = block_end;
+	guards[slot].creator = creator;
+	guards[slot].broken = 0;
+	if (slot == guard_count)
+		guard_count++;
 }
 
 static void set_protection(unsigned long address, unsigned long size, DWORD protect)
@@ -334,8 +475,8 @@ void *platform_contiguous_alloc(unsigned long size, unsigned long alignment,
 				result = (void *)physical_address;
 				if (guarded)
 				{
-					guard_fill(physical_address - GUARD_BYTES, physical_address, physical_address + size);
-					guard_fill(physical_address + size, physical_address, physical_address + size);
+					guard_fill(physical_address - GUARD_BYTES, physical_address, physical_address + size, NULL);
+					guard_fill(physical_address + size, physical_address, physical_address + size, NULL);
 					platform_log("guardw: guards round 0x%08lx-0x%08lx, %lu bytes each side", physical_address,
 						physical_address + size, GUARD_BYTES);
 				}
@@ -352,11 +493,24 @@ void *platform_contiguous_alloc(unsigned long size, unsigned long alignment,
 	}
 	else
 	{
-		result = outside_alloc(size, alignment);
+		/* vbguard (upb3-e6): a vertex buffer's storage, GUARD_BYTES longer
+		for the guard after it */
+		unsigned long extra = 0;
+		void *creator = NULL;
+
+		if (vb_pending && pthread_equal(vb_pending_thread, pthread_self()))
+		{
+			extra = GUARD_BYTES;
+			creator = vb_pending_creator;
+			vb_pending = 0;
+		}
+		result = outside_alloc(size + extra, alignment);
 		if (!result)
-			result = memalign(alignment > 64 ? alignment : 64, size);
+			result = memalign(alignment > 64 ? alignment : 64, size + extra);
 		if (!result)
 			platform_log("XPhysicalAlloc: no %lu KB on the heap", size / 1024);
+		else if (extra)
+			guard_fill((unsigned long)result + size, (unsigned long)result, (unsigned long)result + size, creator);
 	}
 	if (result)
 	{
@@ -405,6 +559,7 @@ void platform_contiguous_free(void *address)
 	if (((unsigned long)address & 0x1FFFFFFF) >= 0x04000000 && ((unsigned long)address & 0x1FFFFFFF) < 0x04200000)
 		return;
 	pthread_mutex_lock(&memory_lock);
+	vb_forget((unsigned long)address);
 	for (index = 0; index < MAXIMUM_PLACED_BLOCKS; index++)
 	{
 		if (placed_blocks[index].address == (unsigned long)address)
