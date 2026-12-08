@@ -12678,6 +12678,97 @@ long psp_stepdump_ended = -1; /* the last tick psp_game_state_hash_tick dumped *
 collected the ME's job, 2 tick_begin thought inline, 4 frame_end pushed to the
 ME, 8 frame_end thought on the main CPU, 16 the push refused (thought) */
 unsigned long psp_stepdump_pass = 0;
+/* step 4 (m-onetick): the watched unit's actor (psp_stepdump sets it) is
+marked inside the AI pass wherever the pass runs (the ME's job or the main
+CPU's inline pass; actors.c): its hash at each think mark, and the paths taken
+since the mark before (bits: 1 the pathfinding memo's log, the ME's form; 2
+the pathfinding memo worked on the main CPU; bipeds.c). Marks: 100 the actor's
+turn begins (tag: the pass's flags, actors.c), 2/3 after perception/situation,
+4/5 a decision pass (tag: type, action), 6 decision done, 7-14 the path
+search's marks, 101 the pass ends, 102 a stop put the actor back (tag: which),
+103 a hand-back asked (tag: which | arm << 8). Printed as "stepthink" lines
+before the next stepdump line, so a pass's marks follow its own step */
+long psp_stepdump_actor = NONE, psp_stepdump_now = NONE;
+static unsigned long psp_stepdump_bits = 0, psp_stepdump_dropped = 0;
+static int psp_stepdump_count = 0;
+static struct
+{
+	short step;
+	long tag;
+	unsigned long hash, bits;
+} psp_stepdump_rec[96];
+
+void psp_stepdump_think(int step, long tag)
+{
+	extern struct data_array *actor_data; /* actors.c */
+	unsigned long const *words;
+	unsigned long hash = 0;
+	long w;
+
+	if (psp_stepdump_now == NONE || psp_stepdump_now != psp_stepdump_actor)
+		return;
+	if (psp_stepdump_count >= (int)(sizeof(psp_stepdump_rec) / sizeof(psp_stepdump_rec[0])))
+	{
+		psp_stepdump_dropped++;
+		return;
+	}
+	if (actor_data && (words = (unsigned long const *)datum_try_and_get(actor_data, psp_stepdump_now)) != NULL)
+	{
+		hash = 2166136261UL;
+		for (w = 0; w < actor_data->size / 4; w++)
+			hash = (hash ^ words[w]) * 16777619UL;
+	}
+	psp_stepdump_rec[psp_stepdump_count].step = (short)step;
+	psp_stepdump_rec[psp_stepdump_count].tag = tag;
+	psp_stepdump_rec[psp_stepdump_count].hash = hash;
+	psp_stepdump_rec[psp_stepdump_count].bits = psp_stepdump_bits;
+	psp_stepdump_count++;
+	psp_stepdump_bits = 0;
+}
+
+void psp_stepdump_think_bit(unsigned long bit)
+{
+	if (psp_stepdump_now != NONE && psp_stepdump_now == psp_stepdump_actor)
+		psp_stepdump_bits |= bit;
+}
+
+void psp_stepdump_think_begin(long actor_index, unsigned long flags)
+{
+	psp_stepdump_now = actor_index;
+	psp_stepdump_bits = 0;
+	psp_stepdump_think(100, (long)flags);
+}
+
+void psp_stepdump_think_end(void)
+{
+	psp_stepdump_think(101, -1);
+	psp_stepdump_now = NONE;
+}
+
+static void psp_stepdump_flush(long tick, long steps, const char *previous)
+{
+	char line[480];
+	int at = 0, k;
+
+	for (k = 0; k < psp_stepdump_count; k++)
+	{
+		if (!at)
+			at = snprintf(line, sizeof(line), "stepthink: tick %ld step %ld after %.40s: marks from %d:", tick, steps,
+				previous ? previous : "?", k);
+		at += snprintf(line + at, sizeof(line) - at, " %d/%ld %08lx b%lx", psp_stepdump_rec[k].step,
+			psp_stepdump_rec[k].tag, psp_stepdump_rec[k].hash, psp_stepdump_rec[k].bits);
+		if (at > 400 || k == psp_stepdump_count - 1)
+		{
+			platform_psp_log("%s", line);
+			at = 0;
+		}
+	}
+	if (psp_stepdump_dropped)
+		platform_psp_log("stepthink: tick %ld step %ld: %lu marks dropped (the buffer's 96 full)", tick, steps, psp_stepdump_dropped);
+	psp_stepdump_count = 0;
+	psp_stepdump_dropped = 0;
+}
+
 void psp_stepdump(const char *name)
 {
 	static long first = -2, slot = -1, tick = -1, steps = 0;
@@ -12713,7 +12804,12 @@ void psp_stepdump(const char *name)
 		steps = 0;
 	}
 	if (tick < first || tick > first + 1)
+	{
+		/* (step 4: marks outside the two ticks are never printed) */
+		psp_stepdump_count = 0;
+		psp_stepdump_dropped = 0;
 		return;
+	}
 	steps++;
 	object_iterator_new(&iterator, _object_mask_all, 0);
 	while ((object = (struct object_datum *)object_iterator_next(&iterator)) != NULL)
@@ -12753,6 +12849,10 @@ void psp_stepdump(const char *name)
 				for (w = 0; w < actor_data->size / 4; w++)
 					actor_hash = (actor_hash ^ actor_words[w]) * 16777619UL;
 			}
+			/* (step 4) the pass's marks since the last line, then the actor
+			the next pass marks */
+			psp_stepdump_flush(tick, steps, previous);
+			psp_stepdump_actor = actor_index;
 			/* the dump runs as step "name" starts, so it shows the datum after
 			the step before (named "after"); "chg": that step changed the hash */
 			platform_psp_log("stepdump: object %08lx tick %ld step %ld after %.60s: hash %08lx%s actor %08lx %08lx%s pass %lx words%s",
@@ -42542,6 +42642,13 @@ void psp_aime_handback(
 		psp_aime_foreign_jumps++;
 		return;
 	}
+#ifdef PSP_STEPDUMP
+	{
+		void psp_stepdump_think(int step, long tag); /* objects.c (m-onetick step 4) */
+
+		psp_stepdump_think(103, which | (psp_aime_arm << 8));
+	}
+#endif
 	if (psp_aime_arm == 1)
 	{
 		psp_aime_arm = 0;
@@ -42887,6 +42994,13 @@ static void psp_aime_restore(
 	psp_aime1b_stats.handed_back++;
 	psp_aime1b_stats.back[psp_aime_stop_which]++;
 	psp_aime_stopped = TRUE;
+#ifdef PSP_STEPDUMP
+	{
+		void psp_stepdump_think(int step, long tag); /* objects.c (m-onetick step 4) */
+
+		psp_stepdump_think(102, psp_aime_stop_which);
+	}
+#endif
 }
 
 /* the pass's loop: one actor thought ahead, or stopped and left to the tick.
@@ -42895,6 +43009,19 @@ the copies */
 static void __attribute__((noinline)) psp_aime_think_actor(
 	long actor_index)
 {
+#ifdef PSP_STEPDUMP
+	{
+		/* m-onetick step 4 (objects.c): the actor's turn, with where the pass
+		runs: 1 work on the ME, 2 the ME's job, 4 aime1b, 8 aimefpu's alike
+		pass, 16 the FPU forms on the main CPU, 32 the pass's own context, 64
+		already thought this tick, 128 think-only */
+		void psp_stepdump_think_begin(long actor_index, unsigned long flags);
+
+		psp_stepdump_think_begin(actor_index, (psp_work_on_me() ? 1 : 0) | (psp_aime_job_now[0] ? 2 : 0) |
+			(psp_aime1b_active() ? 4 : 0) | (psp_aime2a_alike ? 8 : 0) | (psp_aime_fpu_main ? 16 : 0) |
+			(psp_aime_here() ? 32 : 0) | (psp_aime_fresh(actor_index) ? 64 : 0) | (psp_aime_think_only ? 128 : 0));
+	}
+#endif
 	if (!psp_aime1b_active())
 	{
 		actor_update(actor_index);
@@ -43833,8 +43960,13 @@ void psp_aime_late_check(
 #ifdef PSP_STEPDUMP
 extern unsigned long psp_stepdump_pass;
 #define PSP_STEPDUMP_PASS(bit) (psp_stepdump_pass |= (bit))
+/* step 4: the pass's think marks end (objects.c): after a main-CPU pass, and
+for the ME's job at its collection, so a job still running keeps its marks */
+void psp_stepdump_think_end(void);
+#define PSP_STEPDUMP_END() psp_stepdump_think_end()
 #else
 #define PSP_STEPDUMP_PASS(bit) ((void)0)
+#define PSP_STEPDUMP_END() ((void)0)
 #endif
 
 /* game_time.c, before game_frame: the frame's last pass to the ME */
@@ -43858,6 +43990,7 @@ void psp_aime2a_frame_end(
 		PSP_STEPDUMP_PASS(8);
 		psp_aime2a_alike = TRUE;
 		psp_aime_think();
+		PSP_STEPDUMP_END();
 		psp_aime2a_alike = FALSE;
 		return;
 	}
@@ -43881,6 +44014,7 @@ void psp_aime2a_frame_end(
 		psp_aime2a_stats.refused++;
 		PSP_STEPDUMP_PASS(16);
 		psp_aime_think();
+		PSP_STEPDUMP_END();
 		return;
 	}
 	PSP_STEPDUMP_PASS(4);
@@ -43952,6 +44086,7 @@ void psp_aime2a_tick_begin(
 			}
 		}
 		done = psp_me_finish(ME_SLOT_AI, results);
+		PSP_STEPDUMP_END();
 		if (!psp_me_simulated())
 			sceKernelDcacheWritebackInvalidateAll();
 		else
@@ -44014,6 +44149,7 @@ void psp_aime2a_tick_begin(
 			psp_aime2a_stats.inline_passes++;
 			PSP_STEPDUMP_PASS(2);
 			psp_aime_think();
+			PSP_STEPDUMP_END();
 		}
 	}
 }
@@ -44454,7 +44590,13 @@ extern int psp_aime_arm, psp_aime_job_now[16], psp_aime_fpu_main;
 void psp_aime_late_check(void);
 void psp_aime_step(int step);
 #define PSP_AIME_LATE_LOOK() do { if (psp_aime_arm && (psp_aime_job_now[0] || psp_aime_fpu_main) && psp_aime_here()) psp_aime_late_check(); } while (0)
+#ifdef PSP_STEPDUMP
+/* m-onetick step 4: the think mark wherever the pass runs (objects.c) */
+void psp_stepdump_think(int step, long tag);
+#define PSP_AIME_LOOK_AT(step) do { psp_stepdump_think(step, -1); if (psp_aime_job_now[0]) psp_aime_step(step); PSP_AIME_LATE_LOOK(); } while (0)
+#else
 #define PSP_AIME_LOOK_AT(step) do { if (psp_aime_job_now[0]) psp_aime_step(step); PSP_AIME_LATE_LOOK(); } while (0)
+#endif
 
 static void actor_update(
 	long actor_index)
@@ -44496,7 +44638,13 @@ static void actor_update(
 {""",
  """void psp_aime_step_tagged(int step, int tag);
 extern int psp_aime_job_now[16];
+#ifdef PSP_STEPDUMP
+/* m-onetick step 4: the think mark wherever the pass runs (objects.c) */
+void psp_stepdump_think(int step, long tag);
+#define PSP_AIME_MARK(step, tag) do { psp_stepdump_think(step, (long)(tag)); if (psp_aime_job_now[0]) psp_aime_step_tagged(step, tag); } while (0)
+#else
 #define PSP_AIME_MARK(step, tag) do { if (psp_aime_job_now[0]) psp_aime_step_tagged(step, tag); } while (0)
+#endif
 /* the collection's word looked at before each pass of the decision loop
 too: a pass is whole calls (no collision walk open between them), so 1b's
 copies put back everything an earlier pass wrote, as at the step looks.
@@ -45231,6 +45379,13 @@ extern int psp_aime_job_now[16];
 	result = psp_biped_pathfinding_work(biped_index, pathfinding_point);
 """,
  """	/* (FIXES_AIME2A: on the ME, the memo's log; its wake at collection) */
+#ifdef PSP_STEPDUMP
+	{
+		void psp_stepdump_think_bit(unsigned long bit); /* objects.c (m-onetick step 4) */
+
+		psp_stepdump_think_bit(psp_aime_job_now[0] && psp_aime_here() ? 1 : 2);
+	}
+#endif
 	if (psp_aime_job_now[0] && psp_aime_here())
 		return psp_biped_pathfinding_work_me(biped_index, pathfinding_point);
 	csmemcpy(held, (unsigned char *)&biped->biped + first, end - first);
