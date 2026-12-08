@@ -1093,7 +1093,8 @@ void psp_handles_line(char *line, int size)
 /* "kcalls" (task m-kcalls, measure_tools item 5): the kernel's share by call.
 Each wrapped system call counts its calls and the us of the real call alone
 (not the wrapper's own trace and lock work), by psp_current_phase (0 other, 1
-tick, 2 drawing, 3 frame end), whichever thread made it. Frames are counted at
+tick, 2 drawing, 3 frame end), the main thread's only (the other threads' on a
+line of their own, 'kcalls other threads: ...'). Frames are counted at
 psp_phase(3). The heartbeat prints one line a window: 'kcalls: N frames; ms a
 frame by call (calls a frame): ...' (the top 12 by us), the sum by phase, and
 the clock's reads a frame (sceKernelGetSystemTimeLow is counted, not timed:
@@ -1117,68 +1118,54 @@ static const char *const kc_names[KC_CALLS] = {
 extern volatile int psp_current_phase;
 volatile int psp_kcalls_on = -1;
 volatile unsigned int psp_kcalls_frames = 0;
+/* the main thread, stored by psp_phase(3) once (psp_platform.c): only its
+calls go in the by-call and by-phase sums, so a blocking call reads as the
+main thread's own wait; every other thread's go to kc_n_other/kc_us_other,
+printed on their own 'kcalls other threads:' line (lead's kcalls-b30 read:
+waits summed over every sleeping thread came to ~525 ms a frame) */
+volatile SceUID psp_kcalls_main = 0;
 static volatile unsigned int kc_n[KC_CALLS][4], kc_us[KC_CALLS][4];
+static volatile unsigned int kc_n_other[KC_CALLS], kc_us_other[KC_CALLS];
 static unsigned int kc_last_n[KC_CALLS][4], kc_last_us[KC_CALLS][4], kc_last_frames;
+static unsigned int kc_last_n_other[KC_CALLS], kc_last_us_other[KC_CALLS];
 unsigned int __real_sceKernelGetSystemTimeLow(void);
+
+static void kc_book(int kind, unsigned int us)
+{
+	if (sceKernelGetThreadId() == psp_kcalls_main)
+	{
+		unsigned int phase = (unsigned int)psp_current_phase & 3;
+
+		kc_us[kind][phase] += us;
+		kc_n[kind][phase]++;
+	}
+	else
+	{
+		kc_us_other[kind] += us;
+		kc_n_other[kind]++;
+	}
+}
 
 static void kc_add(int kind, unsigned int t0)
 {
-	unsigned int phase = (unsigned int)psp_current_phase & 3;
-
-	kc_us[kind][phase] += __real_sceKernelGetSystemTimeLow() - t0;
-	kc_n[kind][phase]++;
+	kc_book(kind, __real_sceKernelGetSystemTimeLow() - t0);
 }
 
 /* the stall update (psp_ge.c) times itself with its own clock */
 void psp_kcalls_stall(unsigned int us)
 {
-	unsigned int phase = (unsigned int)psp_current_phase & 3;
-
-	kc_us[KC_STALL][phase] += us;
-	kc_n[KC_STALL][phase]++;
+	kc_book(KC_STALL, us);
 }
 
-#define KC_TIMED(kind, result, call) do { if (psp_kcalls_on > 0) { unsigned int kc_t0 = __real_sceKernelGetSystemTimeLow(); \
-	result = call; kc_add(kind, kc_t0); } else result = call; } while (0)
-#define KC_TIMED_VOID(kind, call) do { if (psp_kcalls_on > 0) { unsigned int kc_t0 = __real_sceKernelGetSystemTimeLow(); \
-	call; kc_add(kind, kc_t0); } else call; } while (0)
-
-/* the heartbeat's line (psp_platform.c, after the hardware profile's) */
-void psp_kcalls_report(void)
+/* " name ms (calls)" a frame for the top 12 by us, the clock left out */
+static char *kc_top(char *at, char *end, const unsigned int *n, const unsigned int *us, unsigned int frames)
 {
-	static const char *const phases[4] = { "other", "tick", "drawing", "frame end" };
-	unsigned int n[KC_CALLS], us[KC_CALLS], phase_us[4] = { 0, 0, 0, 0 }, frames, k, p, shown;
 	unsigned char done[KC_CALLS];
-	char line[500], *at = line, *end = line + sizeof(line);
+	unsigned int k, shown;
 	int length;
 
-	if (psp_kcalls_on < 0 && psp_keep_loaded())
-		psp_kcalls_on = psp_keep("kcalls") != 0;
-	if (psp_kcalls_on <= 0)
-		return;
-	frames = psp_kcalls_frames - kc_last_frames;
-	if (!frames)
-		return;
-	kc_last_frames += frames;
-	for (k = 0; k < KC_CALLS; k++)
-	{
-		n[k] = us[k] = 0;
-		done[k] = 0;
-		for (p = 0; p < 4; p++)
-		{
-			unsigned int now_n = kc_n[k][p], now_us = kc_us[k][p], d = now_us - kc_last_us[k][p];
-
-			n[k] += now_n - kc_last_n[k][p];
-			us[k] += d;
-			if (k != KC_CLOCK)
-				phase_us[p] += d;
-			kc_last_n[k][p] = now_n;
-			kc_last_us[k][p] = now_us;
-		}
-	}
+	memset(done, 0, sizeof(done));
 	done[KC_CLOCK] = 1;
-	length = snprintf(at, (size_t)(end - at), "kcalls: %u frames; ms a frame by call (calls a frame):", frames);
-	at += length > 0 && length < end - at ? length : 0;
 	for (shown = 0; shown < 12; shown++)
 	{
 		int best = -1;
@@ -1193,6 +1180,48 @@ void psp_kcalls_report(void)
 			us[best] / frames % 1000, n[best] / frames, n[best] * 10 / frames % 10);
 		at += length > 0 && length < end - at ? length : 0;
 	}
+	return at;
+}
+
+#define KC_TIMED(kind, result, call) do { if (psp_kcalls_on > 0) { unsigned int kc_t0 = __real_sceKernelGetSystemTimeLow(); \
+	result = call; kc_add(kind, kc_t0); } else result = call; } while (0)
+#define KC_TIMED_VOID(kind, call) do { if (psp_kcalls_on > 0) { unsigned int kc_t0 = __real_sceKernelGetSystemTimeLow(); \
+	call; kc_add(kind, kc_t0); } else call; } while (0)
+
+/* the heartbeat's line (psp_platform.c, after the hardware profile's) */
+void psp_kcalls_report(void)
+{
+	static const char *const phases[4] = { "other", "tick", "drawing", "frame end" };
+	unsigned int n[KC_CALLS], us[KC_CALLS], phase_us[4] = { 0, 0, 0, 0 }, frames, k, p;
+	char line[500], *at = line, *end = line + sizeof(line);
+	int length;
+
+	if (psp_kcalls_on < 0 && psp_keep_loaded())
+		psp_kcalls_on = psp_keep("kcalls") != 0;
+	if (psp_kcalls_on <= 0)
+		return;
+	frames = psp_kcalls_frames - kc_last_frames;
+	if (!frames)
+		return;
+	kc_last_frames += frames;
+	for (k = 0; k < KC_CALLS; k++)
+	{
+		n[k] = us[k] = 0;
+		for (p = 0; p < 4; p++)
+		{
+			unsigned int now_n = kc_n[k][p], now_us = kc_us[k][p], d = now_us - kc_last_us[k][p];
+
+			n[k] += now_n - kc_last_n[k][p];
+			us[k] += d;
+			if (k != KC_CLOCK)
+				phase_us[p] += d;
+			kc_last_n[k][p] = now_n;
+			kc_last_us[k][p] = now_us;
+		}
+	}
+	length = snprintf(at, (size_t)(end - at), "kcalls: %u frames; ms a frame by call (calls a frame):", frames);
+	at += length > 0 && length < end - at ? length : 0;
+	at = kc_top(at, end, n, us, frames);
 	length = snprintf(at, (size_t)(end - at), "; by phase:");
 	at += length > 0 && length < end - at ? length : 0;
 	for (p = 0; p < 4; p++)
@@ -1201,6 +1230,21 @@ void psp_kcalls_report(void)
 		at += length > 0 && length < end - at ? length : 0;
 	}
 	snprintf(at, (size_t)(end - at), "; clock reads %u a frame", n[KC_CLOCK] / frames);
+	platform_log("%s", line);
+	/* the other threads' calls, apart: never in the sums above */
+	for (k = 0; k < KC_CALLS; k++)
+	{
+		unsigned int now_n = kc_n_other[k], now_us = kc_us_other[k];
+
+		n[k] = now_n - kc_last_n_other[k];
+		us[k] = now_us - kc_last_us_other[k];
+		kc_last_n_other[k] = now_n;
+		kc_last_us_other[k] = now_us;
+	}
+	at = line;
+	length = snprintf(at, (size_t)(end - at), "kcalls other threads: %u frames; ms a frame by call (calls a frame):", frames);
+	at += length > 0 && length < end - at ? length : 0;
+	kc_top(at, end, n, us, frames);
 	platform_log("%s", line);
 }
 

@@ -4128,13 +4128,19 @@ void psp_ask_phase(int phase);
 /* "kcalls" (psp_trace.c): the kernel's calls by phase, a frame counted here */
 extern volatile int psp_kcalls_on;
 extern volatile unsigned int psp_kcalls_frames;
+extern volatile SceUID psp_kcalls_main;
 void psp_kcalls_report(void);
 
 void psp_phase(int phase)
 {
 	psp_current_phase = phase;
 	if (psp_kcalls_on > 0 && phase == 3)
+	{
+		/* the frame's own thread, once: only its calls are counted by phase */
+		if (!psp_kcalls_main)
+			psp_kcalls_main = sceKernelGetThreadId();
 		psp_kcalls_frames++;
+	}
 	/* "tagmemotick": the memo is written in the tick (phase 1) only. Not
 	written back, so the Media Engine may read either value at any time: it
 	is no gate there. The store is refused on the ME inside the miss itself
