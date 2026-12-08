@@ -9784,6 +9784,61 @@ wall pieces marked drawn (d1rdsee8's read: rows #2/#5 make 3 level-3 draws
 on L, 4-5 on O) */
 static unsigned int seedump_words[16] __attribute__((aligned(64)));
 #define SEEDUMP_WORD ((volatile unsigned int *)(0x40000000u | (unsigned int)seedump_words))
+
+/* seesite (d1rdsee13's read, foreman 07:36: five non-wall sources on L re-ask
+their base copy 16-33 times to frame 300, none on O): per source, to frame
+300, the copies level_stream_get set out to build and the ones it found built,
+by the call site that asked (seesite: 1 the level body's draw, 2 a see-through
+draw's copy, 3 the pretouch, 4 the frame end's ME-wanted, 5 a waiting copy's
+room, 0 other), whether LEVEL has its material (-1 off), its vertices and
+texture. A source is tracked from its first build; printed at 300, rows built
+3+ times */
+#define SEESITE_ROWS 96
+static struct
+{
+	unsigned int key, texture, first, last, built[6], hits[6];
+	int count, level;
+} seesite_rows[SEESITE_ROWS];
+static unsigned int seesite_count, seesite_over, seesite = 0;
+
+static void seesite_note(const void *vertices, const void *key, int count, int built)
+{
+	unsigned int f = ge_hot.stream_frame, k, site = seesite < 6 ? seesite : 0;
+
+	if (f > 300)
+		return;
+	for (k = 0; k < seesite_count && seesite_rows[k].key != (unsigned int)key; k++)
+		;
+	if (k == seesite_count)
+	{
+		if (!built)
+			return;
+		if (k == SEESITE_ROWS)
+		{
+			seesite_over++;
+			return;
+		}
+		memset(&seesite_rows[k], 0, sizeof(seesite_rows[k]));
+		seesite_rows[k].key = (unsigned int)key;
+		seesite_rows[k].count = count;
+		seesite_rows[k].first = f;
+#if defined(PSP_DRAWBOX)
+		seesite_rows[k].level = drawbox_level_find(vertices) != NULL;
+#else
+		(void)vertices;
+		seesite_rows[k].level = -1;
+#endif
+		seesite_count++;
+	}
+	if (built)
+	{
+		seesite_rows[k].built[site]++;
+		seesite_rows[k].last = f;
+		seesite_rows[k].texture = stream_asked_texture;
+	}
+	else
+		seesite_rows[k].hits[site]++;
+}
 #endif
 
 /* a draw's triangles with the replaced ones swapped for their pieces (in the
@@ -9994,6 +10049,9 @@ static struct level_stream *level_stream_get(const void *vertices, const void *l
 	stream = &level_streams[slot];
 	if (stream->source && stream->base)
 	{
+#if defined(PSP_SEEDUMP)
+		seesite_note(vertices, key, count, 0);
+#endif
 		stream->last_frame = ge_hot.stream_frame;
 		return stream;
 	}
@@ -10022,6 +10080,9 @@ static struct level_stream *level_stream_get(const void *vertices, const void *l
 		return NULL;
 	}
 	/* new, or let go when over budget (level_streams_trim): built here */
+#if defined(PSP_SEEDUMP)
+	seesite_note(vertices, key, count, 1);
+#endif
 	if (psp_geo_external((unsigned int)vertices))
 	{
 		/* the pack's bytes: the material's own vertices (level_stride each)
@@ -10262,6 +10323,9 @@ static void __attribute__((cold)) stream_room_frame_end(void)
 		stream_room_tries++;
 		stream_room_building = 1;
 		stream_asked_texture = stream_waiting[k].texture;
+#if defined(PSP_SEEDUMP)
+		seesite = 5;
+#endif
 		if (level_stream_get(vertices, lightmap_vertices, count))
 		{
 			stream_room_built++;
@@ -11305,6 +11369,9 @@ static void psp_ge_draw_level_body(const void *vertices, const void *lightmap_ve
 	cut_store_begin(&pieces_store, cut_corners, MAXIMUM_CUT_CORNERS, CUT_LEVEL);
 	far_cut_begin();
 	stream_asked_texture = base_key;
+#if defined(PSP_SEEDUMP)
+	seesite = 1;
+#endif
 	stream = level_stream_get(vertices, lightmap_vertices, vertex_count);
 #if defined(PSP_SEEDUMP)
 	if (seemarks_wall && !stream)
@@ -11875,6 +11942,9 @@ static void level_pretouch(const void *vertices, const void *lightmap_vertices, 
 		return;
 	stream_asked_texture = key;
 	level_pretouches++;
+#if defined(PSP_SEEDUMP)
+	seesite = 3;
+#endif
 	if (!level_stream_get(vertices, lightmap_vertices, vertex_count))
 		level_pretouch_missed++;
 }
@@ -21457,6 +21527,18 @@ static void seelet_print(void)
 			seeask_rows[k].wall, seeask_rows[k].count, seeask_rows[k].victims_bake,
 			seeask_rows[k].first, seeask_rows[k].last, seeask_rows[k].need);
 	platform_log("seeask: %u askers, %u past the table", seeask_count, seeask_over);
+	for (k = 0; k < seesite_count; k++)
+	{
+		const unsigned int *b = seesite_rows[k].built, *h = seesite_rows[k].hits;
+
+		if (b[0] + b[1] + b[2] + b[3] + b[4] + b[5] < 3)
+			continue;
+		platform_log("seesite: %08x tex %08x n %d level %d frames %u-%u built body %u see %u pre %u me %u room %u ? %u"
+			" hits body %u see %u pre %u me %u room %u ? %u", seesite_rows[k].key, seesite_rows[k].texture,
+			seesite_rows[k].count, seesite_rows[k].level, seesite_rows[k].first, seesite_rows[k].last,
+			b[1], b[2], b[3], b[4], b[5], b[0], h[1], h[2], h[3], h[4], h[5], h[0]);
+	}
+	platform_log("seesite: %u sources built to frame 300, %u past the table", seesite_count, seesite_over);
 	platform_log("seelet: %u bake copies let go to frame 300, %u past the table; other copies: alloc %u carve %u room %u trim %u ? %u",
 		seelet_count, seelet_over, seelet_other[1], seelet_other[2], seelet_other[3], seelet_other[4], seelet_other[0]);
 }
@@ -21512,7 +21594,7 @@ drawn some frame): layer, wall, key, triangles, those skipped as their wall
 triangle wasn't drawn this frame, kept, cut. An uncached table (the queue may
 be replayed on the ME), printed at the frame's end; seedraw_words [2] rows, [3]
 past the table */
-#define SEELAYER_ROWS 64
+#define SEELAYER_ROWS 96 /* d1rdsee13: 78 layers at 61, 14 past 64 */
 static unsigned int seelayer_table[SEELAYER_ROWS][7] __attribute__((aligned(64)));
 #define SEELAYER_ROW(n) ((volatile unsigned int *)(0x40000000u | (unsigned int)seelayer_table[n]))
 
@@ -21762,12 +21844,18 @@ static void psp_ge_queue_level_transparent_body(const void *vertices, int vertex
 	does, never dropped (d1rdsee3-emu: step 2 drew no sea) */
 	stream = drawbox_see_stream(vertices, indices, triangle_count);
 	from_level = stream != NULL;
+#if defined(PSP_SEEDUMP)
+	seesite = 2;
+#endif
 	if (!stream)
 		stream = level_stream_get(vertices, NULL, vertex_count);
 #if defined(PSP_SEEDUMP)
 	seedump_from_level = from_level;
 #endif
 #else
+#if defined(PSP_SEEDUMP)
+	seesite = 2;
+#endif
 	stream = level_stream_get(vertices, NULL, vertex_count);
 #endif
 #if defined(PSP_SEEDUMP)
@@ -28422,6 +28510,7 @@ static void frame_end_show(void)
 			{
 				stream_asked_texture = streams_wanted[k].texture;
 #if defined(PSP_SEEDUMP)
+				seesite = 4;
 				seecopy_note(streams_wanted[k].vertices,
 					level_stream_get(streams_wanted[k].vertices, streams_wanted[k].lightmap_vertices, streams_wanted[k].count) != NULL);
 #else
