@@ -258,6 +258,9 @@ enum
 	DEFER_FOG_PLANAR, DEFER_SEETHROUGH_TINT, DEFER_SEETHROUGH_METER /* build 116 */,
 	DEFER_MODEL_POINT_LIGHT, DEFER_MODEL_DETAIL, DEFER_FOG_SUBMERGED, DEFER_MODEL_REFLECTION, DEFER_LIGHT_GEL, DEFER_LEVEL_GLOW,
 	DEFER_DRAW_FAR,
+#ifdef PSP_DRAWBOX
+	DEFER_LEVEL_PASS, /* d1-pass step 4b: the draw box's level pass */
+#endif
 	DEFER_FRAME_END, DEFER_WINDOW_BEGIN /* last: REPLAY_SERVED follows it */
 };
 typedef union
@@ -1226,6 +1229,27 @@ static int defer_draw_far(const void *block, unsigned int mask_low, unsigned int
 	return 1;
 }
 
+#ifdef PSP_DRAWBOX
+/* d1-pass step 4b: the level pass written down with its clusters copied (the
+engine's rendered_clusters change before a later replay reads them), two to
+a word */
+static int defer_level_pass(const short *clusters, long cluster_count)
+{
+	long count = clusters && cluster_count > 0 ? cluster_count : 0;
+	defer_word *at = defer_take(DEFER_LEVEL_PASS, 1 + (unsigned int)(count + 1) / 2);
+
+	if (!at)
+		return 0;
+	at[0].i = (int)count;
+	if (count)
+	{
+		at[(count + 1) / 2].u = 0; /* an odd count's last half word: no stale bits (rso compares records) */
+		memcpy(at + 1, clusters, (size_t)count * sizeof(short));
+	}
+	return 1;
+}
+#endif
+
 static int defer_queue_transparent(void *vertices, int vertex_count, int uncompressed, const unsigned short *indices,
 	long index_count, int strip, unsigned int key, float u_scale, float v_scale, float u_offset, float v_offset,
 	short blend, const float *centroid)
@@ -1610,6 +1634,9 @@ static const char *const replay_kind_names[REPLAY_KINDS] =
 	[DEFER_MODEL_POINT_LIGHT] = "model point lights", [DEFER_MODEL_REFLECTION] = "model reflection",
 	[DEFER_LIGHT_GEL] = "light gel faces",
 	[DEFER_LEVEL_GLOW] = "level glow", [DEFER_DRAW_FAR] = "far level",
+#ifdef PSP_DRAWBOX
+	[DEFER_LEVEL_PASS] = "level pass (draw box)",
+#endif
 	[DEFER_FRAME_END] = "frame end (list's part)",
 	[DEFER_WINDOW_BEGIN] = "window begin (list's part)", [REPLAY_SERVED] = "audio and ring served",
 	[REPLAY_FLUSH] = "see-through flush (inside a record)",
@@ -1737,6 +1764,11 @@ static void defer_replay(const defer_word *buffer, unsigned int used, int on_me)
 				psp_ge_draw_far(w[0].p, w[1].u, w[2].u, tints, w[7].p);
 			}
 			break;
+#ifdef PSP_DRAWBOX
+		case DEFER_LEVEL_PASS:
+			psp_ge_level_pass((const short *)(w + 1), w[0].i);
+			break;
+#endif
 		case DEFER_DRAW_MODEL:
 			psp_ge_draw_model((void *)w[0].p, w[1].i, w[2].i, (const unsigned short *)w[3].p, w[4].i, w[5].i,
 				w[6].u, w[7].u, w[8].f, w[9].f, w[10].i);
@@ -11835,6 +11867,29 @@ void psp_ge_draw_level(const void *vertices, const void *lightmap_vertices, int 
 	ge_category = 0;
 	ge_entry_us[0] += ge_clock() - start;
 }
+
+#ifdef PSP_DRAWBOX
+/* d1-pass step 4b: the draw box's level pass (drawbox_level_pass: the visible
+clusters' opaque chunks, CALLs to their baked lists), called once a window by
+structure_render_lightmaps before the old lightmap draws (psp_fixups.py,
+FIXES_DRAWBOX). Written down like every level draw (gedefer) and carried out
+in the frame's order wherever the replay runs, never sent straight into a
+list another replay is writing */
+void psp_ge_level_pass(const short *clusters, long cluster_count)
+{
+	GE_DEFER(defer_level_pass(clusters, cluster_count));
+	GE_BENCH_SKIP();
+	if (!frame_open || !clusters || cluster_count <= 0 || list_full())
+		return;
+	ge_kind(KIND_LEVEL);
+	unsigned int start = ge_clock();
+
+	ge_category = GE_SKIP_LEVEL;
+	drawbox_level_pass(clusters, cluster_count);
+	ge_category = 0;
+	ge_entry_us[0] += ge_clock() - start;
+}
+#endif
 
 /* ---------- objects: a model's parts, each drawn with one node's matrix
 

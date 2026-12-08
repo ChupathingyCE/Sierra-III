@@ -43,5 +43,12 @@ void drawbox_level_pass(short const *clusters, long cluster_count);
  * slot asks finding the texture not resident, lightmap switches flipped,
  * since the map began */
 void drawbox_level_pass_counts(unsigned long counts[7]);
+/* 1 when the level pass draws the material whose vertex buffer this is (the
+ * old lightmap draw's &material->vertices), so the old draw skips it (d1-pass
+ * step 4b) */
+int drawbox_level_drawn(void const *vertex_buffer);
+/* psp_ge.c: the pass as the GE layer's call, written down with the frame's
+ * other draws (gedefer) and carried out in their order (d1-pass step 4b) */
+void psp_ge_level_pass(short const *clusters, long cluster_count);
 
 #endif

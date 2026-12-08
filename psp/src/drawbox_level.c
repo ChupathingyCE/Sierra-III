@@ -33,6 +33,7 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index) { (void)bsp;
 void drawbox_level_free(void) {}
 void drawbox_level_pass(short const *clusters, long cluster_count) { (void)clusters; (void)cluster_count; }
 void drawbox_level_pass_counts(unsigned long counts[7]) { counts[0] = counts[1] = counts[2] = counts[3] = counts[4] = counts[5] = counts[6] = 0; }
+int drawbox_level_drawn(void const *vertex_buffer) { (void)vertex_buffer; return 0; }
 #else
 
 #include "cseries.h"
@@ -42,6 +43,7 @@ void drawbox_level_pass_counts(unsigned long counts[7]) { counts[0] = counts[1] 
 #include "tag_files/tag_groups.h"
 
 #include <malloc.h>
+#include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -89,6 +91,19 @@ struct drawbox_material
 	unsigned int base_key, lightmap_key, color, alpha_tested;
 	unsigned int matrix_at;
 	unsigned int base_slot_at, lightmap_slot_at; /* its keys' bind slots */
+	/* d1-pass step 4b: 1 when the level pass draws it (pooled, opaque, at
+	 * least one chunk and every chunk listed), and the old lightmap draw skips
+	 * it (drawbox_level_drawn); 0 and the old path draws it whole */
+	unsigned int drawn;
+};
+
+/* d1-pass step 4b: a lightmap's materials block (the tag's, in memory) and
+ * its first material's place in level.materials, so the old lightmap draw's
+ * vertex buffer (&material->vertices) finds its LEVEL record */
+struct drawbox_run
+{
+	char const *first;
+	long count, first_k;
 };
 
 /* the material matrix table: per material its GE model matrix (lattice to
@@ -243,8 +258,10 @@ static struct
 	unsigned int *fog_slot; /* in the block, DRAWBOX_FOG_SLOT_WORDS */
 	unsigned int *lists; /* in the block, the chunks' lists in chunk order */
 	unsigned int list_words, list_room;
+	struct drawbox_run *runs; /* malloc's, one a lightmap with materials (d1-pass step 4b) */
+	long run_count, run_last; /* run_last: the run the last lookup found */
 } level = {NULL, NULL, 0, NULL, 0, -1, NULL, 0, NULL, 0, NULL, 0, NULL, {0.0f, 0.0f, 0.0f},
-	NULL, NULL, 0, 0, NULL, NULL, 0, 0};
+	NULL, NULL, 0, 0, NULL, NULL, 0, 0, NULL, 0, 0};
 
 /* a float as the GE's 24-bit one (its top 24 bits) */
 static unsigned int ge_float(float value)
@@ -487,6 +504,7 @@ void drawbox_level_free(void)
 		platform_log("bakesteps: free, allocated %08x, level at %08x, %u bytes", (unsigned int)level.allocated,
 			(unsigned int)&level, (unsigned int)sizeof(level));
 	DRAWBOX_FREE(level.allocated);
+	DRAWBOX_FREE(level.runs);
 	if (steps)
 		platform_log("bakesteps: free returned");
 	memset(&level, 0, sizeof(level));
@@ -700,6 +718,10 @@ void drawbox_level_pass(short const *clusters, long cluster_count)
 			if (chunk->pass != DRAWBOX_PASS_OPAQUE || chunk->list_at == DRAWBOX_NONE || chunk->list_words == 0)
 				continue;
 			material = &level.materials[chunk->material];
+			/* step 4b: a material the old lightmap draw still draws (one of its
+			 * chunks unlisted) is left to it whole, never drawn twice */
+			if (!material->drawn)
+				continue;
 			slot_refresh(material->base_slot_at);
 			if (material->lightmap_at != DRAWBOX_NONE)
 			{
@@ -731,6 +753,32 @@ void drawbox_level_pass_counts(unsigned long counts[7])
 	counts[4] = pass_counts.binds;
 	counts[5] = pass_counts.unbound;
 	counts[6] = pass_counts.switches;
+}
+
+/* d1-pass step 4b: 1 when the level pass draws the material whose vertex
+ * buffer this is (&material->vertices, as structure_render_pass hands the
+ * lightmap draw), so the old draw skips it. The materials come in lightmap
+ * order, so the last run found is looked at first */
+int drawbox_level_drawn(void const *vertex_buffer)
+{
+	char const *m = (char const *)vertex_buffer - offsetof(struct structure_material, vertices);
+	long r, k;
+
+	if (!vertex_buffer || level.run_count <= 0)
+		return 0;
+	for (r = 0; r < level.run_count; r++)
+	{
+		struct drawbox_run const *run = &level.runs[(level.run_last + r) % level.run_count];
+		long offset = (long)(m - run->first);
+
+		if (offset < 0 || offset >= run->count * (long)sizeof(struct structure_material) ||
+			offset % (long)sizeof(struct structure_material) != 0)
+			continue;
+		level.run_last = (level.run_last + r) % level.run_count;
+		k = run->first_k + offset / (long)sizeof(struct structure_material);
+		return k < level.material_count && level.materials[k].drawn;
+	}
+	return 0;
 }
 
 /* the material's pack address and whether its lightmap's vertices follow its
@@ -889,7 +937,7 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 {
 	struct structure_lightmap *lightmap;
 	struct structure_material *material, **material_of = NULL;
-	long lightmap_index, material_index, k, materials = 0, pooled = 0, wide = 0, unpacked = 0, most = 0, sorted = 1;
+	long lightmap_index, material_index, k, materials = 0, pooled = 0, wide = 0, unpacked = 0, most = 0, sorted = 1, drawn;
 	unsigned int stride, bytes, at, vertex_bytes = 0, record_bytes, list_room = 0;
 	unsigned int *keys = NULL, cull, front;
 	long key_count = 0, slots = 0, listed = 0;
@@ -1163,6 +1211,44 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 	}
 	if (steps)
 		platform_log("bakesteps: lists %u words of %u, %ld listed", level.list_words, level.list_room, listed);
+	/* d1-pass step 4b: which materials the level pass draws, and the lookup
+	 * the old lightmap draw asks before drawing one (drawbox_level_drawn).
+	 * Bits: 1 pooled, 2 an opaque chunk listed, 4 a chunk unlisted or not
+	 * opaque; drawn is 3 exactly. Without the runs nothing is drawn by the pass */
+	level.runs = bsp->lightmaps.count > 0 ?
+		(struct drawbox_run *)malloc(bsp->lightmaps.count * sizeof(*level.runs)) : NULL;
+	for (k = 0; k < level.material_count; k++)
+		level.materials[k].drawn = level.runs && sorted && level.materials[k].base_at != DRAWBOX_NONE ? 1 : 0;
+	for (k = 0; k < level.chunk_count; k++)
+	{
+		struct drawbox_chunk const *chunk = &level.chunks[k];
+
+		level.materials[chunk->material].drawn |=
+			chunk->pass == DRAWBOX_PASS_OPAQUE && chunk->list_at != DRAWBOX_NONE && chunk->list_words != 0 ? 2 : 4;
+	}
+	drawn = 0;
+	for (k = 0; k < level.material_count; k++)
+	{
+		level.materials[k].drawn = level.materials[k].drawn == 3;
+		drawn += (long)level.materials[k].drawn;
+	}
+	k = 0;
+	for (lightmap_index = 0; level.runs && lightmap_index < bsp->lightmaps.count; lightmap_index++)
+	{
+		lightmap = TAG_BLOCK_GET_ELEMENT(&bsp->lightmaps, lightmap_index, struct structure_lightmap);
+		if (lightmap->materials.count > 0)
+		{
+			struct drawbox_run *run = &level.runs[level.run_count++];
+
+			run->first = (char const *)TAG_BLOCK_GET_ELEMENT(&lightmap->materials, 0, struct structure_material);
+			run->count = lightmap->materials.count;
+			run->first_k = k;
+		}
+		k += lightmap->materials.count;
+	}
+	if (steps)
+		platform_log("bakesteps: drawn by the pass %ld of %ld materials, %ld runs", drawn, level.material_count,
+			level.run_count);
 	sceKernelDcacheWritebackRange(level.block, level.bytes);
 	if (steps)
 		platform_log("bakesteps: written back");

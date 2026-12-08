@@ -58960,6 +58960,48 @@ if os.environ.get("PSP_DRAWBOX", "") == "1" and os.environ.get("PSP_DRAWBOX_HOOK
 		scenario_switch_structure_bsp(scenario_globals->structure_bsp_index);
 """),
     ])
+    # d1-pass step 4b: the level pass, once a window as the lightmap draws
+    # begin, over the visible clusters (render.rendered_clusters, mevisland's
+    # answer once psp_mevisland_collect has copied it in); and the old
+    # lightmap draw (the GE half of FIXES' rasterizer.c lightmap fix) skips a
+    # material LEVEL draws (drawbox_level_drawn), so none is drawn twice.
+    # Only calls; no engine body copied. The see-through and fog-plane
+    # materials stay on the engine's submit (the foreman's step 3 call)
+    FIXES["source/structures/structure_render.c"].append(
+("""		rasterizer_environment_lightmaps_begin();
+
+		structure_render_pass(
+			render.environment_surface_indices,""", """		rasterizer_environment_lightmaps_begin();
+#ifdef HALO_PSP
+		{
+			/* psp_fixups.py (FIXES_DRAWBOX): LEVEL's opaque chunks of the visible clusters */
+			void psp_ge_level_pass(short const *clusters, long cluster_count);
+			short psp_drawbox_clusters[MAXIMUM_RENDERED_CLUSTERS];
+			short psp_drawbox_k;
+
+			for (psp_drawbox_k = 0; psp_drawbox_k < render.rendered_cluster_count; psp_drawbox_k++)
+				psp_drawbox_clusters[psp_drawbox_k] = render.rendered_clusters[psp_drawbox_k].cluster_index;
+			psp_ge_level_pass(psp_drawbox_clusters, render.rendered_cluster_count);
+		}
+#endif
+
+		structure_render_pass(
+			render.environment_surface_indices,"""))
+    FIXES["source/rasterizer/rasterizer.c"].append(
+("""#ifdef HALO_PSP
+	{
+		/* a flat color per shader, from its address (psp_fixups.py) */
+""", """#ifdef HALO_PSP
+	{
+		/* psp_fixups.py (FIXES_DRAWBOX): a material LEVEL's pass draws isn't drawn here */
+		extern int drawbox_level_drawn(void const *vertex_buffer);
+
+		if (drawbox_level_drawn(vertex_buffer))
+			return;
+	}
+	{
+		/* a flat color per shader, from its address (psp_fixups.py) */
+"""))
 
 # The units only the multiplayer build compiles (psp_build.py's
 # MULTIPLAYER_UNITS and INTERNET_UNITS). While multiplayer is left out (Sheepdog01,
