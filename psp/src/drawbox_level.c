@@ -38,6 +38,10 @@ struct drawbox_material;
 struct drawbox_material const *drawbox_level_find(const void *vertices) { (void)vertices; return 0; }
 int drawbox_level_decode(struct drawbox_material const *material, int index, float out[5])
 { (void)material; (void)index; (void)out; return 0; }
+int drawbox_level_draw_words(struct drawbox_material const *material, const void **pool, float uv_scale[2],
+	const unsigned int **matrix_words)
+{ (void)material; (void)pool; (void)uv_scale; (void)matrix_words; return 0; }
+void drawbox_level_origin(float origin[3]) { origin[0] = origin[1] = origin[2] = 0.0f; }
 #else
 
 #include "cseries.h"
@@ -1092,6 +1096,26 @@ int drawbox_level_decode(struct drawbox_material const *material, int index, flo
 	for (axis = 0; axis < 3; axis++)
 		out[2 + axis] = material->compact_origin[axis] + (float)c[2 + axis] * COMPACT_STEP - level.origin[axis];
 	return 1;
+}
+
+/* d1-rd-see: the see-through queue's level-1 draw words (drawbox_level.h) */
+int drawbox_level_draw_words(struct drawbox_material const *material, const void **pool, float uv_scale[2],
+	const unsigned int **matrix_words)
+{
+	if (!material || material->base_at == DRAWBOX_NONE)
+		return 0;
+	*pool = level.block + material->base_at;
+	uv_scale[0] = material->uv_scale[0];
+	uv_scale[1] = material->uv_scale[1];
+	*matrix_words = (const unsigned int *)(level.block + material->matrix_at);
+	return (int)material->count;
+}
+
+void drawbox_level_origin(float origin[3])
+{
+	origin[0] = level.origin[0];
+	origin[1] = level.origin[1];
+	origin[2] = level.origin[2];
 }
 
 #endif /* PSP_DRAWBOX_EMPTY */

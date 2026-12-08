@@ -40,5 +40,13 @@ int drawbox_level_get_vertex_lighting(unsigned int key, int vertex_index, unsign
 struct drawbox_material;
 struct drawbox_material const *drawbox_level_find(const void *vertices);
 int drawbox_level_decode(struct drawbox_material const *material, int index, float out[5]);
+/* d1-rd-see: a pooled material's draw words (its compact vertices,
+ * DRAWBOX_COMPACT_BYTES each; the texture scale compact_begin's sceGuTexScale
+ * takes; its DRAWBOX_MATRIX_WORDS model matrix words, CALLed) and its vertex
+ * count: 0 when the material isn't pooled. And LEVEL's held origin, the one
+ * drawbox_level_decode's positions are given from (0 until d1-origin) */
+int drawbox_level_draw_words(struct drawbox_material const *material, const void **pool, float uv_scale[2],
+	const unsigned int **matrix_words);
+void drawbox_level_origin(float origin[3]);
 
 #endif

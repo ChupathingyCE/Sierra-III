@@ -17655,6 +17655,15 @@ struct transparent_draw
 	0 for every other draw; and whether it sorts after every other draw */
 	unsigned short occluder;
 	unsigned char sorted_last;
+#if defined(PSP_DRAWBOX)
+	/* d1-rd-see: a level-1 draw on LEVEL: its material's compact vertices
+	(drawbox_pool), texture scale and model matrix words (CALLed); vertices
+	stays the frame scratch's floats until the flush draws compact (step 3) */
+	unsigned char drawbox_compact;
+	const void *drawbox_pool;
+	float drawbox_uv_scale[2];
+	const unsigned int *drawbox_matrix_words;
+#endif
 };
 
 /* build 116: a meter shader's blends, as the Xbox sets them
@@ -18286,6 +18295,9 @@ static int psp_ge_sprites_body(void const *vertices, int sprite_count, unsigned 
 	draw->one_sided = 0;
 	draw->occluder = 0;
 	draw->sorted_last = 0;
+#if defined(PSP_DRAWBOX)
+	draw->drawbox_compact = 0;
+#endif
 	draw->color = 0xFFFFFFFF; /* build 116: no fade unless the filler sets one */
 	draw->colored = 0;
 	draw->tint = 0xFFFFFFFF;
@@ -18469,6 +18481,9 @@ static int psp_ge_contrail_body(void const *vertices, int vertex_count, unsigned
 	draw->one_sided = 0;
 	draw->occluder = 0;
 	draw->sorted_last = 0;
+#if defined(PSP_DRAWBOX)
+	draw->drawbox_compact = 0;
+#endif
 	draw->color = 0xFFFFFFFF; /* build 116: no fade unless the filler sets one */
 	draw->colored = 0;
 	draw->tint = 0xFFFFFFFF;
@@ -18630,6 +18645,9 @@ void psp_ge_widget_sprite(float const *point, float radius, float scale_x, float
 	draw->one_sided = 0;
 	draw->occluder = 0;
 	draw->sorted_last = 0;
+#if defined(PSP_DRAWBOX)
+	draw->drawbox_compact = 0;
+#endif
 	draw->color = 0xFFFFFFFF; /* build 116: no fade unless the filler sets one */
 	draw->colored = 0;
 	draw->tint = 0xFFFFFFFF;
@@ -19047,6 +19065,9 @@ static void psp_ge_queue_transparent_body(void *vertices, int vertex_count, int 
 	draw->one_sided = 0;
 	draw->occluder = 0;
 	draw->sorted_last = 0;
+#if defined(PSP_DRAWBOX)
+	draw->drawbox_compact = 0;
+#endif
 	draw->color = 0xFFFFFFFF; /* build 116: no fade unless the filler sets one */
 	draw->colored = 0;
 	draw->tint = 0xFFFFFFFF;
@@ -19601,6 +19622,9 @@ static struct transparent_draw *transparent_slot(unsigned int key, float u_scale
 	draw->one_sided = 0;
 	draw->occluder = 0;
 	draw->sorted_last = 0;
+#if defined(PSP_DRAWBOX)
+	draw->drawbox_compact = 0;
+#endif
 	draw->color = 0xFFFFFFFF; /* build 116: no fade unless the filler sets one */
 	draw->colored = 0;
 	draw->tint = 0xFFFFFFFF;
@@ -19958,6 +19982,136 @@ static PSP_MAIN_SIDE int overlay_memo = -1;
 static PSP_MAIN_SIDE unsigned int overlay_refused_key = 0, overlay_refused_frame = 0;
 static PSP_MAIN_SIDE unsigned long overlay_no_room = 0, overlay_no_room_skipped = 0;
 
+#if defined(PSP_DRAWBOX)
+/* d1-rd-see: the see-through path's copy on LEVEL. The call's material is
+found by its vertices (drawbox_level_find, level_stream_find's key), and
+its vertices lowest..highest decoded (drawbox_level_decode) into room the
+caller gives, as a copy whose base[i] is vertex i and whose origin is
+LEVEL's held origin: the camera codes, nudges, cut corners, wall test and
+angle fade read base and origin as they read a copy's. source is the
+material, the wall answers' key (stable, where base moves a frame). NULL:
+not LEVEL's material, or an index past its pool */
+static unsigned long drawbox_see_missed = 0, drawbox_see_past = 0, drawbox_see_no_room = 0;
+
+static void drawbox_see_range(const unsigned short *indices, long triangle_count, unsigned int *lowest,
+	unsigned int *highest)
+{
+	long index;
+
+	*lowest = 0xFFFF;
+	*highest = 0;
+	for (index = 0; index < triangle_count * 3; index++)
+	{
+		if (indices[index] < *lowest) *lowest = indices[index];
+		if (indices[index] > *highest) *highest = indices[index];
+	}
+}
+
+static struct level_stream *drawbox_see_fill(struct drawbox_material const *material, unsigned int lowest,
+	unsigned int highest, struct ge_vertex *room, struct level_stream *copy)
+{
+	unsigned int i;
+
+	for (i = lowest; i <= highest; i++)
+	{
+		float v[5];
+
+		if (!drawbox_level_decode(material, (int)i, v))
+		{
+			drawbox_see_past++;
+			return NULL;
+		}
+		room[i - lowest].u = v[0];
+		room[i - lowest].v = v[1];
+		room[i - lowest].x = v[2];
+		room[i - lowest].y = v[3];
+		room[i - lowest].z = v[4];
+	}
+	memset(copy, 0, sizeof(*copy));
+	copy->source = material;
+	copy->base = room - lowest;
+	copy->count = (int)highest + 1;
+	drawbox_level_origin(copy->origin);
+	return copy;
+}
+
+/* the queue body's (the ME's under gemeon): copy and vertices in the
+frame's display list (list_take), which lives past the frame's end where
+walls_wanted (below) is drained, the list finished and not yet restarted */
+static struct level_stream *drawbox_see_stream(const void *vertices, const unsigned short *indices,
+	long triangle_count)
+{
+	struct drawbox_material const *material = drawbox_level_find(vertices);
+	unsigned int lowest, highest;
+	struct level_stream *copy;
+	struct ge_vertex *room;
+
+	if (!material)
+	{
+		drawbox_see_missed++;
+		return NULL;
+	}
+	drawbox_see_range(indices, triangle_count, &lowest, &highest);
+	if (highest < lowest)
+		return NULL;
+	copy = (struct level_stream *)list_take((int)(sizeof(struct level_stream) + 15) & ~15);
+	room = copy ? (struct ge_vertex *)list_take((int)((highest - lowest + 1) * sizeof(struct ge_vertex))) : NULL;
+	if (!room)
+	{
+		drawbox_see_no_room++;
+		return NULL;
+	}
+	return drawbox_see_fill(material, lowest, highest, room, copy);
+}
+
+/* a level-1 draw of such a copy: its material's compact vertices, texture
+scale and matrix words beside the scratch floats (the flush draws compact
+from step 3; until then the floats) */
+static void drawbox_see_draw(struct transparent_draw *draw, const struct level_stream *copy)
+{
+	draw->drawbox_compact = drawbox_level_draw_words((struct drawbox_material const *)copy->source,
+		&draw->drawbox_pool, draw->drawbox_uv_scale, &draw->drawbox_matrix_words) > 0;
+}
+
+/* walls_wanted's drain reads such a copy on the main CPU: the ME wrote it
+(gemeon) through its own cache, written back with the list, so it's read
+through the uncached view and the main CPU's cache can't hand back an older
+frame's lines */
+static const struct level_stream *drawbox_see_uncached(const struct level_stream *copy, struct level_stream *out)
+{
+	*out = *(const struct level_stream *)((unsigned int)copy | 0x40000000u);
+	out->base = (struct ge_vertex *)((unsigned int)out->base | 0x40000000u);
+	return out;
+}
+
+/* overlay_answers_for's (the main CPU's, as the call is written down): the
+decode in a main-side buffer, as the answers are worked out at once and the
+copy isn't kept; a list wider than it gives 0 (the carrying out asks or
+wants, as before) */
+#define DRAWBOX_SEE_ANSWER_VERTICES 512
+static PSP_MAIN_SIDE struct ge_vertex drawbox_see_answer_room[DRAWBOX_SEE_ANSWER_VERTICES];
+static unsigned long drawbox_see_answer_wide = 0;
+
+static struct level_stream *drawbox_see_answer_stream(const void *vertices, const unsigned short *indices,
+	long triangle_count, struct level_stream *copy)
+{
+	struct drawbox_material const *material = drawbox_level_find(vertices);
+	unsigned int lowest, highest;
+
+	if (!material)
+		return NULL;
+	drawbox_see_range(indices, triangle_count, &lowest, &highest);
+	if (highest < lowest)
+		return NULL;
+	if (highest - lowest + 1 > DRAWBOX_SEE_ANSWER_VERTICES)
+	{
+		drawbox_see_answer_wide++;
+		return NULL;
+	}
+	return drawbox_see_fill(material, lowest, highest, drawbox_see_answer_room, copy);
+}
+#endif
+
 /* build 112: triangles whose answer work marked as the Media Engine's needed
 and didn't have (gemesim): finding it takes heap for the answers and casts
 the engine's collision rays, which read the game's data while the main CPU
@@ -20013,17 +20167,35 @@ static int overlay_on_a_wall(const struct level_stream *copy, const unsigned sho
 		static PSP_MAIN_SIDE const struct ge_vertex *last_stream = NULL;
 		static PSP_MAIN_SIDE unsigned int last_frame_seen = 0, last_key = 0;
 		static PSP_MAIN_SIDE long last_count = -1;
+#if defined(PSP_DRAWBOX)
+		/* d1-rd-see: keyed by the material (copy->source), not the frame
+		scratch's base, which moves every frame */
+		const struct ge_vertex *identity = (const struct ge_vertex *)copy->source;
+#endif
 
-		if (indices != last_list || stream != last_stream || ge_hot.stream_frame != last_frame_seen ||
-			triangle_count != last_count)
+		if (indices != last_list ||
+#if defined(PSP_DRAWBOX)
+			identity != last_stream ||
+#else
+			stream != last_stream ||
+#endif
+			ge_hot.stream_frame != last_frame_seen || triangle_count != last_count)
 		{
+#if defined(PSP_DRAWBOX)
+			unsigned int h = 2166136261u ^ (unsigned int)identity;
+#else
 			unsigned int h = 2166136261u ^ (unsigned int)stream;
+#endif
 			long i;
 
 			for (i = 0; i < triangle_count * 3; i++)
 				h = (h ^ indices[i]) * 16777619u;
 			last_list = indices;
+#if defined(PSP_DRAWBOX)
+			last_stream = identity;
+#else
 			last_stream = stream;
+#endif
 			last_frame_seen = ge_hot.stream_frame;
 			last_count = triangle_count;
 			last_key = h | 1;
@@ -20174,7 +20346,13 @@ static int overlay_answers_for(const void *vertices, int vertex_count, const uns
 	/* an existing copy only: building one here would change the copies'
 	table and arena while the ME may be reading them (copies are built at
 	the frame's end) */
+#if defined(PSP_DRAWBOX)
+	/* d1-rd-see: LEVEL's material, decoded in a main-side buffer */
+	struct level_stream copy;
+	struct level_stream *stream = drawbox_see_answer_stream(vertices, indices, triangle_count, &copy);
+#else
 	struct level_stream *stream = level_stream_find(vertices);
+#endif
 	long t;
 
 	if (!stream)
@@ -20469,7 +20647,13 @@ static void psp_ge_queue_level_transparent_body(const void *vertices, int vertex
 	if (baked)
 		bake_queue_layers(baked->key, key, u_scale, v_scale, u_offset, v_offset, blend, centroid);
 	stream_asked_texture = key;
+#if defined(PSP_DRAWBOX)
+	/* d1-rd-see: LEVEL's material, its lowest..highest vertices decoded
+	into the frame's list (drawbox_see_stream), origin the held origin */
+	stream = drawbox_see_stream(vertices, indices, triangle_count);
+#else
 	stream = level_stream_get(vertices, NULL, vertex_count);
+#endif
 	if (!stream)
 		return;
 	level_frame(stream->origin);
@@ -20587,6 +20771,9 @@ static void psp_ge_queue_level_transparent_body(const void *vertices, int vertex
 			draw->indices = kept;
 			draw->index_count = (int)kept_count * 3;
 			draw->level = 1;
+#if defined(PSP_DRAWBOX)
+			drawbox_see_draw(draw, stream);
+#endif
 			draw->depth_units = (short)most;
 			level_transparent_draws++;
 		}
@@ -20618,6 +20805,9 @@ static void psp_ge_queue_level_transparent_body(const void *vertices, int vertex
 			draw->indices = gathered;
 			draw->index_count = (int)count * 3;
 			draw->level = 1;
+#if defined(PSP_DRAWBOX)
+			drawbox_see_draw(draw, stream);
+#endif
 			draw->depth_units = bucket ? (short)bucket_units[bucket] : (short)-bucket_units[bucket];
 			level_transparent_draws++;
 		}
@@ -27078,8 +27268,18 @@ static void frame_end_show(void)
 			streams_wanted_count = 0;
 			/* the see-through level triangles it wanted asked */
 			for (k = 0; k < walls_wanted_count; k++)
+#if defined(PSP_DRAWBOX)
+			{
+				/* d1-rd-see: the ME's frame-scratch copy, read uncached */
+				struct level_stream copy;
+
+				overlay_on_a_wall(drawbox_see_uncached(walls_wanted[k].stream, &copy), walls_wanted[k].indices,
+					walls_wanted[k].triangle_count, walls_wanted[k].triangle);
+			}
+#else
 				overlay_on_a_wall(walls_wanted[k].stream, walls_wanted[k].indices, walls_wanted[k].triangle_count,
 					walls_wanted[k].triangle);
+#endif
 			walls_wanted_count = 0;
 			/* and the model buffers it wanted converted */
 			for (k = 0; k < converts_wanted_count; k++)
@@ -27481,6 +27681,14 @@ static void frame_end_show(void)
 				if (walls_wanted_total || walls_wanted_dropped)
 					platform_log("GE: gemesim: %lu see-through level triangles wanted asked by the Media Engine's work and asked at the frame's end, %lu more than the list held",
 						walls_wanted_total, walls_wanted_dropped);
+#if defined(PSP_DRAWBOX)
+				/* d1-rd-see: see-through level lists LEVEL didn't hold (the check wants 0 missed) */
+				if (drawbox_see_missed || drawbox_see_past || drawbox_see_no_room || drawbox_see_answer_wide)
+					platform_log("drawbox see: %lu see-through lists not LEVEL's material, %lu past its pool, %lu without list room; %lu answer lists wider than %d vertices",
+						drawbox_see_missed, drawbox_see_past, drawbox_see_no_room, drawbox_see_answer_wide,
+						DRAWBOX_SEE_ANSWER_VERTICES);
+				drawbox_see_missed = drawbox_see_past = drawbox_see_no_room = drawbox_see_answer_wide = 0;
+#endif
 				if (level_pretouches)
 					platform_log("GE: levelpretouch: %lu level copies built as their draws were written down, %lu without room",
 						level_pretouches, level_pretouch_missed);
