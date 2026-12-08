@@ -42,7 +42,14 @@ struct drawbox_material const *drawbox_level_find(const void *vertices);
 int drawbox_level_decode(struct drawbox_material const *material, int index, float out[5]);
 /* d1-normals: a pooled vertex's normal, the pack's word as the copy keeps it
  * (stream->normals, psp_ge.c's level_stream_get); 0 when the material isn't
- * pooled or the index is past its pool */
+ * pooled or the index is past its pool. d1-heapB: LEVEL holds it as 2 B
+ * octahedral (8:8) and returns it decoded, as pack_normal's 11:11:10 word,
+ * so it is the copy's word to within the encoding's angle, not bit for bit */
 unsigned int drawbox_level_normal(struct drawbox_material const *material, int index);
+#define DRAWBOX_NORMAL_BYTES 2
+/* psp_ge.c's Halo normal word (11:11:10) to floats and back, exported for
+ * PSP_DRAWBOX=1 (d1-heapB) */
+void unpack_normal(unsigned int packed, float *normal);
+unsigned int pack_normal(const float *n);
 
 #endif

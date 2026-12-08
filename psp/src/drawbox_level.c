@@ -48,6 +48,7 @@ unsigned int drawbox_level_normal(struct drawbox_material const *material, int i
 #include "tag_files/tag_groups.h"
 
 #include <malloc.h>
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -58,6 +59,65 @@ unsigned int drawbox_level_normal(struct drawbox_material const *material, int i
  * free with allocated 0 never returned; skipping it, the bake ran on to its
  * exitat), so the unit never hands free a null */
 #define DRAWBOX_FREE(p) do { if (p) free(p); } while (0)
+
+/* d1-heapB: LEVEL's normal, 2 B a vertex: the pack's 11:11:10 word unpacked
+ * (psp_ge.c's unpack_normal), put on the octahedron (|x|+|y|+|z| = 1, the
+ * lower half folded over) and x, y kept as signed bytes over 127, x low.
+ * A zero vector keeps 0, which decodes to +z */
+static unsigned short normal_encode(unsigned int word)
+{
+	float n[3], ax, ay, az, s, x, y;
+	int qx, qy;
+
+	unpack_normal(word, n);
+	ax = n[0] < 0.0f ? -n[0] : n[0];
+	ay = n[1] < 0.0f ? -n[1] : n[1];
+	az = n[2] < 0.0f ? -n[2] : n[2];
+	s = ax + ay + az;
+	if (s <= 0.0f)
+		return 0;
+	x = n[0] / s;
+	y = n[1] / s;
+	if (n[2] < 0.0f)
+	{
+		float fx = (1.0f - ay / s) * (x >= 0.0f ? 1.0f : -1.0f);
+
+		y = (1.0f - ax / s) * (y >= 0.0f ? 1.0f : -1.0f);
+		x = fx;
+	}
+	qx = (int)(x * 127.0f + (x >= 0.0f ? 0.5f : -0.5f));
+	qy = (int)(y * 127.0f + (y >= 0.0f ? 0.5f : -0.5f));
+	if (qx > 127) qx = 127;
+	if (qx < -127) qx = -127;
+	if (qy > 127) qy = 127;
+	if (qy < -127) qy = -127;
+	return (unsigned short)((unsigned int)(qx & 0xFF) | ((unsigned int)(qy & 0xFF) << 8));
+}
+
+/* and back, unit length, as psp_ge.c's pack_normal word (what
+ * drawbox_level_normal's callers read) */
+static unsigned int normal_decode(unsigned short packed)
+{
+	float n[3], ax, ay, length;
+
+	n[0] = (float)(signed char)(packed & 0xFF) * (1.0f / 127.0f);
+	n[1] = (float)(signed char)(packed >> 8) * (1.0f / 127.0f);
+	ax = n[0] < 0.0f ? -n[0] : n[0];
+	ay = n[1] < 0.0f ? -n[1] : n[1];
+	n[2] = 1.0f - ax - ay;
+	if (n[2] < 0.0f)
+	{
+		float x = n[0];
+
+		n[0] = (1.0f - ay) * (x >= 0.0f ? 1.0f : -1.0f);
+		n[1] = (1.0f - ax) * (n[1] >= 0.0f ? 1.0f : -1.0f);
+	}
+	length = sqrtf(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+	n[0] /= length;
+	n[1] /= length;
+	n[2] /= length;
+	return pack_normal(n);
+}
 
 void platform_log(char const *format, ...);
 int psp_keep(const char *name);
@@ -805,7 +865,7 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 			long all = material->vertices.count +
 				(long)psp_ge_bake_vertices(address, (unsigned int)material->vertices.count, &added_vertices);
 
-			bytes += DRAWBOX_ALIGN(all * DRAWBOX_COMPACT_BYTES) * (lit ? 2 : 1) + DRAWBOX_ALIGN(all * 4);
+			bytes += DRAWBOX_ALIGN(all * DRAWBOX_COMPACT_BYTES) * (lit ? 2 : 1) + DRAWBOX_ALIGN(all * DRAWBOX_NORMAL_BYTES);
 			if (material->vertices.count > most)
 				most = material->vertices.count;
 			if (all > most_all)
@@ -962,23 +1022,24 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 		psp_ge_compact_encode(base, lit ? lightmap_uv : NULL, (int)all, origin, pool->compact_origin, pool->uv_scale,
 			(short *)(level.block + pool->base_at), lit ? (short *)(level.block + pool->lightmap_at) : NULL);
 		vertex_bytes += DRAWBOX_ALIGN(count * DRAWBOX_COMPACT_BYTES) * (lit ? 2 : 1);
-		/* d1-normals: the normals beside the pool, 4 B a vertex, the word the
-		 * copy keeps (psp_ge.c's level_stream_get: ((const unsigned int *)vertex)[3];
-		 * a bake vertex's is its word 7) */
+		/* d1-normals: the normals beside the pool, from the word the copy keeps
+		 * (psp_ge.c's level_stream_get: ((const unsigned int *)vertex)[3]; a
+		 * bake vertex's is its word 7). d1-heapB: 2 B a vertex, octahedral */
 		pool->normals_at = at;
 		for (i = 0; i < count; i++)
-			((unsigned int *)(level.block + at))[i] = ((unsigned int const *)(raw + stride * i))[3];
+			((unsigned short *)(level.block + at))[i] = normal_encode(((unsigned int const *)(raw + stride * i))[3]);
 		for (i = 0; i < added; i++)
-			((unsigned int *)(level.block + at))[count + i] = ((unsigned int const *)(added_vertices + 8 * i))[7];
-		at += DRAWBOX_ALIGN(all * 4);
-		normal_bytes += DRAWBOX_ALIGN(count * 4);
+			((unsigned short *)(level.block + at))[count + i] =
+				normal_encode(((unsigned int const *)(added_vertices + 8 * i))[7]);
+		at += DRAWBOX_ALIGN(all * DRAWBOX_NORMAL_BYTES);
+		normal_bytes += DRAWBOX_ALIGN(count * DRAWBOX_NORMAL_BYTES);
 		if (added)
 		{
 			bake_walls++;
 			bake_vertices += added;
 			/* what the bake adds to the block: its share of the pools and normals */
-			bake_bytes += DRAWBOX_ALIGN(all * DRAWBOX_COMPACT_BYTES) * (lit ? 2 : 1) + DRAWBOX_ALIGN(all * 4) -
-				(DRAWBOX_ALIGN(count * DRAWBOX_COMPACT_BYTES) * (lit ? 2 : 1) + DRAWBOX_ALIGN(count * 4));
+			bake_bytes += DRAWBOX_ALIGN(all * DRAWBOX_COMPACT_BYTES) * (lit ? 2 : 1) + DRAWBOX_ALIGN(all * DRAWBOX_NORMAL_BYTES) -
+				(DRAWBOX_ALIGN(count * DRAWBOX_COMPACT_BYTES) * (lit ? 2 : 1) + DRAWBOX_ALIGN(count * DRAWBOX_NORMAL_BYTES));
 		}
 		pooled++;
 	}
@@ -1205,12 +1266,12 @@ int drawbox_level_decode(struct drawbox_material const *material, int index, flo
 }
 
 /* d1-normals: a pooled vertex's normal word; 0 when the material isn't pooled
- * or the index is past its pool */
+ * or the index is past its pool. d1-heapB: decoded from its 2 B */
 unsigned int drawbox_level_normal(struct drawbox_material const *material, int index)
 {
 	if (!material || material->normals_at == DRAWBOX_NONE || index < 0 || index >= material->count)
 		return 0;
-	return ((unsigned int const *)(level.block + material->normals_at))[index];
+	return normal_decode(((unsigned short const *)(level.block + material->normals_at))[index]);
 }
 
 #endif /* PSP_DRAWBOX_EMPTY */

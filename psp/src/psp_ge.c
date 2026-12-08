@@ -12488,9 +12488,18 @@ static void model_lighting(int on)
 	}
 }
 
+/* d1-heapB: the pair is drawbox_level.c's too (LEVEL's 2 B normals decode to
+pack_normal's word), so PSP_DRAWBOX=1 exports them; the off build keeps them
+static, its code as it was */
+#if defined(PSP_DRAWBOX)
+#define NORMAL_LINKAGE
+#else
+#define NORMAL_LINKAGE static
+#endif
+
 /* Halo's packed normal: 11, 11 and 10 bits, signed (rasterizer_geometry.c's
 uncompress_int32_to_real_vector3d) */
-static void unpack_normal(unsigned int packed, float *normal)
+NORMAL_LINKAGE void unpack_normal(unsigned int packed, float *normal)
 {
 	float value = (float)(int)(packed << 21);
 
@@ -12504,7 +12513,7 @@ static void unpack_normal(unsigned int packed, float *normal)
 }
 
 /* the reverse, for uncompressed vertices, so both kinds share one path */
-static unsigned int pack_normal(const float *n)
+NORMAL_LINKAGE unsigned int pack_normal(const float *n)
 {
 	int i = (int)(n[0] * 1023.0f) & 0x7FF, j = (int)(n[1] * 1023.0f) & 0x7FF, k = (int)(n[2] * 511.0f) & 0x3FF;
 
@@ -22360,14 +22369,38 @@ static void drawboxcmp_find(const void *vertices, const struct level_stream *str
 
 /* d1-normals: "drawboxcmp" at each copy's build (level_stream_get): every one
 of the copy's own vertices' normal word (original_count; the stencil bake's
-added ones below) against LEVEL's (drawbox_level_normal), bit for
-bit. Totals since boot, one line when they've grown, at most one a 300-frame
+added ones below) against LEVEL's (drawbox_level_normal), by angle
+since d1-heapB (bit for bit before). Totals since boot, one line when they've grown, at most one a 300-frame
 window (drawboxcmp_find calls it with no stream each find, so a burst of
 builds at load is logged once the window passes): a one-map run's last line
 is the map's (vertices, mismatches, and the vertices of copies whose material
 LEVEL hasn't found or pooled) */
 static unsigned int normals_window = 0;
 static unsigned long normals_vertices, normals_mismatches, normals_unpooled, normals_logged;
+/* d1-heapB: LEVEL's normals are 2 B octahedral, so the words are compared by
+angle: the most and the sum of degrees apart (mean = sum / vertices), and a
+mismatch is a pair over 2 degrees apart; the bake's the same */
+static float normals_degrees_worst, bake_cmp_degrees_worst;
+static double normals_degrees_sum;
+#define NORMALS_MISMATCH_DEGREES 2.0f
+
+static float normal_degrees(unsigned int a, unsigned int b)
+{
+	float p[3], q[3], dot, lengths;
+
+	if (a == b)
+		return 0.0f;
+	unpack_normal(a, p);
+	unpack_normal(b, q);
+	dot = p[0] * q[0] + p[1] * q[1] + p[2] * q[2];
+	lengths = sqrtf((p[0] * p[0] + p[1] * p[1] + p[2] * p[2]) * (q[0] * q[0] + q[1] * q[1] + q[2] * q[2]));
+	if (lengths <= 0.0f)
+		return 180.0f;
+	dot /= lengths;
+	if (dot > 1.0f) dot = 1.0f;
+	if (dot < -1.0f) dot = -1.0f;
+	return acosf(dot) * (180.0f / 3.14159265f);
+}
 /* d1-bakepool: the same build's stencil bake vertices (original_count to
 count), each decoded from LEVEL against the copy: position (+ stream->origin,
 LEVEL's held origin 0), uv, normal word bit for bit. Copies and vertices
@@ -22379,6 +22412,7 @@ static void drawboxcmp_normals(const void *key, const struct level_stream *strea
 {
 	const struct drawbox_material *material;
 	int i;
+	float degrees;
 
 	if (drawboxcmp_on < 0)
 		drawboxcmp_on = psp_keep("drawboxcmp") != 0;
@@ -22395,7 +22429,11 @@ static void drawboxcmp_normals(const void *key, const struct level_stream *strea
 			continue;
 		}
 		normals_vertices++;
-		if (drawbox_level_normal(material, i) != stream->normals[i])
+		degrees = normal_degrees(drawbox_level_normal(material, i), stream->normals[i]);
+		normals_degrees_sum += degrees;
+		if (degrees > normals_degrees_worst)
+			normals_degrees_worst = degrees;
+		if (degrees > NORMALS_MISMATCH_DEGREES)
 			normals_mismatches++;
 	}
 	if (stream && stream->normals && stream->count > stream->original_count)
@@ -22423,17 +22461,23 @@ static void drawboxcmp_normals(const void *key, const struct level_stream *strea
 		dv = fabsf(out[1] - stream->base[i].v);
 		if (du > bake_cmp_uv_worst) bake_cmp_uv_worst = du;
 		if (dv > bake_cmp_uv_worst) bake_cmp_uv_worst = dv;
-		if (drawbox_level_normal(material, i) != stream->normals[i])
+		degrees = normal_degrees(drawbox_level_normal(material, i), stream->normals[i]);
+		if (degrees > bake_cmp_degrees_worst)
+			bake_cmp_degrees_worst = degrees;
+		if (degrees > NORMALS_MISMATCH_DEGREES)
 			bake_cmp_normal_mismatches++;
 	}
 	if (normals_vertices + normals_unpooled + bake_cmp_vertices + bake_cmp_unpooled == normals_logged ||
 		(normals_logged && ge_hot.stream_frame - normals_window < 300))
 		return;
-	platform_log("drawboxcmp: normals by frame %u: %lu vertices, %lu mismatches, %lu not pooled", ge_hot.stream_frame,
-		normals_vertices, normals_mismatches, normals_unpooled);
+	platform_log("drawboxcmp: normals by frame %u: %lu vertices, %lu mismatches (over %.0f deg), %lu not pooled; "
+		"degrees apart max %.3f mean %.4f", ge_hot.stream_frame, normals_vertices, normals_mismatches,
+		(double)NORMALS_MISMATCH_DEGREES, normals_unpooled, (double)normals_degrees_worst,
+		normals_vertices ? normals_degrees_sum / (double)normals_vertices : 0.0);
 	platform_log("drawboxcmp: bake by frame %u: %lu copies with bake vertices, %lu bake vertices decoded, %lu not pooled; "
-		"worst position error %.6f, worst uv error %.6f, %lu normal mismatches", ge_hot.stream_frame, bake_cmp_copies,
-		bake_cmp_vertices, bake_cmp_unpooled, bake_cmp_position_worst, bake_cmp_uv_worst, bake_cmp_normal_mismatches);
+		"worst position error %.6f, worst uv error %.6f, %lu normal mismatches (over %.0f deg), normal max %.3f deg",
+		ge_hot.stream_frame, bake_cmp_copies, bake_cmp_vertices, bake_cmp_unpooled, bake_cmp_position_worst,
+		bake_cmp_uv_worst, bake_cmp_normal_mismatches, (double)NORMALS_MISMATCH_DEGREES, (double)bake_cmp_degrees_worst);
 	normals_logged = normals_vertices + normals_unpooled + bake_cmp_vertices + bake_cmp_unpooled;
 	normals_window = ge_hot.stream_frame;
 }
