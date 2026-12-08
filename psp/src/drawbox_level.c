@@ -889,39 +889,53 @@ struct drawbox_walk
 	unsigned int indices;
 };
 
-/* the chunks, as FIXES_DRAWBYTES's census walks them (Sierra-III 80d30852):
- * per cluster, the surfaces its leaves' references reach, each once (a bit a
- * surface), then in surface order, so by material (material_of is in
- * first_surface_index order, the surfaces' runs not overlapping: the caller
- * checks), a chunk a material reached. Counts only, or with fill the cluster
- * table, the chunk records and the index runs written into the block */
-static void walk_chunks(struct structure_bsp *bsp, struct structure_material *const *material_of, long materials,
-	unsigned char *bits, int fill, struct drawbox_walk *walk)
+/* d1-pass fault 6 (the foreman's read of d1pbake2-emu 48046058854: c20's ring
+ * walkway and bridge pieces, b30's middle cliff, not drawn at all): the old
+ * draw takes a rendered cluster's surfaces from its subclusters' lists
+ * (structure_visibility_traverse_subclusters; retail clusters have no list of
+ * their own), while the census's walk took them from the cluster's leaves'
+ * references. A surface in a subcluster but in no leaf of that cluster was in
+ * no chunk there, and its material, handed whole to the pass (step 4b), was
+ * drawn by neither. The engine's cluster and subcluster records
+ * (structure_visibility.c's own, 0x68 and 0x24 bytes), as far as the lists */
+struct drawbox_vis_cluster
 {
-	long cluster, surfaces = bsp->surfaces.count, bytes = surfaces / 8 + 1;
-	struct structure_leaf *leaves = bsp->leaves.count > 0 ?
-		TAG_BLOCK_GET_ELEMENT(&bsp->leaves, 0, struct structure_leaf) : NULL;
-	/* a packed map's references are 2 unsigned shorts, an old one's 2 longs
-	 * (the engine's psp_surface_reference, psp_fixups.py) */
-	int packed_references = psp_structure_vertex_stride == 6;
-	void const *references = bsp->surface_references.count > 0 ? (void const *)bsp->surface_references.address : NULL;
-	struct structure_surface *surface_list = surfaces > 0 ?
-		TAG_BLOCK_GET_ELEMENT(&bsp->surfaces, 0, struct structure_surface) : NULL;
+	char head[0x34];
+	struct tag_block subclusters;
+	char lens_flares[4];
+	struct tag_block surface_indices;
+	char tail[0x68 - 0x50];
+};
 
-	memset(walk, 0, sizeof(*walk));
-	for (cluster = 0; cluster < bsp->clusters.count; cluster++)
+struct drawbox_vis_subcluster
+{
+	float world_bounds[6];
+	struct tag_block surface_indices;
+};
+
+typedef char drawbox_vis_cluster_size[sizeof(struct drawbox_vis_cluster) == 0x68 ? 1 : -1];
+typedef char drawbox_vis_subcluster_size[sizeof(struct drawbox_vis_subcluster) == 0x24 ? 1 : -1];
+
+/* a cluster's surfaces as bits (a bit a surface): from its subclusters'
+ * lists, or with from_leaves its leaves' references (the census's walk,
+ * keep word "walkleaf"). A packed map's lists and references are unsigned
+ * shorts, an old one's longs (the engine's PSP_SURFACE_INDEX and
+ * psp_surface_reference, psp_fixups.py) */
+static void cluster_bits(struct structure_bsp *bsp, long cluster, unsigned char *bits, int from_leaves)
+{
+	long surfaces = bsp->surfaces.count;
+	int packed = psp_structure_vertex_stride == 6;
+
+	memset(bits, 0, surfaces / 8 + 1);
+	if (from_leaves)
 	{
-		long leaf_index, byte, k = 0, current = -1;
-		struct drawbox_chunk *chunk = NULL;
+		struct structure_leaf *leaves = bsp->leaves.count > 0 ?
+			TAG_BLOCK_GET_ELEMENT(&bsp->leaves, 0, struct structure_leaf) : NULL;
+		void const *references = bsp->surface_references.count > 0 ? (void const *)bsp->surface_references.address : NULL;
+		long leaf_index;
 
-		if (fill)
-		{
-			level.clusters[cluster].first_chunk = (unsigned int)walk->chunks;
-			level.clusters[cluster].chunk_count = 0;
-		}
-		if (!leaves || !references || !surface_list)
-			continue;
-		memset(bits, 0, bytes);
+		if (!leaves || !references)
+			return;
 		for (leaf_index = 0; leaf_index < bsp->leaves.count; leaf_index++)
 		{
 			struct structure_leaf const *leaf = &leaves[leaf_index];
@@ -935,12 +949,112 @@ static void walk_chunks(struct structure_bsp *bsp, struct structure_material *co
 
 				if (reference < 0 || reference >= bsp->surface_references.count)
 					continue;
-				s = packed_references ? (long)((unsigned short const *)references)[2 * reference] :
+				s = packed ? (long)((unsigned short const *)references)[2 * reference] :
 					((long const *)references)[2 * reference];
 				if (s >= 0 && s < surfaces)
 					bits[s >> 3] |= (unsigned char)(1 << (s & 7));
 			}
 		}
+	}
+	else
+	{
+		struct drawbox_vis_cluster const *c;
+		long i, j;
+
+		if (cluster < 0 || cluster >= bsp->clusters.count || !bsp->clusters.address)
+			return;
+		c = (struct drawbox_vis_cluster const *)bsp->clusters.address + cluster;
+		if (c->subclusters.count <= 0 || !c->subclusters.address)
+			return;
+		for (i = 0; i < c->subclusters.count; i++)
+		{
+			struct drawbox_vis_subcluster const *sub = (struct drawbox_vis_subcluster const *)c->subclusters.address + i;
+
+			if (sub->surface_indices.count <= 0 || !sub->surface_indices.address)
+				continue;
+			for (j = 0; j < sub->surface_indices.count; j++)
+			{
+				long s = packed ? (long)((unsigned short const *)sub->surface_indices.address)[j] :
+					((long const *)sub->surface_indices.address)[j];
+
+				if (s >= 0 && s < surfaces)
+					bits[s >> 3] |= (unsigned char)(1 << (s & 7));
+			}
+		}
+	}
+}
+
+/* bakesteps only (fault 6): the two walks' sets compared, cluster by
+ * cluster: surfaces only a subcluster lists (the holes, if the leaves' walk
+ * is used), only a leaf reaches, and the clusters where either differs. One
+ * line a bake, under the 'counted' line known to print */
+static void walk_compare(struct structure_bsp *bsp, unsigned char *bits, int from_leaves)
+{
+	long bytes = bsp->surfaces.count / 8 + 1, cluster, byte, b;
+	long in_sub = 0, in_leaf = 0, sub_only = 0, leaf_only = 0, clusters_sub_only = 0, clusters_leaf_only = 0;
+	unsigned char *other = (unsigned char *)malloc(bytes);
+
+	if (!other)
+	{
+		platform_log("bakesteps: walk sets: no memory");
+		return;
+	}
+	for (cluster = 0; cluster < bsp->clusters.count; cluster++)
+	{
+		long s_only = 0, l_only = 0;
+
+		cluster_bits(bsp, cluster, bits, 0);
+		cluster_bits(bsp, cluster, other, 1);
+		for (byte = 0; byte < bytes; byte++)
+			for (b = 0; b < 8; b++)
+			{
+				int s = (bits[byte] >> b) & 1, l = (other[byte] >> b) & 1;
+
+				in_sub += s;
+				in_leaf += l;
+				s_only += s && !l;
+				l_only += l && !s;
+			}
+		sub_only += s_only;
+		leaf_only += l_only;
+		clusters_sub_only += s_only > 0;
+		clusters_leaf_only += l_only > 0;
+	}
+	free(other);
+	platform_log("bakesteps: walk sets: %ld clusters, subclusters list %ld surfaces, leaves reach %ld; "
+		"%ld only in subclusters (%ld clusters), %ld only in leaves (%ld clusters); walk from %s",
+		bsp->clusters.count, in_sub, in_leaf, sub_only, clusters_sub_only, leaf_only, clusters_leaf_only,
+		from_leaves ? "leaves (walkleaf)" : "subclusters");
+}
+
+/* the chunks, as FIXES_DRAWBYTES's census walks them (Sierra-III 80d30852),
+ * but from the subclusters' lists (fault 6, above): per cluster, the
+ * surfaces its subclusters list, each once (a bit a surface), then in
+ * surface order, so by material (material_of is in first_surface_index
+ * order, the surfaces' runs not overlapping: the caller checks), a chunk a
+ * material reached. Counts only, or with fill the cluster table, the chunk
+ * records and the index runs written into the block */
+static void walk_chunks(struct structure_bsp *bsp, struct structure_material *const *material_of, long materials,
+	unsigned char *bits, int fill, int from_leaves, struct drawbox_walk *walk)
+{
+	long cluster, surfaces = bsp->surfaces.count, bytes = surfaces / 8 + 1;
+	struct structure_surface *surface_list = surfaces > 0 ?
+		TAG_BLOCK_GET_ELEMENT(&bsp->surfaces, 0, struct structure_surface) : NULL;
+
+	memset(walk, 0, sizeof(*walk));
+	for (cluster = 0; cluster < bsp->clusters.count; cluster++)
+	{
+		long byte, k = 0, current = -1;
+		struct drawbox_chunk *chunk = NULL;
+
+		if (fill)
+		{
+			level.clusters[cluster].first_chunk = (unsigned int)walk->chunks;
+			level.clusters[cluster].chunk_count = 0;
+		}
+		if (!surface_list)
+			continue;
+		cluster_bits(bsp, cluster, bits, from_leaves);
 		for (byte = 0; byte < bytes && k < materials; byte++)
 		{
 			long b;
@@ -1016,6 +1130,9 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 	 * The entry line comes before any other call (47943475588: every build
 	 * stopped before the stage line, so it may never have been entered) */
 	int steps = psp_keep("bakesteps");
+	/* fault 6: "walkleaf" walks the leaves' references as before, for an A/B
+	 * side; else the subclusters' lists, the old draw's */
+	int walk_leaves = psp_keep("walkleaf");
 
 	if (steps)
 		platform_log("bakesteps: enter bsp %d at %08x, level %08x allocated %08x", (int)bsp_index,
@@ -1096,11 +1213,14 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 	if (steps)
 		platform_log("bakesteps: %ld materials, %ld slots, sorted %ld", materials, slots, sorted);
 	if (sorted)
-		walk_chunks(bsp, material_of, materials, bits, 0, &walk);
+		walk_chunks(bsp, material_of, materials, bits, 0, walk_leaves, &walk);
 	else
 		memset(&walk, 0, sizeof(walk));
 	if (steps)
+	{
 		platform_log("bakesteps: counted %ld chunks, %u indices", walk.chunks, walk.indices);
+		walk_compare(bsp, bits, walk_leaves);
+	}
 	record_bytes = DRAWBOX_ALIGN(materials * sizeof(struct drawbox_material)) +
 		DRAWBOX_ALIGN(bsp->clusters.count * sizeof(struct drawbox_cluster)) +
 		DRAWBOX_ALIGN(walk.chunks * sizeof(struct drawbox_chunk)) + materials * DRAWBOX_MATRIX_WORDS * 4 +
@@ -1279,7 +1399,7 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 	/* the chunks after the pools: each copies its material's keys, colour and
 	 * alpha test */
 	if (sorted)
-		walk_chunks(bsp, material_of, materials, bits, 1, &walk);
+		walk_chunks(bsp, material_of, materials, bits, 1, walk_leaves, &walk);
 	else
 		memset(level.clusters, 0, level.cluster_count * sizeof(struct drawbox_cluster));
 	if (steps)
