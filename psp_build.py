@@ -884,6 +884,10 @@ def compile_one(item):
         extra = extra + ["-flto", "-ffat-lto-objects", "-fno-common"]
     os.makedirs(os.path.dirname(obj), exist_ok=True)
     drawbox = ["-DPSP_DRAWBOX=1"] if DRAWBOX and rel.replace("\\", "/").startswith("psp/src/") else []
+    # PSP_DRAWBOX_SEEFLOAT=1 (d1-rd-see's bisect): the flush draws every
+    # see-through level draw from the scratch floats, as at step 2
+    if drawbox and os.environ.get("PSP_DRAWBOX_SEEFLOAT", "") == "1":
+        drawbox = drawbox + ["-DPSP_DRAWBOX_SEEFLOAT=1"]
     extra = extra + drawbox
     defines = ["-Dmain=halo_main"] if src.endswith("shell/shell_xbox.c") else []
     if src.endswith("psp_bakecheck.c"):

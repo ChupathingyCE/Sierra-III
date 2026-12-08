@@ -20105,6 +20105,11 @@ every draw: LEVEL's held origin is 0 there). The texture scale is compact_begin'
 holds dirty, and the model is marked dirty again after, as pspgum sends a
 matrix only at a gum draw and the GE's model is now the material's */
 static unsigned long drawbox_flush_compact = 0, drawbox_flush_unheld = 0;
+#if defined(PSP_DRAWBOX_SEEFLOAT)
+#define DRAWBOX_SEEFLOAT 1
+#else
+#define DRAWBOX_SEEFLOAT 0
+#endif
 
 static int drawbox_see_flush_compact(struct transparent_draw *draw)
 {
@@ -21267,7 +21272,9 @@ static void transparent_flush_body(void)
 				GU_TEXTURE_32BITF | GU_COLOR_8888 | GU_VERTEX_32BITF | GU_TRANSFORM_3D, draw->index_count, NULL,
 				draw->vertices);
 #if defined(PSP_DRAWBOX)
-		else if (draw->level == 1 && draw->drawbox_compact && drawbox_see_flush_compact(draw))
+		/* PSP_DRAWBOX_SEEFLOAT (d1-rd-see's bisect, build only): never the
+		pool, every draw in floats as at step 2; the function stays referenced */
+		else if (!DRAWBOX_SEEFLOAT && draw->level == 1 && draw->drawbox_compact && drawbox_see_flush_compact(draw))
 		{
 			/* d1-rd-see: drawn from LEVEL's pool */
 		}
