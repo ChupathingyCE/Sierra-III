@@ -7103,7 +7103,11 @@ static short portal_hull_from_portal(
 
 # build 32: a vehicle's update, split (psp_platform.c's object report)
 FIXES_31["source/objects/objects.c#vehicles"] = [
+# v0.9.2c: upstream's `if (perf_driver != NONE) HALO_PERF_END(perf_driver);`
+# loses its body to PERF_STRIP, so its if is taken here too (left, it would
+# guard the damage update)
 ("""		object_type_update(object_index);
+		if (perf_driver != NONE)
 		if (object_definition->object.collision_model.index!=NONE)
 		{
 			object_damage_update(object_index);
@@ -11085,17 +11089,18 @@ FIXES_106["source/objects/object_lights.c#pointlights"] = [
 # frame pointers for the crash handler's walk; these are leaves on their fast
 # path (the type check's message is cold), as datum_get and tag_get already are
 FIXES_106["source/objects/objects.c#frameless"] = [
-("""void *object_get_and_verify_type(
+("""void *(object_get_and_verify_type)(
 	long object_index,
 	unsigned long valid_type_flags)
 {""",
  """#ifdef HALO_PSP
-/* psp_fixups.py (build 106) */
-void *object_get_and_verify_type(long object_index, unsigned long valid_type_flags) __attribute__((optimize("omit-frame-pointer")));
+/* psp_fixups.py (build 106; the name in parentheses, as upstream's definition
+has it, in case objects.h's inline form's macro is on) */
+void *(object_get_and_verify_type)(long object_index, unsigned long valid_type_flags) __attribute__((optimize("omit-frame-pointer")));
 void *object_header_block_get(long object_index, struct object_header_block_reference *reference) __attribute__((optimize("omit-frame-pointer")));
 #endif
 
-void *object_get_and_verify_type(
+void *(object_get_and_verify_type)(
 	long object_index,
 	unsigned long valid_type_flags)
 {"""),
@@ -18613,7 +18618,7 @@ void object_compute_node_matrices(
 						matrix4x3_multiply(&object_nodes[node_stack_index], &node_matrix, &object_nodes[node_stack_index]);
 					}
 """),
-("""				if (!valid_real_matrix4x3(&object_nodes[node_stack_index]))
+("""				if (OCNM_CHECKS_MATRICES && !valid_real_matrix4x3(&object_nodes[node_stack_index]))
 				{
 					real_matrix4x3 const *validated_root_node_matrix;
 """, """#ifdef HALO_PSP
@@ -18621,18 +18626,18 @@ psp_root_placed:
 				psp_root_valid = valid_real_matrix4x3(&object_nodes[node_stack_index]);
 				if (!psp_root_valid)
 #else
-				if (!valid_real_matrix4x3(&object_nodes[node_stack_index]))
+				if (OCNM_CHECKS_MATRICES && !valid_real_matrix4x3(&object_nodes[node_stack_index]))
 #endif
 				{
 					real_matrix4x3 const *validated_root_node_matrix;
 """),
 ("""				real_matrix4x3 *final_matrix = &object_nodes[node_stack_index];
-				if (!valid_real_matrix4x3(final_matrix))""", """				real_matrix4x3 *final_matrix = &object_nodes[node_stack_index];
+				if (OCNM_CHECKS_MATRICES && !valid_real_matrix4x3(final_matrix))""", """				real_matrix4x3 *final_matrix = &object_nodes[node_stack_index];
 #ifdef HALO_PSP
 				/* the check just above passed this same matrix */
-				if (!(psp_root_valid && psp_pose_enabled()) && !valid_real_matrix4x3(final_matrix))
+				if (OCNM_CHECKS_MATRICES && !(psp_root_valid && psp_pose_enabled()) && !valid_real_matrix4x3(final_matrix))
 #else
-				if (!valid_real_matrix4x3(final_matrix))
+				if (OCNM_CHECKS_MATRICES && !valid_real_matrix4x3(final_matrix))
 #endif"""),
 ("""void objects_initialize_for_new_map(
 	void)
@@ -20959,7 +20964,27 @@ FIXES_126["source/objects/objects.c#deleted"] = [
 	struct object_datum *object;
 
 	struct object_iterator iterator;
+#ifdef HALO_CONSOLE_FEWER_WALKS
+	unsigned long handling_types = object_types_handling_deleted_objects();
+
+#if defined(HALO_RELEASE) || defined(HALO_CONSOLE_NO_DEBUG_ASSERTS)
+	/* port: a release-style build visits only the objects of the types with
+	a handler (units and projectiles). The other reference cleared here, an
+	object's umbrella shield, is never anything but NONE: object_new sets it
+	so, nothing sets it to an object, damage.c only reads it. So the walk read every object
+	in the game (about a thousand in b30's beach fight) for every projectile
+	that hit or timed out, and found nothing to clear in all but those. The
+	headers are still walked in order and the handlers called for the same
+	objects in the same order. Builds with assertions visit every object and
+	check that no umbrella shield names the deleted object (from Lord
+	BirchWood's Vita port) */
+	object_iterator_new(&iterator, handling_types, 0);
+#else
 	object_iterator_new(&iterator, _object_mask_all, 0);
+#endif
+#else
+	object_iterator_new(&iterator, _object_mask_all, 0);
+#endif
 
 	for (object = (struct object_datum *)object_iterator_next(&iterator);
 		object;
@@ -20967,8 +20992,15 @@ FIXES_126["source/objects/objects.c#deleted"] = [
 	{
 		if (object->object.umbrella_shield_object_index==deleted_object_index)
 		{
+#if defined(HALO_CONSOLE_FEWER_WALKS) && !defined(HALO_RELEASE) && !defined(HALO_CONSOLE_NO_DEBUG_ASSERTS)
+			match_vassert("c:\\\\halo\\\\SOURCE\\\\objects\\\\objects.c", __LINE__, FALSE,
+				"objects_fix_for_deleted_object: an umbrella shield named an object (a release build skips the objects that have no handler)");
+#endif
 			object->object.umbrella_shield_object_index = NONE;
 		}
+#ifdef HALO_CONSOLE_FEWER_WALKS
+		if (TEST_FLAG(handling_types, object->object.type))
+#endif
 		object_type_handle_deleted_object(iterator.index, deleted_object_index);
 	}
 """, """#ifdef HALO_PSP
@@ -21018,10 +21050,30 @@ void objects_fix_for_deleted_object(
 
 	struct object_iterator iterator;
 #ifdef HALO_PSP
-	/* psp_fixups.py (FIXES_126, RV1): only the types with a handler (see there) */
+	/* psp_fixups.py (FIXES_126, RV1): only the types with a handler (see
+	there); upstream's HALO_CONSOLE_FEWER_WALKS, the same walk from the same
+	port, gives way to it */
 	int psp_walk = psp_deleted_walk_mode();
 
 	object_iterator_new(&iterator, psp_walk == 1 ? psp_deleted_types : _object_mask_all, 0);
+#elif defined(HALO_CONSOLE_FEWER_WALKS)
+	unsigned long handling_types = object_types_handling_deleted_objects();
+
+#if defined(HALO_RELEASE) || defined(HALO_CONSOLE_NO_DEBUG_ASSERTS)
+	/* port: a release-style build visits only the objects of the types with
+	a handler (units and projectiles). The other reference cleared here, an
+	object's umbrella shield, is never anything but NONE: object_new sets it
+	so, nothing sets it to an object, damage.c only reads it. So the walk read every object
+	in the game (about a thousand in b30's beach fight) for every projectile
+	that hit or timed out, and found nothing to clear in all but those. The
+	headers are still walked in order and the handlers called for the same
+	objects in the same order. Builds with assertions visit every object and
+	check that no umbrella shield names the deleted object (from Lord
+	BirchWood's Vita port) */
+	object_iterator_new(&iterator, handling_types, 0);
+#else
+	object_iterator_new(&iterator, _object_mask_all, 0);
+#endif
 #else
 	object_iterator_new(&iterator, _object_mask_all, 0);
 #endif
@@ -21039,9 +21091,15 @@ void objects_fix_for_deleted_object(
 				platform_psp_log("deletedcheck: object 0x%lx (type %d) had deleted object 0x%lx as its umbrella shield",
 					iterator.index, (int)object->object.type, deleted_object_index);
 			}
+#elif defined(HALO_CONSOLE_FEWER_WALKS) && !defined(HALO_RELEASE) && !defined(HALO_CONSOLE_NO_DEBUG_ASSERTS)
+			match_vassert("c:\\\\halo\\\\SOURCE\\\\objects\\\\objects.c", __LINE__, FALSE,
+				"objects_fix_for_deleted_object: an umbrella shield named an object (a release build skips the objects that have no handler)");
 #endif
 			object->object.umbrella_shield_object_index = NONE;
 		}
+#if defined(HALO_CONSOLE_FEWER_WALKS) && !defined(HALO_PSP)
+		if (TEST_FLAG(handling_types, object->object.type))
+#endif
 		object_type_handle_deleted_object(iterator.index, deleted_object_index);
 	}
 """),
@@ -31323,9 +31381,11 @@ real_matrix4x3 *object_get_node_matrices(
 {"""),
 # the accessors: what they hand out is made first
 ("""		psp_nmr_read(object_index, __builtin_return_address(0));
+#ifndef HALO_CONSOLE_VIEW_INTERPOLATION
 	/* while a frame is drawn""",
  """		psp_nmr_read(object_index, __builtin_return_address(0));
 	PSP_NMS_READ(object_index); /* psp_fixups.py (FIXES_NMSKIP) */
+#ifndef HALO_CONSOLE_VIEW_INTERPOLATION
 	/* while a frame is drawn"""),
 ("""		psp_nmr_read(object_index, __builtin_return_address(0));
 	match_assert("c:\\\\halo\\\\SOURCE\\\\objects\\\\objects.c", 1060""",
@@ -54091,22 +54151,21 @@ static void psp_boxb_tick_end(void)
 #endif
 }"""),
 ("""	PSP_NMS_READ(object_index); /* psp_fixups.py (FIXES_NMSKIP) */
+#ifndef HALO_CONSOLE_VIEW_INTERPOLATION
 	/* while a frame is drawn, the pose between the last two ticks
-	(port/linux/game/render_interpolation.c) */
-	real_matrix4x3 *interpolated = render_interpolation_object_node_matrices(object_index);
 """,
  """	PSP_NMS_READ(object_index); /* psp_fixups.py (FIXES_NMSKIP) */
 #ifdef PSP_BOX_POSING
 	PSP_BOXB_READ(object_index, ~0ull); /* the whole block: every owed node */
 #endif
+#ifndef HALO_CONSOLE_VIEW_INTERPOLATION
 	/* while a frame is drawn, the pose between the last two ticks
-	(port/linux/game/render_interpolation.c) */
-	real_matrix4x3 *interpolated = render_interpolation_object_node_matrices(object_index);
 """),
 ("""			node_index = 0;
 		}
 	}
 
+#ifndef HALO_CONSOLE_VIEW_INTERPOLATION
 	{
 		real_matrix4x3 *interpolated = render_interpolation_object_node_matrices(object_index);
 
@@ -54120,6 +54179,7 @@ static void psp_boxb_tick_end(void)
 	PSP_BOXB_READ(object_index, 1ull << node_index); /* the node and its parents */
 #endif
 
+#ifndef HALO_CONSOLE_VIEW_INTERPOLATION
 	{
 		real_matrix4x3 *interpolated = render_interpolation_object_node_matrices(object_index);
 
