@@ -32,7 +32,7 @@ struct structure_bsp;
 void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index) { (void)bsp; (void)bsp_index; }
 void drawbox_level_free(void) {}
 void drawbox_level_pass(short const *clusters, long cluster_count) { (void)clusters; (void)cluster_count; }
-void drawbox_level_pass_counts(unsigned long counts[4]) { counts[0] = counts[1] = counts[2] = counts[3] = 0; }
+void drawbox_level_pass_counts(unsigned long counts[6]) { counts[0] = counts[1] = counts[2] = counts[3] = counts[4] = counts[5] = 0; }
 #else
 
 #include "cseries.h"
@@ -61,6 +61,7 @@ unsigned int sceKernelMaxFreeMemSize(void);
 int psp_geo_external(unsigned int address);
 int psp_geo_pack_read(unsigned int address, void *to, unsigned int size);
 unsigned int psp_geo_level_stride(void);
+int psp_tex_slot_words(unsigned int key, unsigned int *w, unsigned int *address, int *has_alpha);
 
 struct bitmap_data;
 struct bitmap_data *bitmap_group_try_and_get_bitmap(long bitmap_group_index, short bitmap_index);
@@ -147,13 +148,16 @@ struct drawbox_material
  * unbound: a base slot turns the texture off (the old path's flat draw when
  * the bind fails), a lightmap slot only returns (its pass is switched off,
  * see lightmap_switch). The level pass writes a bound slot's words when its
- * texture is resident and its address changes (TODO d1-pass): psp_tex.c's
- * bind words inline (bind_block's 48 words at most), never a CALL to its
+ * texture is resident and its address changes (slot_refresh): psp_tex.c's
+ * bind words inline (psp_tex_slot_words, 40 at most), never a CALL to its
  * bind block, since GE CALLs nest two deep (findings/ge_audit_2026-11-27.md
  * item 12: the level pass CALLs the chunk's list, the list CALLs this); a base
  * slot for a texture without alpha also turns the alpha test off and sets
  * the RGB colour function, as the old path's base_alpha does */
 #define DRAWBOX_SLOT_WORDS 48
+/* a slot's record: its key, its kind, the address its words bind (0:
+ * unbound) and the pass's frame that last asked for it */
+#define DRAWBOX_SLOT_KEY_WORDS 4
 #define DRAWBOX_SLOT_LIGHTMAP 1 /* a slot's kind: 0 a base map's psp_tex key, 1 a lightmap page's bitmap */
 /* the fog slot: the colour the lightmap pass puts back (the frame's fog
  * colour), written each frame by the level pass (TODO d1-pass); baked as RET */
@@ -224,7 +228,7 @@ static struct
 	unsigned int index_count;
 	unsigned int *matrices; /* in the block, DRAWBOX_MATRIX_WORDS a material */
 	float origin[3]; /* the held origin the matrices are written from */
-	unsigned int *slot_keys; /* in the block, 2 words a slot: key, kind */
+	unsigned int *slot_keys; /* in the block, DRAWBOX_SLOT_KEY_WORDS a slot */
 	unsigned int *slots; /* in the block, DRAWBOX_SLOT_WORDS a slot */
 	long slot_count, slot_room;
 	unsigned int *fog_slot; /* in the block, DRAWBOX_FOG_SLOT_WORDS */
@@ -320,13 +324,15 @@ static unsigned int slot_at(unsigned int key, unsigned int kind)
 	unsigned int *w;
 
 	for (k = 0; k < level.slot_count; k++)
-		if (level.slot_keys[2 * k] == key && level.slot_keys[2 * k + 1] == kind)
+		if (level.slot_keys[DRAWBOX_SLOT_KEY_WORDS * k] == key && level.slot_keys[DRAWBOX_SLOT_KEY_WORDS * k + 1] == kind)
 			return (unsigned int)((char *)(level.slots + DRAWBOX_SLOT_WORDS * k) - level.block);
 	if (level.slot_count == level.slot_room)
 		return DRAWBOX_NONE; /* not reached: the room is the distinct keys counted before */
 	k = level.slot_count++;
-	level.slot_keys[2 * k] = key;
-	level.slot_keys[2 * k + 1] = kind;
+	level.slot_keys[DRAWBOX_SLOT_KEY_WORDS * k] = key;
+	level.slot_keys[DRAWBOX_SLOT_KEY_WORDS * k + 1] = kind;
+	level.slot_keys[DRAWBOX_SLOT_KEY_WORDS * k + 2] = 0;
+	level.slot_keys[DRAWBOX_SLOT_KEY_WORDS * k + 3] = 0;
 	w = level.slots + DRAWBOX_SLOT_WORDS * k;
 	memset(w, 0, DRAWBOX_SLOT_WORDS * 4);
 	if (kind == DRAWBOX_SLOT_LIGHTMAP)
@@ -485,11 +491,70 @@ void drawbox_level_free(void)
  * of its opaque chunks' baked lists, as psp_ge.c sends its sub-lists (pspgu's
  * sceGuCallList without its stall update). A chunk with no list (its material
  * has no pool) is drawn by the old path's floats; fog-plane and see-through
- * chunks go to the transparent queue (a later step). Not yet set here (later
- * steps of d1-pass): the bind and fog slots' words, the lightmap switch, the
- * frame's per-frame passes, and gu_states after the CALLs; a cluster index
- * outside LEVEL's table is skipped and counted */
-static struct { unsigned long frames, clusters, calls, skipped; } pass_counts;
+ * chunks go to the transparent queue (a later step). Step 2: the bind slots a
+ * chunk CALLs are brought up to date before its CALL (slot_refresh). Not yet
+ * set here (later steps of d1-pass): the fog slot's words, the lightmap
+ * switch, the frame's per-frame passes, and gu_states after the CALLs; a
+ * cluster index outside LEVEL's table is skipped and counted */
+static struct { unsigned long frames, clusters, calls, skipped, binds, unbound; } pass_counts;
+
+/* a bind slot (its offset into the block) brought up to date, once a frame:
+ * its texture asked for (psp_tex_slot_words: brought in, counted used this
+ * frame) and, when the address it sits at isn't the one the slot binds, the
+ * slot rewritten. Bound, a base slot is TEXTURE on, the alpha test off and the
+ * RGB colour function when the texture has no alpha (else two NOPs), the bind
+ * words, RET; a lightmap slot a NOP, the bind words, RET. Unbound (not
+ * resident), as baked: TEXTURE off and RET, or RET. The slot's first word is
+ * its gate: written back last when binding and first when unbinding, so a
+ * list the GE is still drawing from last frame reads either form, or the
+ * gate's old form over words that are harmless with it (a texture off over
+ * bind words; a RET first) */
+static void slot_refresh(unsigned int slot_offset)
+{
+	unsigned int *keys, *w, address, gate, n;
+	long k;
+	int has_alpha = 0, base;
+
+	if (slot_offset == DRAWBOX_NONE)
+		return;
+	k = (long)((slot_offset - (unsigned int)((char *)level.slots - level.block)) / (DRAWBOX_SLOT_WORDS * 4));
+	keys = level.slot_keys + DRAWBOX_SLOT_KEY_WORDS * k;
+	if (keys[3] == (unsigned int)pass_counts.frames)
+		return;
+	keys[3] = (unsigned int)pass_counts.frames;
+	base = keys[1] != DRAWBOX_SLOT_LIGHTMAP;
+	psp_tex_slot_words(keys[0], NULL, &address, &has_alpha);
+	if (!address)
+		pass_counts.unbound++;
+	if (address == keys[2])
+		return;
+	w = level.slots + DRAWBOX_SLOT_WORDS * k;
+	if (!address)
+	{
+		/* unbind: the gate first, then the RET past it */
+		w[0] = base ? GE_CMD(GE_TEXTURE, 0) : GE_CMD(GE_RET, 0);
+		sceKernelDcacheWritebackRange(w, 4);
+		w[1] = GE_CMD(GE_RET, 0);
+		sceKernelDcacheWritebackRange(w, DRAWBOX_SLOT_WORDS * 4);
+		keys[2] = 0;
+		return;
+	}
+	/* bind: the words past the gate first, then the gate */
+	n = 1;
+	if (base)
+	{
+		w[n++] = has_alpha ? GE_CMD(GE_NOP, 0) : GE_CMD(GE_ALPHA_TEST, 0);
+		w[n++] = has_alpha ? GE_CMD(GE_NOP, 0) : GE_CMD(GE_TEX_FUNC, (GE_TCC_RGB << 8) | GE_TFX_REPLACE);
+	}
+	n += (unsigned int)psp_tex_slot_words(keys[0], w + n, &address, &has_alpha);
+	w[n] = GE_CMD(GE_RET, 0);
+	sceKernelDcacheWritebackRange(w, DRAWBOX_SLOT_WORDS * 4);
+	gate = base ? GE_CMD(GE_TEXTURE, 1) : GE_CMD(GE_NOP, 0);
+	w[0] = gate;
+	sceKernelDcacheWritebackRange(w, 4);
+	keys[2] = address;
+	pass_counts.binds++;
+}
 
 void drawbox_level_pass(short const *clusters, long cluster_count)
 {
@@ -502,6 +567,7 @@ void drawbox_level_pass(short const *clusters, long cluster_count)
 	{
 		struct drawbox_cluster const *cluster;
 		struct drawbox_chunk const *chunk, *end;
+		struct drawbox_material const *material;
 
 		if (clusters[i] < 0 || clusters[i] >= level.cluster_count)
 		{
@@ -518,6 +584,10 @@ void drawbox_level_pass(short const *clusters, long cluster_count)
 
 			if (chunk->pass != DRAWBOX_PASS_OPAQUE || chunk->list_at == DRAWBOX_NONE || chunk->list_words == 0)
 				continue;
+			material = &level.materials[chunk->material];
+			slot_refresh(material->base_slot_at);
+			if (material->lightmap_at != DRAWBOX_NONE)
+				slot_refresh(material->lightmap_slot_at);
 			at = (unsigned int)(level.block + chunk->list_at);
 			sceGuSendCommandi(GE_BASE, (int)((at >> 8) & 0xf0000u));
 			sceGuSendCommandi(GE_CALL, (int)(at & 0xffffffu));
@@ -527,13 +597,16 @@ void drawbox_level_pass(short const *clusters, long cluster_count)
 }
 
 /* the pass's counts since the map began (frames, clusters drawn, list CALLs,
- * clusters skipped), for a log line */
-void drawbox_level_pass_counts(unsigned long counts[4])
+ * clusters skipped, slots rewritten bound, slot asks that found the texture
+ * not resident), for a log line */
+void drawbox_level_pass_counts(unsigned long counts[6])
 {
 	counts[0] = pass_counts.frames;
 	counts[1] = pass_counts.clusters;
 	counts[2] = pass_counts.calls;
 	counts[3] = pass_counts.skipped;
+	counts[4] = pass_counts.binds;
+	counts[5] = pass_counts.unbound;
 }
 
 /* the material's pack address and whether its lightmap's vertices follow its
@@ -795,7 +868,7 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 	record_bytes = DRAWBOX_ALIGN(materials * sizeof(struct drawbox_material)) +
 		DRAWBOX_ALIGN(bsp->clusters.count * sizeof(struct drawbox_cluster)) +
 		DRAWBOX_ALIGN(walk.chunks * sizeof(struct drawbox_chunk)) + materials * DRAWBOX_MATRIX_WORDS * 4 +
-		DRAWBOX_ALIGN(slots * 2 * 4) + slots * DRAWBOX_SLOT_WORDS * 4 + DRAWBOX_FOG_SLOT_WORDS * 4;
+		DRAWBOX_ALIGN(slots * DRAWBOX_SLOT_KEY_WORDS * 4) + slots * DRAWBOX_SLOT_WORDS * 4 + DRAWBOX_FOG_SLOT_WORDS * 4;
 	/* the lists' room: list_words_most a chunk, its PRIMs summed over the
 	 * chunks at most a chunk each more than the runs' whole */
 	list_room = (unsigned int)walk.chunks * (LIST_FIXED_WORDS + 2) + 2 * (walk.indices / GE_PRIM_MOST);
@@ -845,7 +918,7 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 	level.matrices = (unsigned int *)(level.block + at);
 	at += materials * DRAWBOX_MATRIX_WORDS * 4;
 	level.slot_keys = (unsigned int *)(level.block + at);
-	at += DRAWBOX_ALIGN(slots * 2 * 4);
+	at += DRAWBOX_ALIGN(slots * DRAWBOX_SLOT_KEY_WORDS * 4);
 	level.slots = (unsigned int *)(level.block + at);
 	level.slot_room = slots;
 	at += slots * DRAWBOX_SLOT_WORDS * 4;

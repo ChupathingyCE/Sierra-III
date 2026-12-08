@@ -39,7 +39,8 @@ unsigned long drawbox_level_hop_count(void);
 /* the level pass (d1-pass; spec section 1, step 2): CALLs the opaque chunks'
  * baked lists of the frame's visible clusters (rendered_clusters' indices) */
 void drawbox_level_pass(short const *clusters, long cluster_count);
-/* frames, clusters drawn, list CALLs, clusters skipped, since the map began */
-void drawbox_level_pass_counts(unsigned long counts[4]);
+/* frames, clusters drawn, list CALLs, clusters skipped, slots rewritten bound,
+ * slot asks finding the texture not resident, since the map began */
+void drawbox_level_pass_counts(unsigned long counts[6]);
 
 #endif

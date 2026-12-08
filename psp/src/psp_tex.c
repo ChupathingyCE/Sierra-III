@@ -3227,6 +3227,83 @@ int psp_tex_resident(unsigned int key)
 	return 1;
 }
 
+#ifdef PSP_DRAWBOX
+/* d1-pass (the lab's briefs/d1_cut.md): the draw box's level pass keeps one
+bind slot a texture (drawbox_level.c) and writes a texture's bind words into
+its slot when the texture's address changes. Each frame the pass asks here
+once for each slot its visible chunks CALL: the texture is brought in as
+psp_tex_resident does (the same load budget, counted used this frame);
+*address is where it sits, 0 when it isn't resident (the slot is then left
+unbound, drawn flat as a failed bind draws); *has_alpha its flag. With w, the
+bind's words are written there as tex_bind's bindwords form writes them
+(palette, mode, four a level, filter; no RET) and their count returned, 40 at
+most; without w, 1 when resident. Main CPU only, no stand-ins */
+int psp_tex_slot_words(unsigned int key, unsigned int *w, unsigned int *address, int *has_alpha)
+{
+	int index, level;
+	struct pack_entry const *entry;
+	unsigned int palette_bytes, at, width, height, *start = w;
+
+	*address = 0;
+	if (!key || !entries || PSP_ME_WORK())
+		return 0;
+	index = find(key);
+	if (index < 0)
+		return 0;
+	entry = &entries[index];
+	if (entry->levels < 1 || entry->levels > 8)
+		return 0;
+	if (!resident_at[index])
+	{
+		misses++;
+		if (frame_loaded >= LOAD_BUDGET_BYTES || !load(index))
+			return 0;
+	}
+	frame_set_mark(index);
+	at = *address = resident_at[index];
+	if (has_alpha)
+		*has_alpha = entry->flags & 1;
+	if (!w)
+		return 1;
+	palette_bytes = DIRECT(entry) ? 0 : (entry->clut == GU_PSM_8888 ? 4 : 2) * (entry->psm == GU_PSM_T4 ? 16 : 256);
+	if (palette_bytes)
+	{
+		/* sceGuClutMode(clut, 0, 0xFF, 0); sceGuClutLoad(palette_bytes / 32, at) */
+		*w++ = (0xC5u << 24) | (((unsigned int)entry->clut | (0xFFu << 8)) & 0xFFFFFFu);
+		*w++ = (0xB0u << 24) | (at & 0xFFFFFFu);
+		*w++ = (0xB1u << 24) | ((at >> 8) & 0xF0000u);
+		*w++ = (0xC4u << 24) | ((palette_bytes / 32) & 0xFFFFFFu);
+	}
+	/* sceGuTexMode(psm, levels - 1, 0, 1) and its flush */
+	*w++ = (0xC2u << 24) | ((((unsigned int)(entry->levels - 1) << 16) | 1u) & 0xFFFFFFu);
+	*w++ = (0xC3u << 24) | ((unsigned int)entry->psm & 0xFFFFFFu);
+	*w++ = 0xCBu << 24;
+	at += palette_bytes;
+	width = entry->width;
+	height = entry->height;
+	for (level = 0; level < entry->levels; level++)
+	{
+		unsigned int bytes = entry->psm == GU_PSM_T4 ? (width + 1) / 2 : width * TEXEL_BYTES(entry);
+		unsigned int row = ((bytes < 16 ? 16 : bytes) + 15) & ~15u, rows = (height + 7) & ~7u;
+		unsigned int tbw = entry->psm == GU_PSM_T4 ? row * 2 : row / TEXEL_BYTES(entry);
+
+		/* sceGuTexImage(level, width, height, tbw, at) and its flush */
+		*w++ = ((0xA0u + (unsigned int)level) << 24) | (at & 0xFFFFFFu);
+		*w++ = ((0xA8u + (unsigned int)level) << 24) | ((((at >> 8) & 0x0F0000u) | tbw) & 0xFFFFFFu);
+		*w++ = ((0xB8u + (unsigned int)level) << 24) |
+			(((bind_block_exponent(height) << 8) | bind_block_exponent(width)) & 0xFFFFFFu);
+		*w++ = 0xCBu << 24;
+		at += row * rows;
+		width = width > 1 ? width / 2 : 1;
+		height = height > 1 ? height / 2 : 1;
+	}
+	/* sceGuTexFilter(levels > 1 ? GU_LINEAR_MIPMAP_LINEAR : GU_LINEAR, GU_LINEAR) */
+	*w++ = (0xC6u << 24) |
+		(((unsigned int)(entry->levels > 1 ? GU_LINEAR_MIPMAP_LINEAR : GU_LINEAR) | (GU_LINEAR << 8)) & 0xFFFFFFu);
+	return (int)(w - start);
+}
+#endif
+
 /* "texpretouch": a texture brought in as its draw is written down for the
 Media Engine's replay (psp_ge.c, the GE_DEFER records), so the replay's bind
 finds it there. The ME can't read the Memory Stick: a bind there that finds
