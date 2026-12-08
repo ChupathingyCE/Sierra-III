@@ -20141,6 +20141,9 @@ through the uncached view and the main CPU's cache can't hand back an older
 frame's lines */
 static const struct level_stream *drawbox_see_uncached(const struct level_stream *copy, struct level_stream *out)
 {
+	/* an old copy (a list LEVEL couldn't give): the main CPU's own, read as is */
+	if (copy >= level_streams && copy < level_streams + LEVEL_STREAMS)
+		return copy;
 	*out = *(const struct level_stream *)((unsigned int)copy | 0x40000000u);
 	out->base = (struct ge_vertex *)((unsigned int)out->base | 0x40000000u);
 	return out;
@@ -20413,6 +20416,10 @@ static int overlay_answers_for(const void *vertices, int vertex_count, const uns
 	/* d1-rd-see: LEVEL's material, decoded in a main-side buffer */
 	struct level_stream copy;
 	struct level_stream *stream = drawbox_see_answer_stream(vertices, indices, triangle_count, &copy);
+
+	/* a list LEVEL can't give: the old copy's answers, as off */
+	if (!stream)
+		stream = level_stream_find(vertices);
 #else
 	struct level_stream *stream = level_stream_find(vertices);
 #endif
@@ -20700,6 +20707,9 @@ static void psp_ge_queue_level_transparent_body(const void *vertices, int vertex
 	struct cut_store pieces_store;
 
 	int exact = (seethrough_next_depth & SEETHROUGH_EXACT_DEPTH) != 0;
+#if defined(PSP_DRAWBOX)
+	int from_level;
+#endif
 
 	if (!frame_open || triangle_count <= 0 || !vertices || !indices || vertex_count <= 0 || list_full())
 		return;
@@ -20712,8 +20722,14 @@ static void psp_ge_queue_level_transparent_body(const void *vertices, int vertex
 	stream_asked_texture = key;
 #if defined(PSP_DRAWBOX)
 	/* d1-rd-see: LEVEL's material, its lowest..highest vertices decoded
-	into the frame's list (drawbox_see_stream), origin the held origin */
+	into the frame's list (drawbox_see_stream), origin the held origin. A
+	list LEVEL can't give (not its material, not pooled: wider than the
+	lattice reaches, b30's sea; no list room) takes the old copy as off
+	does, never dropped (d1rdsee3-emu: step 2 drew no sea) */
 	stream = drawbox_see_stream(vertices, indices, triangle_count);
+	from_level = stream != NULL;
+	if (!stream)
+		stream = level_stream_get(vertices, NULL, vertex_count);
 #else
 	stream = level_stream_get(vertices, NULL, vertex_count);
 #endif
@@ -20835,7 +20851,8 @@ static void psp_ge_queue_level_transparent_body(const void *vertices, int vertex
 			draw->index_count = (int)kept_count * 3;
 			draw->level = 1;
 #if defined(PSP_DRAWBOX)
-			drawbox_see_draw(draw, stream);
+			if (from_level)
+				drawbox_see_draw(draw, stream);
 #endif
 			draw->depth_units = (short)most;
 			level_transparent_draws++;
@@ -20869,7 +20886,8 @@ static void psp_ge_queue_level_transparent_body(const void *vertices, int vertex
 			draw->index_count = (int)count * 3;
 			draw->level = 1;
 #if defined(PSP_DRAWBOX)
-			drawbox_see_draw(draw, stream);
+			if (from_level)
+				drawbox_see_draw(draw, stream);
 #endif
 			draw->depth_units = bucket ? (short)bucket_units[bucket] : (short)-bucket_units[bucket];
 			level_transparent_draws++;
