@@ -33,7 +33,7 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index) { (void)bsp;
 void drawbox_level_free(void) {}
 void drawbox_level_pass(short const *clusters, long cluster_count) { (void)clusters; (void)cluster_count; }
 void drawbox_level_pass_prepare(short const *clusters, long cluster_count) { (void)clusters; (void)cluster_count; }
-void drawbox_level_pass_counts(unsigned long counts[7]) { counts[0] = counts[1] = counts[2] = counts[3] = counts[4] = counts[5] = counts[6] = 0; }
+void drawbox_level_pass_counts(unsigned long counts[9]) { counts[0] = counts[1] = counts[2] = counts[3] = counts[4] = counts[5] = counts[6] = counts[7] = counts[8] = 0; }
 int drawbox_level_drawn(void const *vertex_buffer) { (void)vertex_buffer; return 0; }
 #else
 
@@ -262,8 +262,14 @@ static struct
 	unsigned int list_words, list_room;
 	struct drawbox_run *runs; /* malloc's, one a lightmap with materials (d1-pass step 4b) */
 	long run_count, run_last; /* run_last: the run the last lookup found */
+	/* in the block, a chunk's box (d1-pass round 3): 6 shorts, the low then
+	 * high lattice point of its vertices, relative to its material's
+	 * compact_origin in COMPACT_STEPs (chunk_boxes); low above high: empty */
+	short *boxes;
 } level = {NULL, NULL, 0, NULL, 0, -1, NULL, 0, NULL, 0, NULL, 0, NULL, {0.0f, 0.0f, 0.0f},
-	NULL, NULL, 0, 0, NULL, NULL, 0, 0, NULL, 0, 0};
+	NULL, NULL, 0, 0, NULL, NULL, 0, 0, NULL, 0, 0, NULL};
+#define DRAWBOX_BOX_SHORTS 6
+#define DRAWBOX_COMPACT_STEP (1.0f / 256.0f) /* psp_ge.c's COMPACT_STEP */
 
 /* a float as the GE's 24-bit one (its top 24 bits) */
 static unsigned int ge_float(float value)
@@ -553,7 +559,7 @@ void drawbox_level_free(void)
  * the ME's replay, and writes none of this unit's variables (they share
  * cache lines with the main CPU's, psp_build.py's me_objects being psp_ge,
  * psp_tex, pspgu and pspgum only) */
-static struct { unsigned long frames, clusters, calls, skipped, binds, unbound, switches; } pass_counts;
+static struct { unsigned long frames, clusters, calls, skipped, binds, unbound, switches, crossing, crossing_most; } pass_counts;
 /* drawbox_level_pass_prepare's calls: a slot's once-a-pass stamp (its key
  * record's word 3) */
 static unsigned long prepares;
@@ -729,9 +735,30 @@ static void pass_model_restore(void)
  * never moves, and the mark ages only at psp_tex_frame_end, after the replay
  * is collected. A slot found unbound here may bind in a later window's
  * prepare of the same frame (a load the budget let in), never the reverse */
+/* d1-pass round 3 (2), the foreman's cut in the pass: whether a chunk's box
+ * needs the old level draw's near, guard-band or far cut this window (psp_ge.c
+ * build 66's box test, psp_ge_box_crosses), its box from the lattice to world
+ * positions as the encode put them (origin 0) */
+static int chunk_crosses(struct drawbox_chunk const *chunk, struct drawbox_material const *material)
+{
+	short const *box = level.boxes + DRAWBOX_BOX_SHORTS * (chunk - level.chunks);
+	float low[3], high[3];
+	int axis;
+
+	if (box[0] > box[3])
+		return 0;
+	for (axis = 0; axis < 3; axis++)
+	{
+		low[axis] = material->compact_origin[axis] + (float)box[axis] * DRAWBOX_COMPACT_STEP;
+		high[axis] = material->compact_origin[axis] + (float)box[3 + axis] * DRAWBOX_COMPACT_STEP;
+	}
+	return psp_ge_box_crosses(low, high);
+}
+
 void drawbox_level_pass_prepare(short const *clusters, long cluster_count)
 {
 	long i;
+	unsigned long crossing = 0;
 
 	if (!level.chunks || !clusters)
 		return;
@@ -766,8 +793,15 @@ void drawbox_level_pass_prepare(short const *clusters, long cluster_count)
 				slot_refresh(material->lightmap_slot_at);
 				lightmap_switch_set(chunk, material->lightmap_slot_at);
 			}
+			/* round 3 (2a): counted only; (2b) gives a crossing chunk a
+			 * scratch copy of its list with the cut's pieces */
+			if (level.boxes && chunk_crosses(chunk, material))
+				crossing++;
 		}
 	}
+	pass_counts.crossing += crossing;
+	if (crossing > pass_counts.crossing_most)
+		pass_counts.crossing_most = crossing;
 }
 
 void drawbox_level_pass(short const *clusters, long cluster_count)
@@ -823,8 +857,10 @@ void drawbox_level_pass(short const *clusters, long cluster_count)
 /* the pass's counts since the map began (frames, clusters drawn, list CALLs,
  * clusters skipped, slots rewritten bound, slot asks that found the texture
  * not resident, lightmap switches flipped), for a log line */
-void drawbox_level_pass_counts(unsigned long counts[7])
+void drawbox_level_pass_counts(unsigned long counts[9])
 {
+	counts[7] = pass_counts.crossing;
+	counts[8] = pass_counts.crossing_most;
 	counts[0] = pass_counts.frames;
 	counts[1] = pass_counts.clusters;
 	counts[2] = pass_counts.calls;
@@ -1129,6 +1165,45 @@ static void walk_chunks(struct structure_bsp *bsp, struct structure_material *co
 	}
 }
 
+/* d1-pass round 3 (2): each chunk's box, the low and high lattice point over
+ * the vertices its run reaches in its material's pool (compact_vertex: u, v,
+ * x, y, z shorts), so pass_prepare tests the chunk as the old level draw tests
+ * a material (build 66's box). Empty (low above high) for a chunk whose
+ * material has no pool, or every chunk when the walk didn't fill them */
+static void chunk_boxes(long filled)
+{
+	long k;
+
+	for (k = 0; k < level.chunk_count; k++)
+	{
+		struct drawbox_chunk const *chunk = &level.chunks[k];
+		short *box = level.boxes + DRAWBOX_BOX_SHORTS * k;
+		unsigned short const *index;
+		short const *pool;
+		unsigned int i;
+		int axis;
+
+		box[0] = box[1] = box[2] = 32767;
+		box[3] = box[4] = box[5] = -32768;
+		if (!filled || chunk->material >= level.material_count || level.materials[chunk->material].base_at == DRAWBOX_NONE)
+			continue;
+		index = (unsigned short const *)(level.block + chunk->index_at);
+		pool = (short const *)(level.block + level.materials[chunk->material].base_at);
+		for (i = 0; i < chunk->index_count; i++)
+		{
+			short const *q = pool + (DRAWBOX_COMPACT_BYTES / 2) * index[i] + 2;
+
+			for (axis = 0; axis < 3; axis++)
+			{
+				if (q[axis] < box[axis])
+					box[axis] = q[axis];
+				if (q[axis] > box[3 + axis])
+					box[3 + axis] = q[axis];
+			}
+		}
+	}
+}
+
 void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 {
 	struct structure_lightmap *lightmap;
@@ -1241,7 +1316,8 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 	}
 	record_bytes = DRAWBOX_ALIGN(materials * sizeof(struct drawbox_material)) +
 		DRAWBOX_ALIGN(bsp->clusters.count * sizeof(struct drawbox_cluster)) +
-		DRAWBOX_ALIGN(walk.chunks * sizeof(struct drawbox_chunk)) + materials * DRAWBOX_MATRIX_WORDS * 4 +
+		DRAWBOX_ALIGN(walk.chunks * sizeof(struct drawbox_chunk)) +
+		DRAWBOX_ALIGN(walk.chunks * DRAWBOX_BOX_SHORTS * sizeof(short)) + materials * DRAWBOX_MATRIX_WORDS * 4 +
 		DRAWBOX_ALIGN(slots * DRAWBOX_SLOT_KEY_WORDS * 4) + slots * DRAWBOX_SLOT_WORDS * 4 + DRAWBOX_FOG_ROOM;
 	/* the lists' room: list_words_most a chunk, its PRIMs summed over the
 	 * chunks at most a chunk each more than the runs' whole */
@@ -1293,6 +1369,8 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 	level.chunks = (struct drawbox_chunk *)(level.block + at);
 	level.chunk_count = walk.chunks;
 	at += DRAWBOX_ALIGN(walk.chunks * sizeof(struct drawbox_chunk));
+	level.boxes = (short *)(level.block + at);
+	at += DRAWBOX_ALIGN(walk.chunks * DRAWBOX_BOX_SHORTS * sizeof(short));
 	level.indices = (unsigned short *)(level.block + at);
 	level.index_count = walk.indices;
 	at += DRAWBOX_ALIGN(walk.indices * sizeof(unsigned short));
@@ -1420,6 +1498,7 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 		walk_chunks(bsp, material_of, materials, bits, 1, walk_leaves, &walk);
 	else
 		memset(level.clusters, 0, level.cluster_count * sizeof(struct drawbox_cluster));
+	chunk_boxes(sorted);
 	if (steps)
 		platform_log("bakesteps: chunks filled, %u indices", walk.indices);
 	DRAWBOX_FREE(material_of);

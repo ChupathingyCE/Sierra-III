@@ -44,8 +44,12 @@ void drawbox_level_pass(short const *clusters, long cluster_count);
 void drawbox_level_pass_prepare(short const *clusters, long cluster_count);
 /* frames, clusters drawn, list CALLs, clusters skipped, slots rewritten bound,
  * slot asks finding the texture not resident, lightmap switches flipped,
+ * chunks whose box crosses (needs the cut), the most crossing in one window,
  * since the map began */
-void drawbox_level_pass_counts(unsigned long counts[7]);
+void drawbox_level_pass_counts(unsigned long counts[9]);
+/* psp_ge.c: build 66's box test on a world box, 1 when it needs the near,
+ * guard-band or far cut (d1-pass round 3) */
+int psp_ge_box_crosses(const float low[3], const float high[3]);
 /* 1 when the level pass draws the material whose vertex buffer this is (the
  * old lightmap draw's &material->vertices), so the old draw skips it (d1-pass
  * step 4b) */

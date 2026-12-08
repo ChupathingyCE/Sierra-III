@@ -11924,6 +11924,42 @@ void psp_ge_level_pass(const short *clusters, long cluster_count)
 	ge_category = 0;
 	ge_entry_us[0] += ge_clock() - start;
 }
+
+/* d1-pass round 3 (2), the foreman's cut in the pass: build 66's box test as
+the level draw makes it (psp_ge_draw_level_body), for LEVEL's chunk boxes
+(world positions), on the main CPU (drawbox_level_pass_prepare). 1 when the
+chunk needs the cut: a corner behind the near plane or past the guard band,
+or the box across the far clip; 0 when the GE can take every triangle in it
+whole. "noboxtest" (every chunk cut) and "levelnocut" (none) as the draw
+reads them */
+int psp_ge_box_crosses(const float low[3], const float high[3])
+{
+	float box_near = 1e30f, box_far = -1e30f;
+	int corner;
+
+	if (level_nocut < 0)
+		level_nocut = psp_keep("levelnocut");
+	if (level_nocut)
+		return 0;
+	if (box_test < 0)
+		box_test = !psp_keep("noboxtest");
+	if (!box_test)
+		return 1;
+	far_cut_begin();
+	for (corner = 0; corner < 8; corner++)
+	{
+		float p[3] = { corner & 1 ? high[0] : low[0], corner & 2 ? high[1] : low[1], corner & 4 ? high[2] : low[2] }, c[3];
+
+		to_camera(p, c);
+		if (outside(c))
+			return 1;
+		if (c[2] < box_near)
+			box_near = c[2];
+		if (c[2] > box_far)
+			box_far = c[2];
+	}
+	return far_cut_active && box_far > far_cut_at && box_near <= far_cut_at;
+}
 #endif
 
 /* ---------- objects: a model's parts, each drawn with one node's matrix
@@ -14414,12 +14450,12 @@ void psp_ge_pcv_report(void)
 	{
 		/* d1-pass: the level pass's counts since the map began; printed only
 		 * once the pass has run a frame (the hook fired) */
-		unsigned long counts[7];
+		unsigned long counts[9];
 
 		drawbox_level_pass_counts(counts);
 		if (counts[0])
-			platform_log("GE: drawbox: level pass frames %lu clusters %lu calls %lu skipped %lu binds %lu unbound %lu switches %lu",
-				counts[0], counts[1], counts[2], counts[3], counts[4], counts[5], counts[6]);
+			platform_log("GE: drawbox: level pass frames %lu clusters %lu calls %lu skipped %lu binds %lu unbound %lu switches %lu crossing %lu crossing_most %lu",
+				counts[0], counts[1], counts[2], counts[3], counts[4], counts[5], counts[6], counts[7], counts[8]);
 	}
 #elif defined(PSP_DRAWLIST)
 	if (origin_held > 0 && origin_held_frames)
