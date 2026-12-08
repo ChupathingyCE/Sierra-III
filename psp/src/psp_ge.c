@@ -90,14 +90,12 @@ ME's start measured it), the counter's wraps (~13 s) carried in a high word.
 static PSP_MAIN_SIDE unsigned int probe_me_rate = 0;
 static PSP_AIME_ME_SIDE unsigned int probe_me_last = 0;
 static PSP_AIME_ME_SIDE unsigned int probe_me_high = 0;
-static inline unsigned int probe_clock(void)
+/* out of line, so the 64-bit divide's library call sits here, not in each
+probed function */
+static __attribute__((noinline)) unsigned int probe_me_us(void)
 {
 	unsigned int count;
 
-	if (!probes_on)
-		return 0;
-	if (!psp_on_me())
-		return ge_clock();
 	if (!probe_me_rate)
 		return 0;
 	__asm__ __volatile__("mfc0 %0, $9" : "=r"(count));
@@ -105,6 +103,14 @@ static inline unsigned int probe_clock(void)
 		probe_me_high++;
 	probe_me_last = count;
 	return (unsigned int)((((unsigned long long)probe_me_high << 32) | count) / probe_me_rate);
+}
+static inline unsigned int probe_clock(void)
+{
+	if (!probes_on)
+		return 0;
+	if (!psp_on_me())
+		return ge_clock();
+	return probe_me_us();
 }
 
 /* build 112: a range written back from the data cache for the GE to read:
@@ -24344,14 +24350,14 @@ void psp_ge_light_draw(const void *vertices, int vertex_count, const unsigned sh
 
 	float position[3];
 
-	light_call_start = start; /* 119c's probe */
+	light_call_start = probe_clock(); /* 119c's probe */
 	light_post_start = 0;
 	memcpy(position, light.position, sizeof(position));
 	psp_ge_light_draw_body(vertices, vertex_count, indices, triangle_count, base_key);
 	memcpy(light.position, position, sizeof(position));
 	end = ge_clock();
 	if (light_post_start)
-		light_post_us += end - light_post_start;
+		light_post_us += probe_clock() - light_post_start;
 	ge_entry_us[6] += end - start;
 }
 
@@ -24536,7 +24542,7 @@ static inline unsigned int decal_clock(void)
 loop, the texture and the list's room, the corners, the state and the draw) */
 static unsigned int decal_probe_mark = 0;
 static unsigned long decal_probe_us[5];
-#define DECAL_PROBE(piece) do { if (decal_timed && probes_on) { unsigned int now_ = ge_clock(); \
+#define DECAL_PROBE(piece) do { if (decal_timed && probes_on) { unsigned int now_ = probe_clock(); \
 	decal_probe_us[piece] += (now_ - decal_probe_mark) * DECAL_TIMED_ONE_IN; decal_probe_mark = now_; } } while (0)
 
 static unsigned int decal_plane_key(const float *n, float d, const float *low, const float *high)
@@ -25426,7 +25432,7 @@ void psp_ge_decal(void const *vertices, int quad_count, unsigned int key, short 
 	{
 		unsigned int start = decal_clock(), took;
 
-		decal_probe_mark = start; /* build 119's probe */
+		decal_probe_mark = probe_clock(); /* build 119's probe */
 
 		psp_ge_decal_body(vertices, quad_count, key, blend, color, intensity, alpha_tested, permanent);
 		took = (decal_clock() - start) * DECAL_TIMED_ONE_IN;
