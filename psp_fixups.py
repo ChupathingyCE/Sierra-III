@@ -12824,6 +12824,28 @@ void psp_stepdump_think(int step, long tag)
 	psp_stepdump_bits = 0;
 }
 
+/* step 6 (m-onetick): any actor's timeslice and hand-back, whichever actor
+the pass is on, as onetick4-step5 (47963033383) had the grunt find the slice
+already given in fix's tick-79 pass and take it in one's: 20 an actor took the
+timeslice (tag: its absolute index | last highest << 16 | current highest <<
+24), 21 a stop put an actor back (tag: its absolute index | which << 10 | time
+given put back << 16 | current highest put back << 24); hash 0, bits 0 */
+void psp_stepdump_slice(int step, long tag)
+{
+	if (psp_stepdump_actor == NONE)
+		return;
+	if (psp_stepdump_count >= (int)(sizeof(psp_stepdump_rec) / sizeof(psp_stepdump_rec[0])))
+	{
+		psp_stepdump_dropped++;
+		return;
+	}
+	psp_stepdump_rec[psp_stepdump_count].step = (short)step;
+	psp_stepdump_rec[psp_stepdump_count].tag = tag;
+	psp_stepdump_rec[psp_stepdump_count].hash = 0;
+	psp_stepdump_rec[psp_stepdump_count].bits = 0;
+	psp_stepdump_count++;
+}
+
 void psp_stepdump_think_bit(unsigned long bit)
 {
 	if (psp_stepdump_now != NONE && psp_stepdump_now == psp_stepdump_actor)
@@ -36605,6 +36627,13 @@ static void actor_update_begin(
 				(psp_abs >= 0 && psp_abs < MAXIMUM_ACTORS && psp_aicad_identifier[psp_abs] == actor->identifier ? 16 : 0) |
 				(psp_aicad_active() ? 32 : 0) | (psp_full_slot ? 64 : 0) |
 				(psp_st << 8) | (psp_lh << 16) | (psp_ch << 24));
+			/* step 6: any actor taking the slot here, named (objects.c) */
+			if (psp_full_slot && actor->meta.timeslice)
+			{
+				void psp_stepdump_slice(int step, long tag);
+
+				psp_stepdump_slice(20, (psp_abs & 0x3FF) | (psp_lh << 16) | (psp_ch << 24));
+			}
 		}
 #endif
 		if (psp_rest)
@@ -43484,7 +43513,13 @@ static void psp_aime_restore(
 	{
 		void psp_stepdump_think(int step, long tag); /* objects.c (m-onetick step 4) */
 
+		void psp_stepdump_slice(int step, long tag); /* objects.c (m-onetick step 6) */
+		long psp_ht = copy->highest_timer < 0 ? 0 : copy->highest_timer > 127 ? 127 : copy->highest_timer;
+
 		psp_stepdump_think(102, psp_aime_stop_which);
+		/* step 6: any actor put back, and the slot's words with it */
+		psp_stepdump_slice(21, (DATUM_INDEX_TO_ABSOLUTE_INDEX(psp_aime_current) & 0x3FF) |
+			((psp_aime_stop_which & 0x3F) << 10) | (copy->time_given ? 0x10000 : 0) | (psp_ht << 24));
 	}
 #endif
 }
