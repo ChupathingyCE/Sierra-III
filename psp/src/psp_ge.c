@@ -23871,9 +23871,12 @@ static void drawboxcmp_find(const void *vertices, const struct level_stream *str
 	slot = (unsigned int)(stream - level_streams);
 	if (material && lookup_seen[slot] != lookup_window + 1)
 	{
-		float umax = 1e-6f, vmax = 1e-6f, out[5];
+		float umax = 1e-6f, vmax = 1e-6f, out[5], held[3];
 		int i, axis;
 
+		/* d1-cmporigin: the decode is from LEVEL's held origin, which moves
+		with the eye since d1-origin (ed147901): put it back to compare in the world */
+		drawbox_level_origin(held);
 		lookup_seen[slot] = lookup_window + 1;
 		for (i = 0; i < stream->original_count; i++)
 		{
@@ -23893,7 +23896,7 @@ static void drawboxcmp_find(const void *vertices, const struct level_stream *str
 			}
 			for (axis = 0; axis < 3; axis++)
 			{
-				float d = fabsf(out[2 + axis] - (p[axis] + stream->origin[axis]));
+				float d = fabsf(out[2 + axis] + held[axis] - (p[axis] + stream->origin[axis]));
 
 				if (d > lookup_position_worst)
 					lookup_position_worst = d;
@@ -23937,12 +23940,15 @@ static float bake_cmp_position_worst, bake_cmp_uv_worst;
 static void drawboxcmp_normals(const void *key, const struct level_stream *stream)
 {
 	const struct drawbox_material *material;
+	float held[3];
 	int i;
 
 	if (drawboxcmp_on < 0)
 		drawboxcmp_on = psp_keep("drawboxcmp") != 0;
 	if (!drawboxcmp_on)
 		return;
+	/* d1-cmporigin: the decode's positions are from the held origin (above) */
+	drawbox_level_origin(held);
 	material = stream && stream->normals ? drawbox_level_find(key) : NULL;
 	for (i = 0; stream && stream->normals && i < stream->original_count; i++)
 	{
@@ -23973,7 +23979,7 @@ static void drawboxcmp_normals(const void *key, const struct level_stream *strea
 		bake_cmp_vertices++;
 		for (axis = 0; axis < 3; axis++)
 		{
-			float d = fabsf(out[2 + axis] - (p[axis] + stream->origin[axis]));
+			float d = fabsf(out[2 + axis] + held[axis] - (p[axis] + stream->origin[axis]));
 
 			if (d > bake_cmp_position_worst)
 				bake_cmp_position_worst = d;
