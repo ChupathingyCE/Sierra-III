@@ -8895,8 +8895,19 @@ static int __attribute__((cold)) carve_grow(unsigned int deficit)
 	}
 	/* the carve lies just below the other caches' shares: anything else
 	carved since would sit between */
-	if (psp_tex_carved() != carve_below + carve_given ||
-		!(at = psp_tex_carve(carve_below + carve_given + step)))
+	if (psp_tex_carved() != carve_below + carve_given)
+	{
+		if (!(logged & 2))
+			platform_log("GE: the level carve can't grow by %u KB (%u KB carved, %u expected): the copies wait or use the heap",
+				step / 1024, psp_tex_carved() / 1024, (carve_below + carve_given) / 1024);
+		logged |= 2;
+		return 0;
+	}
+	/* the step is taken from the texture RAM cache: the GE is let finish
+	first, as carve_share_frame_end does, since a list in flight may still
+	read a texture there */
+	show2_settle(SHOW2_COMPACT);
+	if (!(at = psp_tex_carve(carve_below + carve_given + step)))
 	{
 		if (!(logged & 2))
 			platform_log("GE: the level carve can't grow by %u KB (%u KB carved, %u expected): the copies wait or use the heap",
