@@ -9754,6 +9754,18 @@ static int bake_find(const struct bake_wall *w, unsigned int a, unsigned int b, 
 
 static void *list_take(int bytes);
 
+#if defined(PSP_SEEDUMP)
+/* d1-rd-see's seedump words (the dump is with the see-through queue), here so
+the bake's marks and layers can count: [0] the armed frame or 0, [1] rows,
+[2] past the table, [3] flush rows, [4] flush rows past their table, [5] bake
+layers asked in the frame, [6] of their triangles, those skipped as their wall
+piece wasn't marked drawn this frame (drawn_frame), [7] layers queued, [8]
+wall pieces marked drawn (d1rdsee8's read: rows #2/#5 make 3 level-3 draws
+on L, 4-5 on O) */
+static unsigned int seedump_words[16] __attribute__((aligned(64)));
+#define SEEDUMP_WORD ((volatile unsigned int *)(0x40000000u | (unsigned int)seedump_words))
+#endif
+
 /* a draw's triangles with the replaced ones swapped for their pieces (in the
 display list's memory); the game's own list when none are in it. mark: the
 pieces are being drawn (the stencils on them may be drawn this frame) */
@@ -9819,6 +9831,10 @@ static const unsigned short *bake_substitute(struct level_stream *stream, const 
 		if (mark)
 		{
 			w->drawn_frame[r] = ge_hot.stream_frame;
+#if defined(PSP_SEEDUMP)
+			if (SEEDUMP_WORD[0])
+				SEEDUMP_WORD[8] = SEEDUMP_WORD[8] + 1;
+#endif
 			bake_count.pieces_drawn += w->affected[r].count;
 		}
 	}
@@ -20452,6 +20468,10 @@ static void bake_queue_layers(unsigned int stencil_key, unsigned int key, float 
 
 		if (l->stencil_key != stencil_key || !l->wall || !l->wall->drawn_frame)
 			continue;
+#if defined(PSP_SEEDUMP)
+		if (SEEDUMP_WORD[0])
+			SEEDUMP_WORD[5] = SEEDUMP_WORD[5] + 1;
+#endif
 		level_frame(l->placed ? l->origin : world_origin);
 		cut_store_begin(&pieces_store, cut_corners, MAXIMUM_CUT_CORNERS, CUT_OTHER);
 		kept = (unsigned short *)list_take((int)(l->tri_count * 3 * sizeof(unsigned short) + 3) & ~3);
@@ -20463,7 +20483,13 @@ static void bake_queue_layers(unsigned int stencil_key, unsigned int key, float 
 			int bits[3], corner;
 
 			if (tri[3] >= l->wall->affected_count || l->wall->drawn_frame[tri[3]] != ge_hot.stream_frame)
+			{
+#if defined(PSP_SEEDUMP)
+				if (SEEDUMP_WORD[0])
+					SEEDUMP_WORD[6] = SEEDUMP_WORD[6] + 1;
+#endif
 				continue;
+			}
 			for (corner = 0; corner < 3; corner++)
 			{
 				float point[3];
@@ -20500,6 +20526,10 @@ static void bake_queue_layers(unsigned int stencil_key, unsigned int key, float 
 			draw->indices = kept;
 			draw->index_count = (int)kept_count * 3;
 			draw->level = 3;
+#if defined(PSP_SEEDUMP)
+			if (SEEDUMP_WORD[0])
+				SEEDUMP_WORD[7] = SEEDUMP_WORD[7] + 1;
+#endif
 			bake_count.layer_draws++;
 			bake_count.layer_triangles += kept_count;
 		}
@@ -20707,8 +20737,6 @@ CPU arms the frame in a word (seedump_arm, as the frame begins), and the arm,
 the counts and the rows go through the uncached view on lines of their own */
 #define SEEDUMP_ROWS 48
 #define SEEDUMP_DRAWS 4
-static unsigned int seedump_words[16] __attribute__((aligned(64))); /* [0] the armed frame or 0, [1] rows, [2] past the table */
-#define SEEDUMP_WORD ((volatile unsigned int *)(0x40000000u | (unsigned int)seedump_words))
 static int seedump_said = 0;
 struct seedump_row
 {
@@ -20892,6 +20920,154 @@ static void seedump_print(void)
 		platform_log("seedump: frame %u: %u rows, %u calls past the table", frame, count, over);
 	SEEDUMP_WORD[1] = 0;
 	SEEDUMP_WORD[2] = 0;
+}
+
+/* d1rdsee8's 06:35 read: L and O queue the same rows, so is the fault in
+what the GE reads? At the flush, after each level-1 draw of an armed frame
+is put in the list (the ME's under gemeon): its state, its first three and
+last three index words and the vertices the first and last of them name,
+each read twice, through the cached view (what the writer's cache holds)
+and the uncached one (memory, what the GE takes). The print at the frame's
+end reads the same vertices from memory a third time (overwritten after the
+flush?). Path L's vertices are the see copy's room in the display list
+(drawbox_see_stream), O's the old copy */
+#define SEEFLUSH_ROWS 40
+struct seeflush_row
+{
+	unsigned int frame, key, slot, order, color;
+	const void *vertices;
+	const unsigned short *indices;
+	int index_count;
+	short depth, blend;
+	unsigned char compact, tint_model, sky, first_person;
+	unsigned short depth_mode, index_cached[6], index_memory[6], pad;
+	float u_scale, v_scale, u_offset, v_offset;
+	float cached[2][5], memory[2][5];
+};
+static union
+{
+	struct seeflush_row rows[SEEFLUSH_ROWS];
+	unsigned char lines[(sizeof(struct seeflush_row) * SEEFLUSH_ROWS + 63) & ~63u];
+} seeflush_table __attribute__((aligned(64)));
+#define SEEFLUSH_ROW(n) ((volatile unsigned int *)(0x40000000u | (unsigned int)&seeflush_table.rows[n]))
+#define SEEFLUSH_ROW_WORDS (sizeof(struct seeflush_row) / 4)
+
+static void seeflush_vertex(const void *vertices, unsigned int index, unsigned int view, float *out)
+{
+	const seedump_word *v = (const seedump_word *)((((unsigned int)vertices & ~0x40000000u) | view) +
+		index * sizeof(struct ge_vertex));
+	int k;
+
+	for (k = 0; k < 5; k++)
+		((seedump_word *)out)[k] = ((volatile const seedump_word *)v)[k];
+}
+
+static void seeflush_note(const struct transparent_draw *draw, int order)
+{
+	struct seeflush_row row, *r = &row;
+	unsigned int frame = SEEDUMP_WORD[0], n = SEEDUMP_WORD[3], w;
+	const volatile unsigned short *cached, *memory;
+	int k;
+
+	if (frame == 0)
+		return;
+	if (n >= SEEFLUSH_ROWS)
+	{
+		SEEDUMP_WORD[4] = SEEDUMP_WORD[4] + 1;
+		return;
+	}
+	memset(r, 0, sizeof(*r));
+	r->frame = frame;
+	r->key = draw->key;
+	r->slot = (unsigned int)(draw - transparent);
+	r->order = (unsigned int)order;
+	r->color = draw->color;
+	r->vertices = draw->vertices;
+	r->indices = draw->indices;
+	r->index_count = draw->index_count;
+	r->depth = draw->depth_units;
+	r->blend = draw->blend;
+#if defined(PSP_DRAWBOX)
+	r->compact = draw->drawbox_compact;
+#endif
+	r->tint_model = draw->tint_model;
+	r->sky = draw->sky;
+	r->first_person = draw->first_person;
+	r->depth_mode = draw->depth_mode;
+	r->u_scale = draw->u_scale;
+	r->v_scale = draw->v_scale;
+	r->u_offset = draw->u_offset;
+	r->v_offset = draw->v_offset;
+	if (draw->indices && draw->vertices && draw->index_count >= 6)
+	{
+		cached = (const volatile unsigned short *)((unsigned int)draw->indices & ~0x40000000u);
+		memory = (const volatile unsigned short *)((unsigned int)draw->indices | 0x40000000u);
+		for (k = 0; k < 3; k++)
+		{
+			r->index_cached[k] = cached[k];
+			r->index_cached[3 + k] = cached[draw->index_count - 3 + k];
+			r->index_memory[k] = memory[k];
+			r->index_memory[3 + k] = memory[draw->index_count - 3 + k];
+		}
+		/* the vertices the cached first and last index name, both views */
+		seeflush_vertex(draw->vertices, r->index_cached[0], 0, r->cached[0]);
+		seeflush_vertex(draw->vertices, r->index_cached[5], 0, r->cached[1]);
+		seeflush_vertex(draw->vertices, r->index_cached[0], 0x40000000u, r->memory[0]);
+		seeflush_vertex(draw->vertices, r->index_cached[5], 0x40000000u, r->memory[1]);
+	}
+	for (w = 0; w < SEEFLUSH_ROW_WORDS; w++)
+		SEEFLUSH_ROW(n)[w] = ((const seedump_word *)r)[w];
+	SEEDUMP_WORD[3] = n + 1;
+}
+
+/* the main CPU's, at the frame's end with seedump_print (before it clears
+the frame's counts) */
+static void seeflush_print(void)
+{
+	unsigned int frame = SEEDUMP_WORD[0], count = SEEDUMP_WORD[3], over = SEEDUMP_WORD[4], n, w;
+
+	if (count > SEEFLUSH_ROWS)
+		count = SEEFLUSH_ROWS;
+	for (n = 0; n < count; n++)
+	{
+		struct seeflush_row row;
+		const struct seeflush_row *r = &row;
+		float end[2][5];
+		int e;
+
+		for (w = 0; w < SEEFLUSH_ROW_WORDS; w++)
+			((seedump_word *)&row)[w] = SEEFLUSH_ROW(n)[w];
+		memset(end, 0, sizeof(end));
+		if (r->indices && r->vertices && r->index_count >= 6)
+		{
+			seeflush_vertex(r->vertices, r->index_cached[0], 0x40000000u, end[0]);
+			seeflush_vertex(r->vertices, r->index_cached[5], 0x40000000u, end[1]);
+		}
+		platform_log("seeflush: frame %u #%u order %u slot %u key %08x blend %d verts %p idx@ %p i%d d%d c%d tint %d "
+			"color %08x mode %04x sky %d fp %d scale %.4f %.4f offset %.4f %.4f",
+			r->frame, n, r->order, r->slot, r->key, r->blend, r->vertices, r->indices, r->index_count, r->depth,
+			r->compact, r->tint_model, r->color, r->depth_mode, r->sky, r->first_person, r->u_scale, r->v_scale,
+			r->u_offset, r->v_offset);
+		platform_log("seeflush: frame %u #%u idx cached %u %u %u .. %u %u %u memory %u %u %u .. %u %u %u", r->frame, n,
+			r->index_cached[0], r->index_cached[1], r->index_cached[2], r->index_cached[3], r->index_cached[4],
+			r->index_cached[5], r->index_memory[0], r->index_memory[1], r->index_memory[2], r->index_memory[3],
+			r->index_memory[4], r->index_memory[5]);
+		/* per vertex (first, last): uv and xyz in the cache, in memory at the
+		flush, in memory at the frame's end */
+		for (e = 0; e < 2; e++)
+		/* %g, so a garbage word stays a few characters (the log cuts at 512) */
+			platform_log("seeflush: frame %u #%u v%c %u cached %.6g %.6g %.6g %.6g %.6g memory %.6g %.6g %.6g %.6g %.6g "
+				"end %.6g %.6g %.6g %.6g %.6g", r->frame, n, e ? 'L' : 'F', r->index_cached[e ? 5 : 0],
+				r->cached[e][0], r->cached[e][1], r->cached[e][2], r->cached[e][3], r->cached[e][4],
+				r->memory[e][0], r->memory[e][1], r->memory[e][2], r->memory[e][3], r->memory[e][4],
+				end[e][0], end[e][1], end[e][2], end[e][3], end[e][4]);
+	}
+	if (frame)
+		platform_log("seeflush: frame %u: %u level-1 draws, %u past the table; bake layers asked %u, queued %u, "
+			"triangles unmarked %u, wall pieces marked %u", frame, count, over, SEEDUMP_WORD[5], SEEDUMP_WORD[7],
+			SEEDUMP_WORD[6], SEEDUMP_WORD[8]);
+	for (w = 3; w <= 8; w++)
+		SEEDUMP_WORD[w] = 0;
 }
 #endif
 
@@ -21534,6 +21710,10 @@ static void transparent_flush_body(void)
 				sceGumDrawArray(GU_TRIANGLES, GU_TEXTURE_32BITF | middle | GU_VERTEX_32BITF | GU_TRANSFORM_3D,
 					draw->cut_count, NULL, draw->cut_vertices);
 		}
+#if defined(PSP_SEEDUMP)
+		if (draw->level == 1 && !draw->sprites)
+			seeflush_note(draw, index);
+#endif
 		if (draw->color != 0xFFFFFFFF && !draw->sprites && !draw->colored)
 			sceGuColor(0xFFFFFFFF);
 		if (draw->one_sided)
@@ -27593,6 +27773,7 @@ static void frame_end_show(void)
 			walls_wanted_count = 0;
 #if defined(PSP_SEEDUMP)
 			seedump_print();
+			seeflush_print();
 #endif
 			/* and the model buffers it wanted converted */
 			for (k = 0; k < converts_wanted_count; k++)
