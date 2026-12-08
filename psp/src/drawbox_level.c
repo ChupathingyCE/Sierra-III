@@ -1201,6 +1201,19 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 			platform_log("bakesteps: pool %ld state: shader %ld, base key %08x, lightmap key %08x, alpha %d, "
 				"slots %u %u", k, (long)material->shader.index, pool->base_key, pool->lightmap_key,
 				(int)pool->alpha_tested, pool->base_slot_at, pool->lightmap_slot_at);
+		/* d1-pass fault 4 (b30's pale cliff: pools 24-27, 79-82 base key 0 with a
+		 * lightmap): material_state's own inputs, to tell a shader that isn't an
+		 * environment one (type at +36 not 3), one with no base map (+148 -1) and
+		 * a base map whose key is 0 at the bake (looked up again here) */
+		if (steps && !pool->base_key && material->shader.index != NONE)
+		{
+			char const *shader = (char const *)shader_definition_get(material->shader.index);
+
+			platform_log("bakesteps: pool %ld no base: shader at %08x, type %d, base map %ld, key now %08x", k,
+				(unsigned int)shader, shader ? (int)*(short const *)(shader + 36) : -1,
+				shader ? *(long const *)(shader + 148) : -2L,
+				shader && *(short const *)(shader + 36) == 3 ? psp_tex_bitmap_key(*(long const *)(shader + 148), 0) : 0u);
+		}
 		/* the pack's bytes: the material's rendered vertices (stride each),
 		 * then its lightmap's (8 each), one block, as level_stream_get reads them */
 		got = address ? psp_geo_pack_read(address, pack_bytes, raw_bytes) : 0;
