@@ -85,13 +85,24 @@ table and their guard slots (26,752 B .bss) only in a PSP_VBWATCH=1 build */
 #else
 #define VB_GUARDS 0
 #endif
+/* up-heap10 (up-b3-rounds.md:109): guardw's placed-block guard slots and
+their code only in a PSP_GUARDW=1 build; the guard table and its check stay
+while either watch is built (vbguard shares them) */
+#ifdef PSP_GUARDW
+#define PLACED_GUARDS (2 * MAXIMUM_PLACED_BLOCKS)
+#else
+#define PLACED_GUARDS 0
+#endif
+#if defined(PSP_GUARDW) || defined(PSP_VBWATCH)
+#define PSP_MEMGUARDS 1
 static struct
 {
 	unsigned long address, block_start, block_end; /* the block between the guards */
 	int broken; /* 1 broken (said), 2 its block freed (the slot free again) */
 	void *creator; /* vbguard: the vertex buffer's maker */
-} guards[2 * MAXIMUM_PLACED_BLOCKS + VB_GUARDS];
+} guards[PLACED_GUARDS + VB_GUARDS];
 static int guard_count = 0;
+#endif
 
 static int keep_word(int *word, const char *name)
 {
@@ -107,7 +118,20 @@ int psp_memstamp_on(void)
 
 int psp_guardw_on(void)
 {
+#ifdef PSP_GUARDW
 	return keep_word(&guardw_word, "guardw");
+#else
+	/* off: a keep word asking for it says so once, and nothing more */
+	void platform_log(const char *format, ...);
+
+	if (guardw_word < 0 && psp_keep_loaded())
+	{
+		guardw_word = 0;
+		if (psp_keep("guardw"))
+			platform_log("guardw: not built");
+	}
+	return 0;
+#endif
 }
 
 #ifndef PSP_VBWATCH
@@ -336,6 +360,13 @@ void psp_memstamp_map(unsigned long tag_data_end, unsigned long window_end)
 }
 
 /* guardw: the first guard broken, once each; where: who checks */
+#ifndef PSP_MEMGUARDS
+/* off: psp_platform.c's tick and heartbeat still call it */
+void psp_memguard_check(const char *where)
+{
+	(void)where;
+}
+#else
 void psp_memguard_check(const char *where)
 {
 	void platform_log(const char *format, ...);
@@ -396,6 +427,7 @@ static void guard_fill(unsigned long address, unsigned long block_start, unsigne
 	if (slot == guard_count)
 		guard_count++;
 }
+#endif
 
 static void set_protection(unsigned long address, unsigned long size, DWORD protect)
 {
@@ -500,6 +532,7 @@ void *platform_contiguous_alloc(unsigned long size, unsigned long alignment,
 			SceUID block = -1;
 			int guarded = 0;
 
+#ifdef PSP_GUARDW
 			/* guardw (upb3-d5): the block with GUARD_BYTES each side, or
 			as before where that room isn't free */
 			if (psp_guardw_on())
@@ -517,6 +550,7 @@ void *platform_contiguous_alloc(unsigned long size, unsigned long alignment,
 					block = -1;
 				}
 			}
+#endif
 			if (!guarded)
 				block = sceKernelAllocPartitionMemory(2, "halo placed", PSP_SMEM_Addr, size, (void *)physical_address);
 			if (block >= 0 && (guarded || (unsigned long)sceKernelGetBlockHeadAddr(block) == physical_address))
@@ -525,6 +559,7 @@ void *platform_contiguous_alloc(unsigned long size, unsigned long alignment,
 				placed_blocks[index].block = block;
 				placed_blocks[index].size = size;
 				result = (void *)physical_address;
+#ifdef PSP_GUARDW
 				if (guarded)
 				{
 					guard_fill(physical_address - GUARD_BYTES, physical_address, physical_address + size, NULL);
@@ -532,6 +567,7 @@ void *platform_contiguous_alloc(unsigned long size, unsigned long alignment,
 					platform_log("guardw: guards round 0x%08lx-0x%08lx, %lu bytes each side", physical_address,
 						physical_address + size, GUARD_BYTES);
 				}
+#endif
 			}
 			else
 			{
