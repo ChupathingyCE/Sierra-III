@@ -14376,6 +14376,16 @@ void psp_ge_pcv_report(void)
 			(double)origin_held_cell, origin_held_hops, origin_held_frames, drawbox_level_hop_count());
 		origin_held_hops = origin_held_frames = 0;
 	}
+	{
+		/* d1-pass: the level pass's counts since the map began; printed only
+		 * once the pass has run a frame (the hook fired) */
+		unsigned long counts[7];
+
+		drawbox_level_pass_counts(counts);
+		if (counts[0])
+			platform_log("GE: drawbox: level pass frames %lu clusters %lu calls %lu skipped %lu binds %lu unbound %lu switches %lu",
+				counts[0], counts[1], counts[2], counts[3], counts[4], counts[5], counts[6]);
+	}
 #elif defined(PSP_DRAWLIST)
 	if (origin_held > 0 && origin_held_frames)
 	{
