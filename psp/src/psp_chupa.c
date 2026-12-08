@@ -76,11 +76,24 @@ the PSP's maps would be refused. They are its own bake of a retail disc, read
 as halo-ce-universal reads every map: as they are. */
 
 boolean tag_validate_tags(void *tag_header, long tag_data_size, long file_length, char const *map_name);
+boolean tag_validate_tags_in(void *tag_header, long tag_data_size, unsigned long tag_cache_size, long file_length,
+	char const *map_name);
 boolean tag_validate_structure_bsp(long tag_index, void *base, long size);
 
 boolean tag_validate_tags(void *tag_header, long tag_data_size, long file_length, char const *map_name)
 {
 	(void)tag_header; (void)tag_data_size; (void)file_length; (void)map_name;
+	return TRUE;
+}
+/* v0.9.2c's scenario_tags_load calls this, with the map's build's tag cache
+(upstream 636d8b067, the Japanese maps' larger cache), not tag_validate_tags.
+Without it here psp_build.py's stubs.c made it 'return 0', and every map was
+refused with no line but scenario.c's empty "need to get the following tags:"
+(upb3-e6 48113326386: b30 and ui.map) */
+boolean tag_validate_tags_in(void *tag_header, long tag_data_size, unsigned long tag_cache_size, long file_length,
+	char const *map_name)
+{
+	(void)tag_header; (void)tag_data_size; (void)tag_cache_size; (void)file_length; (void)map_name;
 	return TRUE;
 }
 boolean tag_validate_structure_bsp(long tag_index, void *base, long size)
