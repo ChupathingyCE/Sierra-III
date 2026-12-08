@@ -10529,7 +10529,7 @@ FIXES_106["source/hs/hs.c"] = [
 # so the found-it path has no frame. (Inlining it at every caller instead cost
 # 48 KB of code, 64 KB of heap)
 FIXES_106["source/memory/data.c#fast"] = [
-("""void *datum_get(
+("""void *(datum_get)(
 	struct data_array *data,
 	long index)
 {
@@ -10557,10 +10557,10 @@ static void __attribute__((noinline, cold)) psp_datum_get_failed(
 }
 /* and no frame pointer for this one (the build keeps them for the crash
 handler's walk; a lookup this small doesn't need one) */
-void *datum_get(struct data_array *data, long index) __attribute__((optimize("omit-frame-pointer")));
+void *(datum_get)(struct data_array *data, long index) __attribute__((optimize("omit-frame-pointer")));
 #endif
 
-void *datum_get(
+void *(datum_get)(
 	struct data_array *data,
 	long index)
 {
@@ -29746,11 +29746,17 @@ void psp_step(const char *name);
 """),
 ("""						if (channel->sound_index != NONE)
 						{
+#ifdef SOUND_VOICES_LOG
+							sound_voices_full_log(sound_index, channel->sound_index);
+#endif
 							sound_stop(channel->sound_index);
 						}
 """,
  """						if (channel->sound_index != NONE)
 						{
+#ifdef SOUND_VOICES_LOG
+							sound_voices_full_log(sound_index, channel->sound_index);
+#endif
 							PSP_STOP_REASON(PSP_STOP_PREEMPTED);
 							sound_stop(channel->sound_index);
 							PSP_STOP_REASON(PSP_STOP_OTHER);
@@ -29758,12 +29764,18 @@ void psp_step(const char *name);
 """),
 ("""				else
 				{
+#ifdef SOUND_VOICES_LOG
+					sound_voices_full_log(sound_index, NONE);
+#endif
 					sound_stop(sound_index);
 				}
 			}
 			else if (sound->playing_channel_index == NONE &&""",
  """				else
 				{
+#ifdef SOUND_VOICES_LOG
+					sound_voices_full_log(sound_index, NONE);
+#endif
 					PSP_STOP_REASON(PSP_STOP_NO_CHANNEL);
 					sound_stop(sound_index);
 					PSP_STOP_REASON(PSP_STOP_OTHER);
@@ -29864,16 +29876,20 @@ FIXES_SOUND["source/cache/xbox_sound_cache.c#nostabbed"] = [
 # topped up at once, so the stream carries on. "streamnolink": as before
 FIXES_SOUND["source/sound/sound_dsound_xbox.c#link"] = [
 ("""		case _sound_channel_playing:
-			channel->state= _sound_channel_queued;
-			channel->queued_permutation= sound;
-			break;
+		case _sound_channel_queued:
+		{
 """,
  """		case _sound_channel_playing:
+		case _sound_channel_queued:
+		{
 #ifdef HALO_PSP
+			/* (v0.9.2c merged the playing and queued cases: the link is the
+			playing state's only) */
 			{
 				extern int psp_stream_link(void); /* psp_dsound.c */
 
-				if (!channel->playing_permutation && psp_stream_link())
+				if (channel->state==_sound_channel_playing &&
+					!channel->playing_permutation && psp_stream_link())
 				{
 					channel->playing_permutation= sound;
 					channel->sample_offset= 0;
@@ -29882,9 +29898,6 @@ FIXES_SOUND["source/sound/sound_dsound_xbox.c#link"] = [
 				}
 			}
 #endif
-			channel->state= _sound_channel_queued;
-			channel->queued_permutation= sound;
-			break;
 """),
 ]
 # Which path fades a looping sound out (a fade with no cause in the log can't
@@ -35054,7 +35067,7 @@ static void psp_sound_music_report(
 # the cache, and the stick reads straight into it
 FIXES_SOUNDEDRAM = {}
 FIXES_SOUNDEDRAM["source/cache/physical_memory_map.c#soundedram"] = [
-("""	physical_memory_map_globals.sound_cache_base_address = XPhysicalAlloc(SOUND_CACHE_SIZE, SOUND_CACHE_MAXIMUM_ADDRESS, 0, PAGE_READWRITE);""",
+("""	physical_memory_map_globals.sound_cache_base_address = SOUND_CACHE_ALLOCATE(SOUND_CACHE_SIZE, SOUND_CACHE_MAXIMUM_ADDRESS);""",
  """#ifdef HALO_PSP
 	{
 		/* the block may be larger or smaller than the cache, and the cache
@@ -35066,9 +35079,9 @@ FIXES_SOUNDEDRAM["source/cache/physical_memory_map.c#soundedram"] = [
 		physical_memory_map_globals.sound_cache_base_address = block ? psp_sound_cache_place(block) : NULL;
 	}
 #else
-	physical_memory_map_globals.sound_cache_base_address = XPhysicalAlloc(SOUND_CACHE_SIZE, SOUND_CACHE_MAXIMUM_ADDRESS, 0, PAGE_READWRITE);
+	physical_memory_map_globals.sound_cache_base_address = SOUND_CACHE_ALLOCATE(SOUND_CACHE_SIZE, SOUND_CACHE_MAXIMUM_ADDRESS);
 #endif"""),
-("""		XPhysicalFree(physical_memory_map_globals.sound_cache_base_address);""",
+("""		SOUND_CACHE_FREE(physical_memory_map_globals.sound_cache_base_address);""",
  """#ifdef HALO_PSP
 	{
 		extern void *psp_sound_block(void);
@@ -35076,7 +35089,7 @@ FIXES_SOUNDEDRAM["source/cache/physical_memory_map.c#soundedram"] = [
 		XPhysicalFree(psp_sound_block());
 	}
 #else
-		XPhysicalFree(physical_memory_map_globals.sound_cache_base_address);
+		SOUND_CACHE_FREE(physical_memory_map_globals.sound_cache_base_address);
 #endif"""),
 ]
 FIXES_SOUNDEDRAM["source/cache/xbox_sound_cache.c#soundedram"] = [
@@ -35092,7 +35105,7 @@ FIXES_SOUNDEDRAM["source/cache/xbox_sound_cache.c#soundedram"] = [
 # and the yield costs ~1.36 ms on the PSP, ~950 times in d20's opening. The
 # counts are always
 # kept and logged with the sound cache's line
-("""			else
+("""			else if (block)
 			{
 				SwitchToThread();
 			}
@@ -35116,13 +35129,14 @@ FIXES_SOUNDEDRAM["source/cache/xbox_sound_cache.c#soundedram"] = [
 				else
 					psp_sound_request_unyielded++;
 #else
-				SwitchToThread();
+				if (block)
+					SwitchToThread();
 #endif
 			}
 		}
 		while (!result && block);"""),
 
-("""		cache_sound->sound = sound;
+("""#endif
 		cache_file_read(
 			sound->cache_tag_index,
 			sound->samples.file_offset,
@@ -35130,7 +35144,7 @@ FIXES_SOUNDEDRAM["source/cache/xbox_sound_cache.c#soundedram"] = [
 			cache_address,
 			&cache_sound->loaded,
 			FALSE);""",
- """		cache_sound->sound = sound;
+ """#endif
 #ifdef HALO_PSP
 		/* the cache in the ME's eDRAM: the read goes through main RAM */
 		if (psp_sound_edram_mode())
@@ -35334,13 +35348,11 @@ long psp_lruv_fence2_page = 0;
 					hole_read_index = hole_write_index;
 					psp_front = psp_back = 0;"""),
 # the engine's own search, the same two
-("""	while (page_index < cache->page_count)
-	{
+("""#endif
 		locked = FALSE;
 
 		if (NEXT_HOLE_INDEX(hole_write_index) != hole_read_index)""",
- """	while (page_index < cache->page_count)
-	{
+ """#endif
 		locked = FALSE;
 
 #ifdef HALO_PSP
@@ -38577,19 +38589,7 @@ static void lruv_cache_verify(
 }"""),
 (r"""	if (found_hole)
 	{
-		data_iterator_new(&iterator, cache->blocks);
-		while ((block = data_iterator_next(&iterator)) != NULL)
-		{
-			if (block->first_page_index < best_hole.first_page_index + desired_page_count &&
-				block->first_page_index + block->page_count > best_hole.first_page_index)
-			{
-				match_assert(
-					"c:\\halo\\SOURCE\\memory\\lruv_cache.c",
-					375,
-					!cache->locked_block_proc || !cache->locked_block_proc(iterator.index));
-				lruv_block_delete(cache, iterator.datum_index);
-			}
-		}
+#ifdef HALO_CONSOLE_FEWER_WALKS
 """, r"""	if (found_hole)
 	{
 #ifdef HALO_PSP
@@ -38667,25 +38667,24 @@ static void lruv_cache_verify(
 		if (psp_pass)
 #endif
 		{
-		data_iterator_new(&iterator, cache->blocks);
-		while ((block = data_iterator_next(&iterator)) != NULL)
-		{
-			if (block->first_page_index < best_hole.first_page_index + desired_page_count &&
-				block->first_page_index + block->page_count > best_hole.first_page_index)
-			{
-				match_assert(
-					"c:\\halo\\SOURCE\\memory\\lruv_cache.c",
-					375,
-					!cache->locked_block_proc || !cache->locked_block_proc(iterator.index));
-				lruv_block_delete(cache, iterator.datum_index);
-			}
+#ifdef HALO_CONSOLE_FEWER_WALKS
+"""),
+# (v0.9.2c: the pass now sits inside upstream's own list, HALO_CONSOLE_FEWER_WALKS,
+# off here; the brace that closes the guard above and the census, after it)
+(r"""#ifdef HALO_CONSOLE_FEWER_WALKS
 		}
+#endif
+
+		if (cache->blocks->actual_count == cache->blocks->maximum_count &&""", r"""#ifdef HALO_CONSOLE_FEWER_WALKS
+		}
+#endif
 		}
 #if defined(HALO_PSP) && defined(PSP_RECON)
 		if (psp_census >= 0)
 			psp_lruv_census[psp_census].pass_us += sceKernelGetSystemTimeLow() - psp_census_start;
 #endif
-"""),
+
+		if (cache->blocks->actual_count == cache->blocks->maximum_count &&"""),
 ]
 
 # ---------- TAGSNAP (api-job 40135731866, lever 4): tag_get's found-it path read
