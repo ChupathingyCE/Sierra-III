@@ -4037,6 +4037,8 @@ static unsigned long list_lines_back = 0;
 /* right after the frame's sceGuStart */
 #if defined(PSP_SEEDUMP)
 static void seege_frame_start(void);
+/* seelet: who lets a level copy go (set at each call site), and the bytes it needed */
+static unsigned int seelet_who = 0, seelet_need = 0;
 #endif
 static void list_cached_frame_start(int in_vram)
 {
@@ -8089,6 +8091,10 @@ static void *copy_alloc(unsigned int bytes, void **owner)
 		arena_start();
 	if (arena_state > 0 && (size <= ARENA_ROOM->bytes || (room_open(CARVE_ROOM) && size <= CARVE_ROOM->bytes)))
 	{
+#if defined(PSP_SEEDUMP)
+		seelet_who = 1;
+		seelet_need = size;
+#endif
 		while (!(pointer = rooms_take(size, owner)) && level_stream_let_go_oldest())
 			arena_let_go++;
 		if (pointer)
@@ -8807,6 +8813,9 @@ static int __attribute__((cold)) carve_let_go_copies(void)
 	if (!CARVE_ROOM->start)
 		return 0;
 	carve_dropping = 1;
+#if defined(PSP_SEEDUMP)
+	seelet_who = 2;
+#endif
 	for (index = 0; index < LEVEL_STREAMS; index++)
 		if (level_streams[index].base && carve_holds(&level_streams[index]))
 		{
@@ -10206,6 +10215,10 @@ static void __attribute__((cold)) stream_room_frame_end(void)
 			unsigned int free_total[2], largest[2];
 			int r;
 
+#if defined(PSP_SEEDUMP)
+			seelet_who = 3;
+			seelet_need = need;
+#endif
 			while (rooms_free() < need && level_stream_let_go_oldest())
 				arena_let_go++;
 			/* the pieces go where they fit, the arena first: unless one block
@@ -21287,6 +21300,231 @@ static void seecopy_print(void)
 	platform_log("seecopy: %u bake walls wanted from the ME to frame 300, %u past the table", seecopy_count, seecopy_over);
 }
 
+/* seelet (d1rdsee11's read, foreman 07:12: L lets bake copies go and rebuilds
+them, wall 60 24x vs 1x): each let-go of a bake wall's copy to frame 300, with
+who let it go (the call site sets seelet_who: 1 copy_alloc's room for a new
+piece, 2 the carve's copies dropped, 3 a waiting copy's room, 4 the frame end's
+trim over budget), the bytes the asker needed (copy_alloc, waiting room), the
+copy's last drawn frame and the copies' bytes before; printed at frame 300,
+walls 60 and 2 first. Let-goes of other copies counted by who */
+#define SEELET_ROWS 512
+static struct
+{
+	unsigned int frame, who, need, last_frame, bytes;
+	int wall;
+} seelet_rows[SEELET_ROWS];
+static unsigned int seelet_count, seelet_over, seelet_other[5];
+
+static void seelet_note(const struct level_stream *stream)
+{
+	unsigned int f = ge_hot.stream_frame, who = seelet_who < 5 ? seelet_who : 0;
+	struct bake_wall *w;
+
+	if (f > 300)
+		return;
+	w = bake_wall_of((unsigned int)stream->source);
+	if (!w)
+	{
+		seelet_other[who]++;
+		return;
+	}
+	if (seelet_count == SEELET_ROWS)
+	{
+		seelet_over++;
+		return;
+	}
+	seelet_rows[seelet_count].frame = f;
+	seelet_rows[seelet_count].who = who;
+	seelet_rows[seelet_count].need = who == 1 || who == 3 ? seelet_need : 0;
+	seelet_rows[seelet_count].last_frame = stream->last_frame;
+	seelet_rows[seelet_count].bytes = (unsigned int)stream_bytes;
+	seelet_rows[seelet_count].wall = (int)(w - bake.walls);
+	seelet_count++;
+}
+
+static void seelet_print(void)
+{
+	static const char *const names[5] = { "?", "alloc", "carve", "room", "trim" };
+	unsigned int k, pass;
+
+	if (ge_hot.stream_frame != 300)
+		return;
+	for (pass = 0; pass < 3; pass++)
+		for (k = 0; k < seelet_count; k++)
+		{
+			int wall = seelet_rows[k].wall;
+
+			if (pass == 0 ? wall != 60 : pass == 1 ? wall != 2 : wall == 60 || wall == 2)
+				continue;
+			platform_log("seelet: wall %d frame %u by %s need %u last drawn %u bytes %u", wall, seelet_rows[k].frame,
+				names[seelet_rows[k].who], seelet_rows[k].need, seelet_rows[k].last_frame, seelet_rows[k].bytes);
+		}
+	platform_log("seelet: %u bake copies let go to frame 300, %u past the table; other copies: alloc %u carve %u room %u trim %u ? %u",
+		seelet_count, seelet_over, seelet_other[1], seelet_other[2], seelet_other[3], seelet_other[4], seelet_other[0]);
+}
+
+/* seedraw (same read: the beams' GE state is the same L vs O, so the blue is
+another draw's): every primitive of frame 61's list, by a walk from the
+frame's start (as seege's) to FINISH or the writer, with the state in force:
+order in the list, the see-through draw that listed it (order, key, level; '-'
+outside the see-through flush), primitive type, count, vertex/index address,
+vertex type, texture enable/address/width/format, CLUT address/mode, texture
+function and env colour, blend enable/function/fixes, alpha test, material
+colours, fog, depth test/function/mask, stencil. The flush marks each draw's
+list range (begin before its state, end after its primitive) in an uncached
+table (the flush may be the ME's) */
+#define SEEDRAW_MARKS 256
+static unsigned int seedraw_words[4] __attribute__((aligned(64)));
+static unsigned int seedraw_marks[SEEDRAW_MARKS][4] __attribute__((aligned(64)));
+#define SEEDRAW_WORD ((volatile unsigned int *)(0x40000000u | (unsigned int)seedraw_words))
+#define SEEDRAW_MARK(n) ((volatile unsigned int *)(0x40000000u | (unsigned int)seedraw_marks[n]))
+
+/* mark: [0] begin, [1] end (0 not yet), [2] order | level << 16 | sprites << 24, [3] key */
+static void seedraw_begin(const struct transparent_draw *draw, int order)
+{
+	unsigned int n = SEEDRAW_WORD[0];
+
+	if (SEEDUMP_WORD[0] != 61)
+		return;
+	if (n >= SEEDRAW_MARKS)
+	{
+		SEEDRAW_WORD[1] = SEEDRAW_WORD[1] + 1;
+		return;
+	}
+	SEEDRAW_MARK(n)[0] = (unsigned int)gu_list->current & 0x0FFFFFFFu;
+	SEEDRAW_MARK(n)[1] = 0;
+	SEEDRAW_MARK(n)[2] = ((unsigned int)order & 0xFFFFu) | ((unsigned int)draw->level & 0xFFu) << 16 |
+		(draw->sprites ? 1u : 0u) << 24;
+	SEEDRAW_MARK(n)[3] = draw->key;
+	SEEDRAW_WORD[0] = n + 1;
+}
+
+static void seedraw_end(void)
+{
+	unsigned int n = SEEDRAW_WORD[0];
+
+	if (SEEDUMP_WORD[0] != 61 || n == 0 || n > SEEDRAW_MARKS)
+		return;
+	SEEDRAW_MARK(n - 1)[1] = (unsigned int)gu_list->current & 0x0FFFFFFFu;
+}
+
+/* the main CPU's, at frame 61's end (the list is finished) */
+static void seedraw_print(void)
+{
+	unsigned int frame = SEEDUMP_WORD[0], marks = SEEDRAW_WORD[0], st[256], stack[8], prims[SEEDRAW_MARKS];
+	unsigned int view = (unsigned int)gu_list->current & 0x40000000u, start = SEEGE_WORD[0] & 0x0FFFFFFFu;
+	unsigned int stop = (unsigned int)gu_list->current & 0x0FFFFFFFu, base = 0, at = start, end = 3, walked = 0, count = 0;
+	unsigned int list_low = (unsigned int)display_list & 0x0FFFFFFFu, list_high = list_low + (unsigned int)display_list_size;
+	unsigned int next = 0;
+	int depth = 0, owner = -1, k;
+
+	if (frame != 61)
+		return;
+	if (marks > SEEDRAW_MARKS)
+		marks = SEEDRAW_MARKS;
+	for (k = 0; k < 256; k++)
+		st[k] = 0xFFFFFFFFu;
+	for (k = 0; k < SEEDRAW_MARKS; k++)
+		prims[k] = 0;
+	while (walked < 600000u)
+	{
+		unsigned int word, cmd, arg, target, read_view;
+
+		if (at == stop)
+		{
+			end = 1;
+			break;
+		}
+		if (!((at >= 0x08000000u && at < 0x0C000000u) || (at >= 0x04000000u && at < 0x04200000u)))
+		{
+			end = 6;
+			break;
+		}
+		if (depth == 0)
+		{
+			/* the see-through draw whose range this word is in */
+			if (owner >= 0 && at == SEEDRAW_MARK(owner)[1])
+				owner = -1;
+			while (next < marks && at == SEEDRAW_MARK(next)[0])
+			{
+				owner = SEEDRAW_MARK(next)[1] != at ? (int)next : -1;
+				next++;
+			}
+		}
+		read_view = depth == 0 || (at >= list_low && at < list_high) ? view : 0x40000000u;
+		word = *(volatile const unsigned int *)(at | read_view);
+		walked++;
+		at += 4;
+		cmd = word >> 24;
+		arg = word & 0xFFFFFFu;
+		target = ((base & 0x0F0000u) << 8) | (arg & 0xFFFFFCu);
+		if (cmd == 0x10)
+			base = arg;
+		else if (cmd == 0x01 || cmd == 0x02)
+			st[cmd] = ((base & 0x0F0000u) << 8) | arg;
+		else if (cmd == 0x08)
+			at = target;
+		else if (cmd == 0x0A)
+		{
+			if (depth == 8)
+			{
+				end = 4;
+				break;
+			}
+			stack[depth++] = at;
+			at = target;
+		}
+		else if (cmd == 0x0B)
+		{
+			if (depth == 0)
+			{
+				end = 5;
+				break;
+			}
+			at = stack[--depth];
+		}
+		else if (cmd == 0x0C || cmd == 0x0F)
+		{
+			end = 2;
+			break;
+		}
+		else if (cmd == 0x04)
+		{
+			char who[40];
+
+			if (owner >= 0)
+			{
+				unsigned int tag = SEEDRAW_MARK(owner)[2];
+
+				snprintf(who, sizeof(who), "%u/%08x/L%u%s", tag & 0xFFFFu, SEEDRAW_MARK(owner)[3], (tag >> 16) & 0xFFu,
+					tag >> 24 ? "s" : "");
+				prims[owner]++;
+			}
+			else
+				snprintf(who, sizeof(who), "-");
+			if (count < 6000u)
+				platform_log("seedraw: 61 #%u at %x d %s p%u n%u v%x i%x vt%x tme%x tb%x tw%x ps%x cb%x cm%x tf%x te%x "
+					"abe%x bl%x fx%x/%x ate%x at%x c%x/%x/%x fog%x zt%x/%x zm%x ste%x st%x so%x", count,
+					(at - 4 - start) & 0x0FFFFFFFu, who, (arg >> 16) & 7u, arg & 0xFFFFu, st[0x01], st[0x02], st[0x12],
+					st[0x1E], st[0xA0] == 0xFFFFFFFFu ? 0xFFFFFFFFu : st[0xA0] | (st[0xA8] & 0x0F0000u) << 8,
+					st[0xA8] & 0xFFFFu, st[0xC3], st[0xB0] == 0xFFFFFFFFu ? 0xFFFFFFFFu : st[0xB0] | (st[0xB1] & 0x0F0000u) << 8,
+					st[0xC5], st[0xC9], st[0xCA], st[0x21], st[0xDF], st[0xE0], st[0xE1], st[0x22], st[0xDB], st[0x55],
+					st[0x56], st[0x58], st[0x1F], st[0x23], st[0xDE], st[0xE7], st[0x24], st[0xDC], st[0xDD]);
+			count++;
+		}
+		else
+			st[cmd] = arg;
+	}
+	for (k = 0; k < (int)marks; k++)
+		platform_log("seedraw: mark order %u key %08x L%u%s at %x-%x prims %u", SEEDRAW_MARK(k)[2] & 0xFFFFu,
+			SEEDRAW_MARK(k)[3], (SEEDRAW_MARK(k)[2] >> 16) & 0xFFu, SEEDRAW_MARK(k)[2] >> 24 ? " sprites" : "",
+			(SEEDRAW_MARK(k)[0] - start) & 0x0FFFFFFFu, (SEEDRAW_MARK(k)[1] - start) & 0x0FFFFFFFu, prims[k]);
+	platform_log("seedraw: frame 61 end %u walked %u prims %u (%u printed), marks %u, %u past the table", end, walked, count,
+		count < 6000u ? count : 6000u, SEEDRAW_WORD[0], SEEDRAW_WORD[1]);
+	SEEDRAW_WORD[0] = 0;
+	SEEDRAW_WORD[1] = 0;
+}
+
 /* the main CPU's, at the frame's end with seedump_print (before it clears
 the frame's counts) */
 static void seeflush_print(void)
@@ -21722,6 +21960,9 @@ static void transparent_flush_body(void)
 		/* build 89: a slot whose filling never finished (see transparent_slot) */
 		if (!draw->vertices && !draw->cut_vertices)
 			continue;
+#if defined(PSP_SEEDUMP)
+		seedraw_begin(draw, index);
+#endif
 		/* build 63: "tdump": each see-through draw of the frame a screenshot
 		is asked for, with the state it goes out under */
 		if (tdump < 0)
@@ -21983,6 +22224,7 @@ static void transparent_flush_body(void)
 					draw->cut_count, NULL, draw->cut_vertices);
 		}
 #if defined(PSP_SEEDUMP)
+		seedraw_end();
 		if (draw->level == 1 && !draw->sprites)
 		{
 			seeflush_note(draw, index);
@@ -23316,6 +23558,9 @@ drop a slot without breaking the chains through it, so a dropped slot keeps
 its key with no copies, and the next draw of it rebuilds in place */
 static void level_stream_let_go(struct level_stream *stream)
 {
+#if defined(PSP_SEEDUMP)
+	seelet_note(stream);
+#endif
 	stream_bytes -= stream_size(stream);
 	stream_free(stream->base);
 	stream_free(stream->lightmap);
@@ -23366,6 +23611,9 @@ static void level_streams_trim(void)
 	unsigned long budget = (ARENA_ROOM->bytes ? ARENA_ROOM->bytes - (ARENA_BYTES - LEVEL_STREAM_BUDGET) : LEVEL_STREAM_BUDGET) +
 		(room_open(CARVE_ROOM) ? CARVE_ROOM->bytes : 0);
 
+#if defined(PSP_SEEDUMP)
+	seelet_who = 4;
+#endif
 	while (stream_bytes > budget && level_stream_let_go_oldest())
 		;
 }
@@ -28054,8 +28302,10 @@ static void frame_end_show(void)
 #if defined(PSP_SEEDUMP)
 			seedump_print();
 			seeflush_print();
+			seedraw_print(); /* before seege_print: it reads seege's frame start */
 			seege_print();
 			seecopy_print();
+			seelet_print();
 #endif
 			/* and the model buffers it wanted converted */
 			for (k = 0; k < converts_wanted_count; k++)
