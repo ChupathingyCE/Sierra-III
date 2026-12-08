@@ -25,6 +25,11 @@ game time on every run wherever their heartbeats fall (cover(), below):
   fps          frames a second: the stretch's frames over its seconds
   GE busy      the GE's own time a frame and its share of the clock (keep word
                gebusy; "-" without it)
+  gebusy2      with keep word gebusy2, a table a stretch: the ME's chunks, the
+               GE idle in a list, its busy time while the main CPU waits for
+               the ME or the GE, by the main CPU's phase, and its top 5 kinds,
+               each frame-weighted as the GE busy column (test:
+               tools/test_benchreport_gebusy2.py)
 
 and, over the whole run: draws skipped with the display list full,
 see-through draws dropped with their table full, sounds that failed for
@@ -167,13 +172,20 @@ def log_path(arg):
 def read(path):
     """heartbeats (game time, frame ms, tick ms, fps, seconds, ticks), frame-end GE
     figures (game time of the next heartbeat, frames, GE busy ms a frame, share %,
-    that heartbeat's ticks), and the run's totals.
+    that heartbeat's ticks), the run's totals, and gebusy2's windows (game time
+    of the next heartbeat, frames, the window's GEBUSY2 fields, that heartbeat's
+    ticks).
 
     A heartbeat's ticks are its game time less the heartbeat's before it, and
     its seconds those ticks over its ticks a second. The first one logged has
     no heartbeat before it in the log: it is taken as a second long, and never
-    longer than its own game time."""
+    longer than its own game time.
+
+    gebusy_window (psp_ge.c) logs its gebusy2: and 'gebusy by kind' lines while
+    the frameend: line is being built, so they come just before it: they go
+    with the next frameend:, and through it with that frameend's heartbeat."""
     beats, ge, pending_ge = [], [], []
+    gb, pending_gb, window_gb = [], [], {}
     before = None    # the game time of the heartbeat before, logged or not
     totals = {"build": "?", "skipped": 0, "dropped": 0, "sound failed": None, "heap top KB": 0}
     for line in open(path, errors="replace"):
@@ -191,13 +203,20 @@ def read(path):
                 beats.append((g, frame, tick, fps, ticks / ticks_s, ticks))
                 for frames, busy, share in pending_ge:
                     ge.append((g, frames, busy, share, ticks))
+                for frames, fields in pending_gb:
+                    gb.append((g, frames, fields, ticks))
             before = g
-            pending_ge = []
+            pending_ge, pending_gb = [], []
             totals["heap top KB"] = max(totals["heap top KB"], heap)
             continue
         m = re.match(r"frameend: (\d+) frames;.*?GE busy " + NUMBER + r" ms a frame, " + NUMBER + "% of the clock", line)
         if m:
             pending_ge.append((int(m.group(1)), float(m.group(2)), float(m.group(3))))
+            if window_gb:
+                pending_gb.append((int(m.group(1)), window_gb))
+            window_gb = {}
+            continue
+        if gebusy2_line(line, window_gb):
             continue
         m = re.search(r"draws skipped with the display list full[^0-9]*(\d+)", line) or \
             re.search(r"(\d+) draws? skipped with the (?:display )?list full", line)
@@ -209,7 +228,79 @@ def read(path):
         m = re.search(r"(\d+) failed for room", line)
         if m and line.startswith("sound cache:"):
             totals["sound failed"] = int(m.group(1))
-    return beats, ge, totals
+    return beats, ge, totals, gb
+
+
+# gebusy2's lines (psp_ge.c gebusy_window, Sierra-III 9b73a794 :4519-4549), ms
+# a frame unless named: their fields, as gebusy2_line() keys them.
+GB_CHUNKS = re.compile(r"gebusy2: the ME's chunks " + NUMBER + r" a frame, of " + NUMBER + r"; the GE idle in a list " + NUMBER +
+                       r" ms a frame; busy while the main CPU waited for the ME " + NUMBER + r", for the GE " + NUMBER + r" ms a frame")
+GB_PHASE = re.compile(r"gebusy2: the GE's busy time by the main CPU's phase, ms a frame: other " + NUMBER + r", tick " + NUMBER +
+                      r", drawing " + NUMBER + r", frame end " + NUMBER + r", before the ring " + NUMBER)
+GB_KINDS = (("gebusy2: the GE's busy time during the tick by kind, ms a frame:", "tick kind"),
+            ("gebusy by kind, ms a frame:", "kind"))
+GB_PAIR = re.compile(r"\s*(.+?) " + NUMBER + r";")
+GB_ROWS = (("ME chunks a frame", "me chunks"), ("chunks a frame, all", "chunks"), ("GE idle in a list", "idle"),
+           ("GE busy, main CPU waiting for the ME", "waited me"), ("GE busy, main CPU waiting for the GE", "waited ge"),
+           ("GE busy by phase: other", "phase other"), ("GE busy by phase: tick", "phase tick"),
+           ("GE busy by phase: drawing", "phase drawing"), ("GE busy by phase: frame end", "phase frame end"),
+           ("GE busy by phase: before the ring", "phase before the ring"))
+
+
+def gebusy2_line(line, fields):
+    """Puts a gebusy2: or 'gebusy by kind' line's figures in fields (a window's
+    dict: GB_ROWS' keys, and 'kind <name>' / 'tick kind <name>'); False when
+    the line is neither."""
+    m = GB_CHUNKS.match(line)
+    if m:
+        for key, k in zip(("me chunks", "chunks", "idle", "waited me", "waited ge"), range(1, 6)):
+            fields[key] = float(m.group(k))
+        return True
+    m = GB_PHASE.match(line)
+    if m:
+        for key, k in zip(("other", "tick", "drawing", "frame end", "before the ring"), range(1, 6)):
+            fields["phase " + key] = float(m.group(k))
+        return True
+    for head, prefix in GB_KINDS:
+        if line.startswith(head):
+            for name, value in GB_PAIR.findall(line[len(head):]):
+                fields["%s %s" % (prefix, name)] = float(value)
+            return True
+    return False
+
+
+def gebusy2_cell(rows, key):
+    """a gebusy2 field over a stretch's windows, frame-weighted as the GE busy
+    column; windows without the field (none of the kind that window) count 0
+    for a kind and are left out otherwise"""
+    kind = key.startswith("kind ") or key.startswith("tick kind ")
+    have = [g for g in rows if kind or key in g[2]]
+    return weighted(have, lambda g: g[2].get(key, 0.0), lambda g: g[1] * g[4])
+
+
+def gebusy2_tables(runs, names, stretches, reaches, label, top=5):
+    """per stretch, gebusy2's figures side by side (rows) for each run; printed
+    only when a run logged gebusy2 lines"""
+    if not any(r[3] for r in runs):
+        return
+    head = "| Figure, ms a frame | " + " | ".join(names) + " |"
+    rule = "|---|" + "---:|" * len(names)
+    for name, lo, hi in stretches:
+        covered = [cover(r[3], lo, hi, reaches[name][0]) for r in runs]
+        print("**gebusy2: %s, frame-weighted**\n\n%s\n%s" % (label(name, lo, hi), head, rule))
+        cells = []
+        for r in runs:
+            rows = cover(r[1], lo, hi, reaches[name][0])
+            busy = weighted(rows, lambda g: g[2], lambda g: g[1] * g[5])
+            cells.append(fmt(busy, 2))
+        print("| GE busy | %s |" % " | ".join(cells))
+        for title, key in GB_ROWS:
+            print("| %s | %s |" % (title, " | ".join(fmt(gebusy2_cell(rows, key), 2) for rows in covered)))
+        keys = {key for rows in covered for g in rows for key in g[2] if key.startswith("kind ")}
+        kinds = {key: sum(gebusy2_cell(rows, key) or 0.0 for rows in covered) for key in keys}
+        for key in sorted(kinds, key=lambda k: -kinds[k])[:top]:
+            print("| GE busy by kind: %s | %s |" % (key[len("kind "):], " | ".join(fmt(gebusy2_cell(rows, key), 2) for rows in covered)))
+        print()
 
 
 def reach(runs, lo, hi):
@@ -344,6 +435,7 @@ def main():
             cells.append("-" if busy is None else "%.0f (%.0f%%)" % (busy, share))
         print("| %s | %s |" % (label(name, lo, hi), " | ".join(cells)))
     print()
+    gebusy2_tables(runs, names, stretches, reaches, label)
     print("**Over the whole run**\n\n| | " + " | ".join(names) + " |\n" + "|---|" + "---:|" * len(names))
     for label, key in (("Game time reached", None), ("Draws skipped, display list full", "skipped"),
                        ("See-through draws dropped, table full", "dropped"), ("Sounds failed for room", "sound failed"),
