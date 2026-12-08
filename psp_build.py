@@ -858,9 +858,20 @@ def lto_link_flags():
 # become --param max-inline-insns-auto=N and --param inline-unit-growth=M at
 # the link's own compile only (each unset: GCC's default stands). The
 # compiler's values at the link's flags are printed first, so each build
-# shows the defaults it was capped from. Off, nothing changes
+# shows the defaults it was capped from. Off, nothing changes.
+# Both are Optimization params (GCC 10+): each function keeps the values its
+# unit was compiled with and the LTO link reads them from there, so a value
+# given at the link alone changes nothing (upinline-on0..on3 4a5ec260: .text
+# equal to off). The LTO units' compiles get them too (compile_one)
 INLINECAP = os.environ.get("PSP_INLINECAP", "") == "1"
 INLINE_PARAMS = (("PSP_INLINE_AUTO", "max-inline-insns-auto"), ("PSP_INLINE_GROWTH", "inline-unit-growth"))
+INLINECAP_PARAMS = []
+for _env, _p in INLINE_PARAMS if INLINECAP else ():
+    _v = os.environ.get(_env, "")
+    if _v:
+        if not _v.isdigit():
+            sys.exit("psp_build: %s=%s is not a whole number" % (_env, _v))
+        INLINECAP_PARAMS += ["--param", "%s=%s" % (_p, _v)]
 
 def inline_cap_flags(flags):
     if not INLINECAP:
@@ -869,15 +880,8 @@ def inline_cap_flags(flags):
     for line in r.stdout.splitlines():
         if any(re.match(r"-?-?(param=)?%s(=|\s)" % p, line.strip()) for _, p in INLINE_PARAMS):
             print("inlinecap default: " + " ".join(line.split()))
-    out = []
-    for env, p in INLINE_PARAMS:
-        v = os.environ.get(env, "")
-        if v:
-            if not v.isdigit():
-                sys.exit("psp_build: %s=%s is not a whole number" % (env, v))
-            out += ["--param", "%s=%s" % (p, v)]
-    print("inlinecap: " + (" ".join(out) or "no values set, GCC's defaults"))
-    return out
+    print("inlinecap: " + (" ".join(INLINECAP_PARAMS) or "no values set, GCC's defaults") + " (the LTO units' compiles and the link)")
+    return list(INLINECAP_PARAMS)
 
 def lto_asm_context(stderr):
     """the lines around each assembler error in the link's own assembly, and
@@ -955,7 +959,7 @@ def compile_one(item):
         # every LTO unit's COMMON comes out of the link as one block in its
         # own object (145 KB), which no placement can split; a unit outside
         # LTO that defines the same name tentatively still joins this one
-        extra = extra + ["-flto", "-ffat-lto-objects", "-fno-common"]
+        extra = extra + ["-flto", "-ffat-lto-objects", "-fno-common"] + INLINECAP_PARAMS
     os.makedirs(os.path.dirname(obj), exist_ok=True)
     defines = ["-Dmain=halo_main"] if src.endswith("shell/shell_xbox.c") else []
     if src.endswith("psp_bakecheck.c"):
