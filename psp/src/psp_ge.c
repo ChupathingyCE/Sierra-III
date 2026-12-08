@@ -24243,7 +24243,9 @@ d1-rd-see's drawbox_see_fill) into the display list, base[i] vertex i and
 origin LEVEL's held one, so the memo, the corners and mode 0's float output
 read material + index as they read a copy. "drawboxcmp": the decoded
 vertices against the old copy's (positions in the world). One line a
-300-frame window */
+report window, printed by the main CPU's report with drawbox see's lines:
+the draw runs on the ME under mexec, where ge_log keeps only the format
+(c20-on in d1rdshadow2-emu 48132656895) */
 static unsigned long drawbox_shadow_calls, drawbox_shadow_found, drawbox_shadow_missed, drawbox_shadow_past,
 	drawbox_shadow_no_room, drawbox_shadow_baked, drawbox_shadow_compact, drawbox_shadow_unheld,
 	drawbox_shadow_corners, drawbox_shadow_nocopy;
@@ -24252,7 +24254,7 @@ static unsigned int drawbox_shadow_window;
 
 static void drawbox_shadow_line(void)
 {
-	if (ge_hot.stream_frame - drawbox_shadow_window < 300)
+	if (!drawbox_shadow_calls)
 		return;
 	platform_log("drawbox shadow: frames %u-%u: %lu calls, %lu found on LEVEL, %lu not found, %lu past the pool, "
 		"%lu no room, %lu baked; mode 1 %lu compact, %lu unheld; cmp %lu vertices, %lu no copy, worst position %.6f uv %.6f",
@@ -24309,7 +24311,6 @@ static struct level_stream *drawbox_shadow_stream(const void *vertices, const un
 	unsigned int lowest, highest;
 	int pooled;
 
-	drawbox_shadow_line();
 	drawbox_shadow_calls++;
 	if (!material)
 	{
@@ -29404,6 +29405,7 @@ static void frame_end_show(void)
 					platform_log("drawbox see: %lu see-through level draws drawn from LEVEL's pool, %lu in floats (held origin not ge_eye)",
 						drawbox_flush_compact, drawbox_flush_unheld);
 				drawbox_flush_compact = drawbox_flush_unheld = 0;
+				drawbox_shadow_line(); /* d1-rd-shadow: here, as the draw may be the ME's */
 #endif
 				if (level_pretouches)
 					platform_log("GE: levelpretouch: %lu level copies built as their draws were written down, %lu without room",
