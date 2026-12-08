@@ -12775,8 +12775,15 @@ long psp_stepdump_ended = -1; /* the last tick psp_game_state_hash_tick dumped *
 void psp_stepdump(const char *name)
 {
 	static long first = -2, slot = -1, tick = -1, steps = 0;
-	static const unsigned short named[] = {0x50, 0x54, 0x58, 0x80, 0x84, 0x1d4, 0x1d8, 0x228, 0x248, 0x250, 0x264,
-		0x444, 0x448};
+	static unsigned long last_hash = 0;
+	static const char *last_name = NULL;
+	const char *previous = last_name;
+	/* +0x120 (cached_render_state_index, set by the frame's render) is
+	printed, not hashed, as +0x8 (magic_number, bumped by per-frame
+	queries) is neither: datumticks.py skips +0x8 too, and onetick4-step
+	(47954106947) parted the hash at its first step on it alone */
+	static const unsigned short named[] = {0x50, 0x54, 0x58, 0x80, 0x84, 0x120, 0x1d4, 0x1d8, 0x228, 0x248, 0x250,
+		0x264, 0x444, 0x448};
 	struct object_iterator iterator;
 	struct object_datum *object;
 
@@ -12789,7 +12796,10 @@ void psp_stepdump(const char *name)
 		if (first >= 0)
 			platform_psp_log("stepdump: object slot %ld's datum after every step of ticks %ld-%ld", slot, first, first + 1);
 	}
-	if (first < 0 || slot < 0 || psp_stepdump_ended < 0)
+	if (first < 0 || slot < 0)
+		return;
+	last_name = name;
+	if (psp_stepdump_ended < 0)
 		return;
 	if (psp_stepdump_ended + 1 != tick)
 	{
@@ -12806,7 +12816,7 @@ void psp_stepdump(const char *name)
 		unsigned long const *datum;
 		unsigned long hash = 2166136261UL;
 		long total, w;
-		char text[13 * 9 + 1];
+		char text[14 * 9 + 1];
 		int at = 0, k;
 
 		if ((iterator.index & 0xFFFF) != slot)
@@ -12815,11 +12825,15 @@ void psp_stepdump(const char *name)
 		datum = (unsigned long const *)header->datum;
 		total = header->data_size / 4;
 		for (w = 0; w < total && w < 0x700 / 4; w++)
-			hash = (hash ^ datum[w]) * 16777619UL;
+			if (w != 0x8 / 4 && w != 0x120 / 4)
+				hash = (hash ^ datum[w]) * 16777619UL;
 		for (k = 0; k < (int)(sizeof(named) / sizeof(named[0])); k++)
 			at += snprintf(text + at, sizeof(text) - at, " %08lx", named[k] / 4 < total ? datum[named[k] / 4] : 0UL);
-		platform_psp_log("stepdump: object %08lx tick %ld step %ld %.60s: hash %08lx words%s", (unsigned long)iterator.index,
-			tick, steps, name ? name : "?", hash, text);
+		/* the dump runs as step "name" starts, so it shows the datum after
+		the step before (named "after"); "chg": that step changed the hash */
+		platform_psp_log("stepdump: object %08lx tick %ld step %ld after %.60s: hash %08lx%s words%s",
+			(unsigned long)iterator.index, tick, steps, previous ? previous : "?", hash, hash != last_hash ? " chg" : "", text);
+		last_hash = hash;
 		break;
 	}
 }
