@@ -55,7 +55,7 @@ int psp_keep(const char *name);
 void sceKernelDcacheWritebackRange(const void *p, unsigned int size);
 unsigned int sceKernelMaxFreeMemSize(void);
 int psp_geo_external(unsigned int address);
-void *psp_geo_lock(unsigned int address, unsigned int size);
+int psp_geo_pack_read(unsigned int address, void *to, unsigned int size);
 unsigned int psp_geo_level_stride(void);
 
 struct bitmap_data;
@@ -636,6 +636,7 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 	unsigned int *keys = NULL, cull, front;
 	long key_count = 0, slots = 0, listed = 0;
 	float *scratch = NULL;
+	char *pack_bytes = NULL;
 	unsigned char *bits = NULL;
 	struct drawbox_walk walk;
 	int lit;
@@ -748,12 +749,18 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 	level.allocated = malloc(bytes + 15);
 	level.block = level.allocated ? (char *)(((unsigned int)level.allocated + 15u) & ~15u) : NULL;
 	scratch = most > 0 ? (float *)malloc(most * 2 * DRAWBOX_GE_VERTEX_BYTES) : NULL;
+	/* d1-pool: the pack's bytes come in by a synchronous read into one reusable
+	 * buffer, the largest material's count * (stride + 8); psp_geo_lock, the
+	 * streaming cache, read at most SYNC_FRAME_BUDGET a frame and gave NULL on
+	 * a miss (b30 pooled 16 of 117 at d1bake-emu) */
+	pack_bytes = most > 0 ? (char *)malloc((unsigned int)most * (stride + 8u)) : NULL;
 	if (steps)
-		platform_log("bakesteps: block %u bytes at %08x, scratch %ld vertices at %08x", bytes,
-			(unsigned int)level.block, most, (unsigned int)scratch);
-	if (!level.block || (most > 0 && !scratch))
+		platform_log("bakesteps: block %u bytes at %08x, scratch %ld vertices at %08x, pack bytes %08x", bytes,
+			(unsigned int)level.block, most, (unsigned int)scratch, (unsigned int)pack_bytes);
+	if (!level.block || (most > 0 && (!scratch || !pack_bytes)))
 	{
 		platform_log("drawbox level: bsp %d: no memory for %u bytes", (int)bsp_index, bytes);
+		DRAWBOX_FREE(pack_bytes);
 		DRAWBOX_FREE(scratch);
 		DRAWBOX_FREE(material_of);
 		DRAWBOX_FREE(bits);
@@ -796,8 +803,9 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 		float low[3] = {1e30f, 1e30f, 1e30f}, high[3] = {-1e30f, -1e30f, -1e30f};
 		static float const origin[3] = {0.0f, 0.0f, 0.0f};
 		float *base = scratch, *lightmap_uv = scratch + count * 5;
-		char const *raw;
-		unsigned int uv_at = (stride - 8) / 4;
+		char const *raw = pack_bytes;
+		unsigned int uv_at = (stride - 8) / 4, raw_bytes = (unsigned int)count * (stride + (lit ? 8u : 0u));
+		int got;
 
 		memset(pool, 0, sizeof(*pool));
 		pool->base_at = pool->lightmap_at = DRAWBOX_NONE;
@@ -807,16 +815,13 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 		material_state(bsp, lightmap, material, address && lit, pool);
 		pool->base_slot_at = slot_at(pool->base_key, 0);
 		pool->lightmap_slot_at = slot_at(pool->lightmap_key, DRAWBOX_SLOT_LIGHTMAP);
-		if (!address)
-		{
-			unpacked++;
-			continue;
-		}
 		/* the pack's bytes: the material's rendered vertices (stride each),
 		 * then its lightmap's (8 each), one block, as level_stream_get reads them */
-		raw = (char const *)psp_geo_lock(address, (unsigned int)count * (stride + (lit ? 8u : 0u)));
-		if (!raw)
+		got = address ? psp_geo_pack_read(address, pack_bytes, raw_bytes) : 0;
+		if (!address || got != (int)raw_bytes)
 		{
+			platform_log("drawbox level: bsp %d: material %ld not in the pack, address %08x, read %d of %u",
+				(int)bsp_index, k, address, got, raw_bytes);
 			unpacked++;
 			continue;
 		}
@@ -861,6 +866,7 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 		vertex_bytes += DRAWBOX_ALIGN(count * DRAWBOX_COMPACT_BYTES) * (lit ? 2 : 1);
 		pooled++;
 	}
+	DRAWBOX_FREE(pack_bytes);
 	DRAWBOX_FREE(scratch);
 	if (steps)
 		platform_log("bakesteps: pools done at %u: %ld pooled, %ld wide, %ld unpacked", at, pooled, wide, unpacked);
