@@ -24233,6 +24233,167 @@ static void shadow_memo_verify(const struct shadow_memo *m, const struct ge_vert
 	shadow_memo_checks++;
 }
 
+#if defined(PSP_DRAWBOX)
+/* d1-rd-shadow: the receiving wall from LEVEL, no copy. Its material by
+the vertices (drawbox_level_find); the stencil bake's swap on LEVEL's terms
+(the wall's added vertices pooled after the material's own, same index as
+the copy's: bake_substitute reads only the wall); then the swapped
+triangles' vertices lowest..highest decoded (drawbox_level_decode, through
+d1-rd-see's drawbox_see_fill) into the display list, base[i] vertex i and
+origin LEVEL's held one, so the memo, the corners and mode 0's float output
+read material + index as they read a copy. "drawboxcmp": the decoded
+vertices against the old copy's (positions in the world). One line a
+300-frame window */
+static unsigned long drawbox_shadow_calls, drawbox_shadow_found, drawbox_shadow_missed, drawbox_shadow_past,
+	drawbox_shadow_no_room, drawbox_shadow_baked, drawbox_shadow_compact, drawbox_shadow_unheld,
+	drawbox_shadow_corners, drawbox_shadow_nocopy;
+static float drawbox_shadow_position_worst, drawbox_shadow_uv_worst;
+static unsigned int drawbox_shadow_window;
+
+static void drawbox_shadow_line(void)
+{
+	if (ge_hot.stream_frame - drawbox_shadow_window < 300)
+		return;
+	platform_log("drawbox shadow: frames %u-%u: %lu calls, %lu found on LEVEL, %lu not found, %lu past the pool, "
+		"%lu no room, %lu baked; mode 1 %lu compact, %lu unheld; cmp %lu vertices, %lu no copy, worst position %.6f uv %.6f",
+		drawbox_shadow_window, ge_hot.stream_frame, drawbox_shadow_calls, drawbox_shadow_found, drawbox_shadow_missed,
+		drawbox_shadow_past, drawbox_shadow_no_room, drawbox_shadow_baked, drawbox_shadow_compact, drawbox_shadow_unheld,
+		drawbox_shadow_corners, drawbox_shadow_nocopy, (double)drawbox_shadow_position_worst,
+		(double)drawbox_shadow_uv_worst);
+	drawbox_shadow_calls = drawbox_shadow_found = drawbox_shadow_missed = drawbox_shadow_past = 0;
+	drawbox_shadow_no_room = drawbox_shadow_baked = drawbox_shadow_compact = drawbox_shadow_unheld = 0;
+	drawbox_shadow_corners = drawbox_shadow_nocopy = 0;
+	drawbox_shadow_position_worst = drawbox_shadow_uv_worst = 0.0f;
+	drawbox_shadow_window = ge_hot.stream_frame;
+}
+
+static void drawbox_shadow_compare(const void *vertices, const struct level_stream *copy, unsigned int lowest,
+	unsigned int highest)
+{
+	const struct level_stream *old = level_stream_find(vertices);
+	unsigned int i;
+	int axis;
+
+	if (!old)
+	{
+		drawbox_shadow_nocopy++;
+		return;
+	}
+	for (i = lowest; i <= highest && (int)i < old->count; i++)
+	{
+		const struct ge_vertex *a = &copy->base[i], *b = &old->base[i];
+		float du = fabsf(a->u - b->u), dv = fabsf(a->v - b->v);
+
+		for (axis = 0; axis < 3; axis++)
+		{
+			float d = fabsf((&a->x)[axis] + copy->origin[axis] - ((&b->x)[axis] + old->origin[axis]));
+
+			if (d > drawbox_shadow_position_worst)
+				drawbox_shadow_position_worst = d;
+		}
+		if (du > drawbox_shadow_uv_worst) drawbox_shadow_uv_worst = du;
+		if (dv > drawbox_shadow_uv_worst) drawbox_shadow_uv_worst = dv;
+		drawbox_shadow_corners++;
+	}
+}
+
+static struct level_stream *drawbox_shadow_stream(const void *vertices, const unsigned short **indices,
+	long *triangle_count, int *vertex_count)
+{
+	struct drawbox_material const *material = drawbox_level_find(vertices);
+	struct level_stream swap, *copy;
+	struct ge_vertex *room;
+	const void *pool;
+	const unsigned int *matrix_words;
+	float uv_scale[2];
+	unsigned int lowest, highest;
+	int pooled;
+
+	drawbox_shadow_calls++;
+	drawbox_shadow_line();
+	if (!material)
+	{
+		drawbox_shadow_missed++;
+		return NULL;
+	}
+	drawbox_shadow_found++;
+	pooled = drawbox_level_draw_words(material, &pool, uv_scale, &matrix_words);
+	memset(&swap, 0, sizeof(swap));
+	swap.bake = bake_wall_of((unsigned int)stream_key(vertices));
+	if (swap.bake && swap.bake->original + swap.bake->added == (unsigned int)pooled)
+	{
+		const unsigned short *swapped = bake_substitute(&swap, *indices, triangle_count, 0);
+
+		if (swapped != *indices)
+		{
+			*indices = swapped;
+			*vertex_count = pooled;
+			drawbox_shadow_baked++;
+		}
+	}
+	drawbox_see_range(*indices, *triangle_count, &lowest, &highest);
+	if (highest < lowest)
+		return NULL;
+	copy = (struct level_stream *)list_take((int)(sizeof(struct level_stream) + 15) & ~15);
+	room = copy ? (struct ge_vertex *)list_take((int)((highest - lowest + 1) * sizeof(struct ge_vertex))) : NULL;
+	if (!room)
+	{
+		drawbox_shadow_no_room++;
+		return NULL;
+	}
+	copy = drawbox_see_fill(material, lowest, highest, room, copy, &drawbox_shadow_past);
+	if (drawboxcmp_on < 0)
+		drawboxcmp_on = psp_keep("drawboxcmp") != 0;
+	if (copy && drawboxcmp_on)
+		drawbox_shadow_compare(vertices, copy, lowest, highest);
+	return copy;
+}
+
+/* mode 1 from LEVEL's pool (GE_COMPACT_VTYPE: 16-bit texture, position and
+index), its material's matrix words CALLed as d1-rd-see's flush does. Under
+GU_POSITION the texture matrix takes the pool's s/32768, so it is
+pre-multiplied by the lattice's: p = s/32768 * COMPACT_STEP * 32768 +
+compact_origin - held origin. Only while the held origin is ge_eye (the
+words place from the one, the view from the other); else 0 and the floats */
+static int drawbox_shadow_compact_matrix(const struct level_stream *stream, ScePspFMatrix4 *m, const void **pool,
+	const unsigned int **matrix_words)
+{
+	float lattice[3], held[3], uv_scale[2], *f = (float *)m;
+	int i, c;
+
+	drawbox_level_origin(held);
+	if (held[0] != ge_eye[0] || held[1] != ge_eye[1] || held[2] != ge_eye[2])
+	{
+		drawbox_shadow_unheld++;
+		return 0;
+	}
+	if (drawbox_level_draw_words((struct drawbox_material const *)stream->source, pool, uv_scale, matrix_words) <= 0 ||
+		!drawbox_level_compact_origin((struct drawbox_material const *)stream->source, lattice))
+		return 0;
+	for (c = 0; c < 4; c++)
+		for (i = 0; i < 3; i++)
+		{
+			f[12 + c] += f[4 * i + c] * (lattice[i] - held[i]);
+			f[4 * i + c] *= COMPACT_STEP * 32768.0f;
+		}
+	drawbox_shadow_compact++;
+	return 1;
+}
+
+/* the draw: what gum holds dirty sent first (the texture matrix), BASE and
+CALL as the bone sub-lists are called, then the copy's model marked dirty
+again, as the GE's model is now the material's */
+static void drawbox_shadow_compact_draw(const void *pool, const unsigned int *matrix_words, int count,
+	const unsigned short *indices, const float *origin)
+{
+	sceGumUpdateMatrix();
+	sceGuSendCommandi(0x10, ((unsigned int)matrix_words >> 8) & 0xF0000);
+	sceGuSendCommandi(0x0A, (unsigned int)matrix_words & 0xFFFFFF);
+	gu_draw(GU_TRIANGLES, GU_TEXTURE_16BIT | GU_VERTEX_16BIT | GU_INDEX_16BIT | GU_TRANSFORM_3D, count, indices, pool);
+	level_model(origin);
+}
+#endif
+
 static void psp_ge_shadow_draw_body(const void *vertices, int vertex_count, const unsigned short *indices, long triangle_count)
 {
 	struct shadow_memo memo[SHADOW_MEMO];
@@ -24248,7 +24409,11 @@ static void psp_ge_shadow_draw_body(const void *vertices, int vertex_count, cons
 	if (!shadow.open || !frame_open || triangle_count <= 0 || !vertices || !indices || list_full())
 		return;
 	/* the level's own copy, made when the level was drawn this frame */
+#if defined(PSP_DRAWBOX)
+	stream = drawbox_shadow_stream(vertices, &indices, &triangle_count, &vertex_count);
+#else
 	stream = level_stream_find(vertices);
+#endif
 	if (!stream)
 		return;
 	/* the shadow's frame from the copy's origin, as its positions are
@@ -24459,6 +24624,11 @@ static void psp_ge_shadow_draw_body(const void *vertices, int vertex_count, cons
 			ScePspFMatrix4 m;
 			float k = 0.5f * shadow.inverse_radius;
 			long t, n = 0;
+#if defined(PSP_DRAWBOX)
+			const void *pool = NULL;
+			const unsigned int *matrix_words = NULL;
+			int compact;
+#endif
 
 			for (t = 0; t < triangle_count && n < kept_count; t++)
 			{
@@ -24483,11 +24653,19 @@ static void psp_ge_shadow_draw_body(const void *vertices, int vertex_count, cons
 			m.w.y = 0.5f - k * (shadow.left[0] * shadow.position[0] + shadow.left[1] * shadow.position[1] + shadow.left[2] * shadow.position[2]);
 			m.w.z = 1.0f;
 			m.w.w = 1.0f;
+#if defined(PSP_DRAWBOX)
+			compact = drawbox_shadow_compact_matrix(stream, &m, &pool, &matrix_words);
+#endif
 			sceGumMatrixMode(GU_TEXTURE);
 			sceGumLoadMatrix(&m);
 			sceGumMatrixMode(GU_MODEL);
 			sceGuTexMapMode(GU_TEXTURE_MATRIX, GU_POSITION, 0);
 			sceGuColor(0xFF000000 | shadow.darkness);
+#if defined(PSP_DRAWBOX)
+			if (compact)
+				drawbox_shadow_compact_draw(pool, matrix_words, (int)n * 3, copy, stream->origin);
+			else
+#endif
 			sceGumDrawArray(GU_TRIANGLES, GU_TEXTURE_32BITF | GU_VERTEX_32BITF | GU_INDEX_16BIT | GU_TRANSFORM_3D,
 				(int)n * 3, copy, stream->base);
 			sceGuTexMapMode(GU_TEXTURE_COORDS, 0, 0);

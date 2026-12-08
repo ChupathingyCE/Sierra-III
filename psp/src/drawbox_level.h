@@ -58,5 +58,8 @@ unsigned long drawbox_level_hop_count(void);
  * (stream->normals, psp_ge.c's level_stream_get); 0 when the material isn't
  * pooled or the index is past its pool */
 unsigned int drawbox_level_normal(struct drawbox_material const *material, int index);
+/* d1-rd-shadow: a pooled material's lattice origin, in the world (its pool's
+ * vertex word s is at origin + s / 256 in the world); 0 when not pooled */
+int drawbox_level_compact_origin(struct drawbox_material const *material, float origin[3]);
 
 #endif

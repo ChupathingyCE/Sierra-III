@@ -45,6 +45,8 @@ void drawbox_level_origin(float origin[3]) { origin[0] = origin[1] = origin[2] =
 void drawbox_level_origin_hop(const float held_at[3]) { (void)held_at; }
 unsigned long drawbox_level_hop_count(void) { return 0; }
 unsigned int drawbox_level_normal(struct drawbox_material const *material, int index) { (void)material; (void)index; return 0; }
+int drawbox_level_compact_origin(struct drawbox_material const *material, float origin[3])
+{ (void)material; (void)origin; return 0; }
 #else
 
 #include "cseries.h"
@@ -1220,6 +1222,19 @@ unsigned int drawbox_level_normal(struct drawbox_material const *material, int i
 	if (!material || material->normals_at == DRAWBOX_NONE || index < 0 || index >= material->count)
 		return 0;
 	return ((unsigned int const *)(level.block + material->normals_at))[index];
+}
+
+/* d1-rd-shadow: a pooled material's lattice origin (compact_origin, in the
+ * world): its pool's position s/32768 is compact_origin + s * COMPACT_STEP,
+ * minus LEVEL's held origin after its matrix words. 0 when not pooled */
+int drawbox_level_compact_origin(struct drawbox_material const *material, float origin[3])
+{
+	if (!material || material->base_at == DRAWBOX_NONE)
+		return 0;
+	origin[0] = material->compact_origin[0];
+	origin[1] = material->compact_origin[1];
+	origin[2] = material->compact_origin[2];
+	return 1;
 }
 
 #endif /* PSP_DRAWBOX_EMPTY */
