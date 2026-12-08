@@ -258,6 +258,8 @@ static unsigned int ge_float(float value)
 /* the material matrix table from the held origin: per material, compact_begin's
  * matrix (scale COMPACT_SCALE, translation its lattice origin) less the origin,
  * in sceGuSetMatrix's GU_MODEL order (x, y, z, w columns, 3 rows) */
+static float drawbox_level_held[3]; /* psp_ge.c's held origin (drawbox_level_origin_hop, below) */
+
 void drawbox_level_matrices(float const origin[3])
 {
 	long k;
@@ -1136,12 +1138,9 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 		platform_log("bakesteps: chunks filled, %u indices", walk.indices);
 	DRAWBOX_FREE(material_of);
 	DRAWBOX_FREE(bits);
-	{
-		static float const zero[3] = {0.0f, 0.0f, 0.0f};
-
-		/* origin 0 until d1-origin holds one and calls this on a hop */
-		drawbox_level_matrices(zero);
-	}
+	/* from the origin psp_ge.c holds now (0 before its first hop); each hop
+	 * after rewrites the table (drawbox_level_origin_hop) */
+	drawbox_level_matrices(drawbox_level_held);
 	/* the lists after the matrices and slots they CALL. Cull as the old
 	 * level draw's (psp_ge.c's level_cull: "nocull" off, "cullflip" the
 	 * other face, else LEVEL_FRONT, GU_CW) */
@@ -1191,12 +1190,21 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
  * psp_ge.c's hop block calls it under PSP_DRAWBOX */
 static unsigned long drawbox_level_hops;
 
+/* the origin psp_ge.c last held (origin_held_at), for a bake after the hop */
+static float drawbox_level_held[3];
+
+/* d1-pass step 4a: on a hop the GE's eye moves to the new held origin
+ * (psp_ge.c's ge_eye), so the material matrix table (each material's lattice
+ * origin less the held one) is rewritten from it; kept for the next bake,
+ * which may come with no hop (a BSP switch near where the eye was) */
 void drawbox_level_origin_hop(const float held_at[3])
 {
-	/* TODO(d1-pass): rewrite the material matrix table (d1-bake's) relative
-	 * to held_at once d1-pass draws the level from it; until then this only
-	 * counts (task d1-origin) */
-	(void)held_at;
+	drawbox_level_held[0] = held_at[0];
+	drawbox_level_held[1] = held_at[1];
+	drawbox_level_held[2] = held_at[2];
+#ifndef PSP_DRAWBOX_EMPTY
+	drawbox_level_matrices(held_at);
+#endif
 	drawbox_level_hops++;
 }
 
