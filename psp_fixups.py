@@ -35235,7 +35235,22 @@ a piece is copied into the block and before the sound is called loaded */
 int psp_sound_cache_alive(void *datum, short identifier, void *sound, unsigned long address)
 {
 	struct xbox_cache_sound_datum *cache_sound = datum;
+	static int stamped = 0;
 
+	/* up-b3 round 4 (upb3-d4), "sndstamp": the game's sound records as this
+	build lays them out, against the mixer's reads of them */
+	if (!stamped)
+	{
+		extern int psp_keep(const char *word);
+		extern void platform_log(const char *format, ...);
+
+		stamped = 1;
+		if (psp_keep("sndstamp"))
+			platform_log("sndstamp: alive: sizeof cache_sound_datum %lu (identifier at %lu, sound at %lu), sizeof sound_permutation %lu (cache_base_address at %lu); datum %p id %d sound %p",
+				(unsigned long)sizeof(struct xbox_cache_sound_datum), (unsigned long)offsetof(struct xbox_cache_sound_datum, identifier),
+				(unsigned long)offsetof(struct xbox_cache_sound_datum, sound), (unsigned long)sizeof(struct sound_permutation),
+				(unsigned long)offsetof(struct sound_permutation, cache_base_address), datum, (int)identifier, sound);
+	}
 	return cache_sound->identifier == identifier && cache_sound->sound == sound &&
 		(unsigned long)((struct sound_permutation *)sound)->cache_base_address == address;
 }

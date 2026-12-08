@@ -1905,6 +1905,18 @@ unsigned long psp_sound_cache_bytes(void);
 int psp_me_start(void);
 int psp_keep(const char *word);
 
+/* up-b3 round 4 (upb3-d4): "sndstamp" logs the sound path's first steps
+(audio_start, the first mixes, streams and uploads) to find the audio
+thread's bad read at bring-up; a debug word, off it costs one load a call */
+static int sndstamp_word = -1;
+
+static int sndstamp_on(void)
+{
+	if (sndstamp_word < 0)
+		sndstamp_word = psp_keep("sndstamp") != 0;
+	return sndstamp_word;
+}
+
 struct upload
 {
 	unsigned char *dest;   /* the sound's block in the cache */
@@ -2452,6 +2464,14 @@ void psp_sound_upload_begin(long tag_index, long file_offset, long size, void *d
 			up_full++;
 		*loaded = READ_FAILED;
 		return;
+	}
+	if (sndstamp_on())
+	{
+		static int stamped = 0;
+
+		if (stamped < 4)
+			platform_log("sndstamp: upload %d: tag %ld at %ld, %ld bytes to %p, loaded %p, datum %p, id %d, sound %p, block %ld; %lu queued",
+				stamped++, tag_index, file_offset, size, dest, (void *)loaded, datum, (int)identifier, sound, block_index, (unsigned long)upload_count);
 	}
 	u = &uploads[(upload_head + upload_count++) % UPLOADS_MAX];
 	memset(u, 0, sizeof(*u));
@@ -3557,6 +3577,17 @@ static int mix(short *output, short *full, short *out44, unsigned long frames)
 #endif
 
 	blocks_begun++;
+	if (sndstamp_on() && blocks_begun <= 3)
+	{
+		struct psp_stream *head = streams;
+
+		platform_log("sndstamp: mix %lu: frames %lu, on_me %d, full %d, streams %p",
+			(unsigned long)blocks_begun, frames, on_me, full_on, (void *)head);
+		if ((unsigned long)head >= 0x08800000u && (unsigned long)head < 0x0a000000u)
+			platform_log("sndstamp: mix %lu: head adpcm %d, %lu ch, %lu Hz, packets %lu at %lu, vtbl %p",
+				(unsigned long)blocks_begun, (int)head->adpcm, head->channels, (unsigned long)head->sample_rate,
+				head->packet_count, head->packet_head, (void *)head->object.lpVtbl);
+	}
 	if (mixlock_old)
 	{
 		pthread_mutex_lock(&mixer_lock);
@@ -3803,6 +3834,7 @@ static int mix(short *output, short *full, short *out44, unsigned long frames)
 
 static short output_buffers[2][MIX_FRAMES * OUTPUT_CHANNELS] __attribute__((aligned(64)));
 static int audio_started = 0;
+static unsigned long stream_record_packets(void);
 
 static int audio_thread(SceSize arguments, void *argument)
 {
@@ -3995,6 +4027,22 @@ static void audio_start(void)
 	if (audio_started)
 		return;
 	audio_started = 1;
+	if (sndstamp_on())
+		platform_log("sndstamp: audio_start: streams %p, sizeof psp_stream %lu, stream record %lu + game %lu bytes",
+			(void *)streams, (unsigned long)sizeof(struct psp_stream),
+			(unsigned long)stream_bytes(stream_record_packets()), (unsigned long)game_bytes(stream_record_packets()));
+	{
+		extern int psp_keep(const char *word);
+
+		/* up-b3 round 4 (upb3-d4): "noaudio": no mixer, no audio thread; the
+		game's streams queue and are never played (a debug word: does the
+		bring-up fault need the audio thread?) */
+		if (psp_keep("noaudio"))
+		{
+			platform_log("audio: noaudio: no mixer and no audio thread (a debug word)");
+			return;
+		}
+	}
 	master_volume = (float)config_real("audio.volume");
 	/* its table is written back before the Media Engine can decode */
 	ima_fast_build();
@@ -4639,6 +4687,20 @@ HRESULT WINAPI IDirectSound_CreateSoundStream(LPDIRECTSOUND sound, LPCDSSTREAMDE
 
 	(void)sound;
 	(void)outer;
+	if (sndstamp_on())
+	{
+		static int stamped = 0;
+
+		if (stamped < 8)
+		{
+			const WAVEFORMATEX *format = description ? description->lpwfxFormat : NULL;
+
+			platform_log("sndstamp: stream %d: desc %p, format %p tag %d, %d ch, %lu Hz, %d bits; %lu packets, record %p",
+				stamped++, (const void *)description, (const void *)format, format ? (int)format->wFormatTag : -1,
+				format ? (int)format->nChannels : -1, format ? (unsigned long)format->nSamplesPerSec : 0ul,
+				format ? (int)format->wBitsPerSample : -1, packets, (void *)stream);
+		}
+	}
 	if (!stream)
 		return E_OUTOFMEMORY;
 	stream_start(stream, description, packets);
