@@ -522,7 +522,8 @@ void drawbox_level_free(void)
  * sceGuCallList without its stall update). A chunk with no list (its material
  * has no pool) is drawn by the old path's floats; fog-plane and see-through
  * chunks go to the transparent queue (a later step). Step 2: the bind slots a
- * chunk CALLs are brought up to date before its CALL (slot_refresh), and
+ * chunk CALLs are brought up to date before its CALL (slot_refresh; since
+ * fault 1, as the pass is written down: drawbox_level_pass_prepare), and
  * step 2b its lightmap pass switched to match its lightmap slot
  * (lightmap_switch_set); step 2c the fog slot to the frame's fog colour
  * before the CALLs and the switches the lists leave off sent back to
@@ -531,6 +532,9 @@ void drawbox_level_free(void)
  * frame's per-frame passes; a
  * cluster index outside LEVEL's table is skipped and counted */
 static struct { unsigned long frames, clusters, calls, skipped, binds, unbound, switches; } pass_counts;
+/* drawbox_level_pass_prepare's calls: a slot's once-a-pass stamp (its key
+ * record's word 3) */
+static unsigned long prepares;
 
 /* a bind slot (its offset into the block) brought up to date, once a frame:
  * its texture asked for (psp_tex_slot_words: brought in, counted used this
@@ -553,9 +557,9 @@ static void slot_refresh(unsigned int slot_offset)
 		return;
 	k = (long)((slot_offset - (unsigned int)((char *)level.slots - level.block)) / (DRAWBOX_SLOT_WORDS * 4));
 	keys = level.slot_keys + DRAWBOX_SLOT_KEY_WORDS * k;
-	if (keys[3] == (unsigned int)pass_counts.frames)
+	if (keys[3] == (unsigned int)prepares)
 		return;
-	keys[3] = (unsigned int)pass_counts.frames;
+	keys[3] = (unsigned int)prepares;
 	base = keys[1] != DRAWBOX_SLOT_LIGHTMAP;
 	psp_tex_slot_words(keys[0], NULL, &address, &has_alpha);
 	if (!address)
@@ -686,6 +690,53 @@ static void pass_model_restore(void)
 		sceGuSetMatrix(GU_MODEL, gum_stack_depth[GU_MODEL]);
 }
 
+/* d1-pass fault 1 (foreman 2026-12-07 23:39): the bind slots and lightmap
+ * switches the pass will CALL brought up to date as the pass is written down,
+ * on the main CPU (psp_ge_level_pass, before its record), the same chunks the
+ * pass walks: psp_tex_slot_words is the main CPU's alone (it may read the
+ * Memory Stick) and refuses ME work, so the replay (on the ME under gedefer)
+ * only sends BASE and CALL. The words still name the same textures when the
+ * replay's list is drawn: a texture asked here is marked used this frame
+ * (psp_tex.c frame_set_mark), no load this frame evicts a marked texture
+ * (protected_at; geshow2's busy GE keeps last frame's too), a resident texture
+ * never moves, and the mark ages only at psp_tex_frame_end, after the replay
+ * is collected. A slot found unbound here may bind in a later window's
+ * prepare of the same frame (a load the budget let in), never the reverse */
+void drawbox_level_pass_prepare(short const *clusters, long cluster_count)
+{
+	long i;
+
+	if (!level.chunks || !clusters)
+		return;
+	prepares++;
+	for (i = 0; i < cluster_count; i++)
+	{
+		struct drawbox_cluster const *cluster;
+		struct drawbox_chunk const *chunk, *end;
+		struct drawbox_material const *material;
+
+		if (clusters[i] < 0 || clusters[i] >= level.cluster_count)
+			continue;
+		cluster = &level.clusters[clusters[i]];
+		chunk = level.chunks + cluster->first_chunk;
+		end = chunk + cluster->chunk_count;
+		for (; chunk < end; chunk++)
+		{
+			if (chunk->pass != DRAWBOX_PASS_OPAQUE || chunk->list_at == DRAWBOX_NONE || chunk->list_words == 0)
+				continue;
+			material = &level.materials[chunk->material];
+			if (!material->drawn)
+				continue;
+			slot_refresh(material->base_slot_at);
+			if (material->lightmap_at != DRAWBOX_NONE)
+			{
+				slot_refresh(material->lightmap_slot_at);
+				lightmap_switch_set(chunk, material->lightmap_slot_at);
+			}
+		}
+	}
+}
+
 void drawbox_level_pass(short const *clusters, long cluster_count)
 {
 	long i;
@@ -722,13 +773,7 @@ void drawbox_level_pass(short const *clusters, long cluster_count)
 			 * chunks unlisted) is left to it whole, never drawn twice */
 			if (!material->drawn)
 				continue;
-			slot_refresh(material->base_slot_at);
-			if (material->lightmap_at != DRAWBOX_NONE)
-			{
-				slot_refresh(material->lightmap_slot_at);
-				lightmap_switch_set(chunk, material->lightmap_slot_at);
-			}
-			at = (unsigned int)(level.block + chunk->list_at);
+			at =(unsigned int)(level.block + chunk->list_at);
 			sceGuSendCommandi(GE_BASE, (int)((at >> 8) & 0xf0000u));
 			sceGuSendCommandi(GE_CALL, (int)(at & 0xffffffu));
 			pass_counts.calls++;

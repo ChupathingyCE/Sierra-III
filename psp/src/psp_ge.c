@@ -11877,6 +11877,10 @@ in the frame's order wherever the replay runs, never sent straight into a
 list another replay is writing */
 void psp_ge_level_pass(const short *clusters, long cluster_count)
 {
+	/* fault 1: the slots and switches set here, on the main CPU as the pass
+	is written down (or carried out at once), never in a replay */
+	if (!PSP_ME_WORK() && !defer_replaying)
+		drawbox_level_pass_prepare(clusters, cluster_count);
 	GE_DEFER(defer_level_pass(clusters, cluster_count));
 	GE_BENCH_SKIP();
 	if (!frame_open || !clusters || cluster_count <= 0 || list_full())

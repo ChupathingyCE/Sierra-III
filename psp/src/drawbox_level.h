@@ -39,6 +39,9 @@ unsigned long drawbox_level_hop_count(void);
 /* the level pass (d1-pass; spec section 1, step 2): CALLs the opaque chunks'
  * baked lists of the frame's visible clusters (rendered_clusters' indices) */
 void drawbox_level_pass(short const *clusters, long cluster_count);
+/* the pass's bind slots and lightmap switches brought up to date, on the main
+ * CPU as the pass is written down (psp_ge_level_pass), never in the replay */
+void drawbox_level_pass_prepare(short const *clusters, long cluster_count);
 /* frames, clusters drawn, list CALLs, clusters skipped, slots rewritten bound,
  * slot asks finding the texture not resident, lightmap switches flipped,
  * since the map began */
