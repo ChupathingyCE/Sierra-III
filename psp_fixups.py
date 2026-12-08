@@ -36214,6 +36214,30 @@ static void actor_update_begin(
 			actor_get_timeslice(actor_index);
 		psp_rest = psp_aicad_rest(actor_index);
 		psp_aicad_count(actor_index, psp_rest);
+#ifdef PSP_STEPDUMP
+		{
+			/* m-onetick step 5 (objects.c): mark 1, the rest's inputs, as
+			onetick4-step4 (47961040146) had the grunt rest at tick 79's inline
+			pass (fix) and think whole on the ME's (one) from an equal actor.
+			tag: 1 rest, 2 timeslice, 4 time given this frame, 8 an odd tick
+			for it, 16 identifier seen, 32 aicad on, 64 the slot first;
+			service timer << 8, last highest << 16, current highest << 24
+			(each to 255, the last to 127) */
+			void psp_stepdump_think(int step, long tag);
+			short psp_abs = DATUM_INDEX_TO_ABSOLUTE_INDEX(actor_index);
+			long psp_st = actor->meta.service_timer, psp_lh = ai_globals->last_highest_service_timer,
+				psp_ch = ai_globals->current_highest_service_timer;
+
+			psp_st = psp_st < 0 ? 0 : psp_st > 255 ? 255 : psp_st;
+			psp_lh = psp_lh < 0 ? 0 : psp_lh > 255 ? 255 : psp_lh;
+			psp_ch = psp_ch < 0 ? 0 : psp_ch > 127 ? 127 : psp_ch;
+			psp_stepdump_think(1, (psp_rest ? 1 : 0) | (actor->meta.timeslice ? 2 : 0) |
+				(ai_globals->time_given_this_frame ? 4 : 0) | (((game_time_get() + psp_abs) & 1) ? 8 : 0) |
+				(psp_abs >= 0 && psp_abs < MAXIMUM_ACTORS && psp_aicad_identifier[psp_abs] == actor->identifier ? 16 : 0) |
+				(psp_aicad_active() ? 32 : 0) | (psp_full_slot ? 64 : 0) |
+				(psp_st << 8) | (psp_lh << 16) | (psp_ch << 24));
+		}
+#endif
 		if (psp_rest)
 		{
 			if (!psp_full_slot)
