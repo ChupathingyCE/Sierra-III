@@ -3337,6 +3337,69 @@ static unsigned long near_loop_us = 0, near_loop_batches = 0, near_loop_triangle
 	slot_us = 0, slot_batches = 0;
 static char kind_order[KINDS + 1], kind_peak_order[KINDS + 1];
 static int kind_order_length = 0;
+#if defined(PSP_DRAWBOX)
+/* d1-listcount: the whole list's worst frame by kind, so a packed entry can
+be sized. Per frame and kind, beside kind_frame_bytes (taken) and
+kind_frame_skips (every refusal): the list_take refusals, which have a size
+(sized calls, the bytes they wanted); list_full's refusals have none and are
+the rest of the skips. The window's worst frame by taken + wanted is printed
+once a window ('drawbox listkinds: ...'). Counting only */
+static unsigned int drawbox_kind_sized[KINDS], drawbox_kind_wanted[KINDS];
+static unsigned int drawbox_kinds_worst_bytes[KINDS], drawbox_kinds_worst_skips[KINDS],
+	drawbox_kinds_worst_sized[KINDS], drawbox_kinds_worst_wanted[KINDS];
+static unsigned int drawbox_kinds_worst_frame, drawbox_kinds_worst_total, drawbox_kinds_window;
+static int drawbox_kinds_worst_seen;
+
+static void drawbox_kinds_close(unsigned int taken)
+{
+	unsigned int wanted = 0;
+	int k;
+
+	for (k = 0; k < KINDS; k++)
+		wanted += drawbox_kind_wanted[k];
+	if (!drawbox_kinds_worst_seen || taken + wanted > drawbox_kinds_worst_total)
+	{
+		drawbox_kinds_worst_seen = 1;
+		drawbox_kinds_worst_frame = ge_hot.stream_frame;
+		drawbox_kinds_worst_total = taken + wanted;
+		memcpy(drawbox_kinds_worst_bytes, kind_frame_bytes, sizeof(drawbox_kinds_worst_bytes));
+		memcpy(drawbox_kinds_worst_skips, kind_frame_skips, sizeof(drawbox_kinds_worst_skips));
+		memcpy(drawbox_kinds_worst_sized, drawbox_kind_sized, sizeof(drawbox_kinds_worst_sized));
+		memcpy(drawbox_kinds_worst_wanted, drawbox_kind_wanted, sizeof(drawbox_kinds_worst_wanted));
+	}
+}
+
+/* one line per 460 chars at most (platform_log cuts at 512 with its stamp), each with the frame */
+static void drawbox_listkinds_line(unsigned int last)
+{
+	char line[460];
+	int at, head, k;
+
+	head = at = snprintf(line, sizeof(line), "drawbox listkinds: frames %u-%u: frame %u total %u B;", drawbox_kinds_window,
+		last, drawbox_kinds_worst_frame, drawbox_kinds_worst_total);
+	for (k = 0; k < KINDS; k++)
+	{
+		char entry[160];
+		int length;
+
+		if (!drawbox_kinds_worst_bytes[k] && !drawbox_kinds_worst_skips[k])
+			continue;
+		length = snprintf(entry, sizeof(entry), " %s taken %u B, refused calls %u (sized %u calls, %u B wanted);",
+			kind_names[k], drawbox_kinds_worst_bytes[k], drawbox_kinds_worst_skips[k], drawbox_kinds_worst_sized[k],
+			drawbox_kinds_worst_wanted[k]);
+		if (at > head && at + length >= (int)sizeof(line))
+		{
+			platform_log("%s", line);
+			at = head;
+		}
+		at += snprintf(line + at, sizeof(line) - at, "%s", entry);
+	}
+	platform_log("%s", line);
+	drawbox_kinds_worst_seen = 0;
+	drawbox_kinds_worst_total = drawbox_kinds_worst_frame = 0;
+	drawbox_kinds_window = last;
+}
+#endif
 
 static void gebusy_kind_cut(int kind);
 static int blip_depth_live; /* blipdepth (the motion sensor, below) */
@@ -3389,6 +3452,10 @@ static void ge_kinds_frame_begin(void)
 {
 	memset(kind_frame_bytes, 0, sizeof(kind_frame_bytes));
 	memset(kind_frame_skips, 0, sizeof(kind_frame_skips));
+#if defined(PSP_DRAWBOX)
+	memset(drawbox_kind_sized, 0, sizeof(drawbox_kind_sized));
+	memset(drawbox_kind_wanted, 0, sizeof(drawbox_kind_wanted));
+#endif
 	kind_mark = sceGuCheckList();
 	kind_seen = 0;
 	kind_order_length = 0;
@@ -3462,6 +3529,9 @@ static void ge_kinds_frame_end(void)
 		total += kind_frame_bytes[k];
 	}
 	model_size_floor_update(total);
+#if defined(PSP_DRAWBOX)
+	drawbox_kinds_close(total);
+#endif
 	kind_frames++;
 	if (total >= kind_peak_total)
 	{
@@ -4126,6 +4196,10 @@ static void *list_take(int bytes)
 		if (!list_full_skips++)
 			platform_log("GE: the display list is full (%d more bytes wanted); draws skipped until the frame ends", bytes);
 		kind_frame_skips[ge_kind_now]++;
+#if defined(PSP_DRAWBOX)
+		drawbox_kind_sized[ge_kind_now]++;
+		drawbox_kind_wanted[ge_kind_now] += (unsigned int)bytes;
+#endif
 		return NULL;
 	}
 	if (!show3_room((unsigned int)bytes + 2048 + 128))
@@ -25798,7 +25872,15 @@ taken + refused, printed once a window by drawbox_light_line. Counting only */
 struct drawbox_lightlist_frame
 {
 	unsigned int frame, taken, refused, refusals, used, kind_limit, list_limit, light_reserve;
+	unsigned int copies, vertices, overhead; /* d1-listcount */
 };
+
+/* d1-listcount: a take's cost past its bytes: sceGuGetMemory's jump (8 B), and
+list_take's 128 B more for a cached take of LIST_CACHED_MINIMUM or more */
+static unsigned int drawbox_take_overhead(unsigned int bytes)
+{
+	return 8 + (list_cached > 0 && bytes >= LIST_CACHED_MINIMUM ? 128 : 0);
+}
 static struct drawbox_lightlist_frame drawbox_lightlist_now, drawbox_lightlist_worst;
 static unsigned long drawbox_lightlist_window_refused, drawbox_lightlist_window_refusals;
 
@@ -25822,6 +25904,11 @@ static void drawbox_lightlist_note(unsigned int vertices, int copy_ok, int room_
 		drawbox_lightlist_now.frame = ge_hot.stream_frame;
 	}
 	drawbox_lightlist_now.taken += taken;
+	/* every copy asked, taken or refused (as taken + refused); the overhead of the takes made */
+	drawbox_lightlist_now.copies++;
+	drawbox_lightlist_now.vertices += vertices;
+	drawbox_lightlist_now.overhead += (copy_ok ? drawbox_take_overhead(header) : 0) +
+		(room_ok ? drawbox_take_overhead(room) : 0) + (normals_ok ? drawbox_take_overhead(normals) : 0);
 	if (normals_ok)
 		return;
 	if (!drawbox_lightlist_now.refusals)
@@ -25843,10 +25930,11 @@ static void drawbox_lightlist_line(unsigned int first, unsigned int last)
 
 	drawbox_lightlist_close();
 	platform_log("drawbox lightlist: frames %u-%u: frame %u taken %u B, refused %u B in %u calls, list at first refusal "
-		"%u of kind_limit %u (list_limit %u, LIGHT_RESERVE %s), list size %d; window refused %lu B in %lu calls",
+		"%u of kind_limit %u (list_limit %u, LIGHT_RESERVE %s), list size %d; window refused %lu B in %lu calls; "
+		"copies %u, vertices %u, overhead %u B",
 		first, last, w->frame, w->taken, w->refused, w->refusals, w->used, w->kind_limit, w->list_limit,
 		w->refusals ? (w->light_reserve ? "on" : "off") : "-", list_bytes, drawbox_lightlist_window_refused,
-		drawbox_lightlist_window_refusals);
+		drawbox_lightlist_window_refusals, w->copies, w->vertices, w->overhead);
 	memset(&drawbox_lightlist_worst, 0, sizeof(drawbox_lightlist_worst));
 	drawbox_lightlist_window_refused = drawbox_lightlist_window_refusals = 0;
 }
@@ -29666,6 +29754,7 @@ static void frame_end_show(void)
 				drawbox_flush_compact = drawbox_flush_unheld = 0;
 				drawbox_shadow_line(); /* d1-rd-shadow: here, as the draw may be the ME's */
 				drawbox_light_line(); /* d1-rd-light: likewise */
+				drawbox_listkinds_line(ge_hot.stream_frame); /* d1-listcount */
 #endif
 				if (level_pretouches)
 					platform_log("GE: levelpretouch: %lu level copies built as their draws were written down, %lu without room",
