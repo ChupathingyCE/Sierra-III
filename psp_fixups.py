@@ -1327,10 +1327,19 @@ console's own memory (cseries/xbox_address.h) */
 #define PLATFORM_CONTIGUOUS_MAXIMUM PLATFORM_CONTIGUOUS_SIZE
 #else
 /* the desktop builds' (Linux, macOS, Windows) and the native 64-bit
-Android build's: four times a 128 MB
-development kit's, for their larger texture cache (halo_port_capacity.h);
-port/windows/src/win32_memory_watch.c has the same */
+Android build's: four times a 128 MB development kit's, for their larger
+texture cache (halo_port_capacity.h), and eight times in the 64-bit builds,
+whose window is in their own Xbox address space and backed only where it is
+written (xbox_memory.c): the 64-bit desktop clients and Android's, not the
+dedicated server, iOS and tvOS (their memory limits) or a console port; the
+same test as halo_port_capacity.h's texture cache, and
+port/windows/src/win32_memory_watch.c has the same (tools/test_texture_cache_platforms.py) */
+#if defined(HALO_64BIT) && !defined(HALO_SERVER) && !defined(HALO_CONSOLE) && !defined(HALO_XBOX_CONSOLE) && \\
+	!defined(HALO_CONSOLE_GL_LAYER) && !defined(HALO_IOS) && !defined(HALO_TVOS)
+#define PLATFORM_CONTIGUOUS_SIZE 0x40000000U
+#else
 #define PLATFORM_CONTIGUOUS_SIZE 0x20000000U
+#endif
 #define PLATFORM_CONTIGUOUS_MAXIMUM PLATFORM_CONTIGUOUS_SIZE
 #endif""",
   """#ifdef HALO_PSP
@@ -1377,10 +1386,19 @@ console's own memory (cseries/xbox_address.h) */
 #define PLATFORM_CONTIGUOUS_MAXIMUM PLATFORM_CONTIGUOUS_SIZE
 #else
 /* the desktop builds' (Linux, macOS, Windows) and the native 64-bit
-Android build's: four times a 128 MB
-development kit's, for their larger texture cache (halo_port_capacity.h);
-port/windows/src/win32_memory_watch.c has the same */
+Android build's: four times a 128 MB development kit's, for their larger
+texture cache (halo_port_capacity.h), and eight times in the 64-bit builds,
+whose window is in their own Xbox address space and backed only where it is
+written (xbox_memory.c): the 64-bit desktop clients and Android's, not the
+dedicated server, iOS and tvOS (their memory limits) or a console port; the
+same test as halo_port_capacity.h's texture cache, and
+port/windows/src/win32_memory_watch.c has the same (tools/test_texture_cache_platforms.py) */
+#if defined(HALO_64BIT) && !defined(HALO_SERVER) && !defined(HALO_CONSOLE) && !defined(HALO_XBOX_CONSOLE) && \\
+	!defined(HALO_CONSOLE_GL_LAYER) && !defined(HALO_IOS) && !defined(HALO_TVOS)
+#define PLATFORM_CONTIGUOUS_SIZE 0x40000000U
+#else
 #define PLATFORM_CONTIGUOUS_SIZE 0x20000000U
+#endif
 #define PLATFORM_CONTIGUOUS_MAXIMUM PLATFORM_CONTIGUOUS_SIZE
 #endif
 #endif"""),
@@ -6387,7 +6405,7 @@ boolean game_state_write_to_file(
 		bytes_written == xbox_game_state_globals.buffer_size)
 #endif"""),
 ("""	/* port: read beside the game state, and taken once checked */
-	image = malloc(xbox_game_state_globals.buffer_size);
+	image = game_state_image_buffer(xbox_game_state_globals.buffer_size);
 	if (image &&
 		SetFilePointer(xbox_game_state_globals.handle, 0, NULL, FILE_BEGIN) !=
 			INVALID_SET_FILE_POINTER &&
@@ -6396,15 +6414,16 @@ boolean game_state_write_to_file(
 		bytes_read == xbox_game_state_globals.buffer_size &&
 		game_state_image_accept(image, xbox_game_state_globals.buffer_size))""",
   """#ifdef HALO_PSP
-	/* psp_state_write's pages, read in place (GAME_STATE_IMAGE_NEW) and
-	checked there (psp_fixups.py) */
+	/* psp_state_write's pages, read in place (the image is the game state:
+	FIXES_CHUPA's #image) and checked there (psp_fixups.py) */
 	(void)bytes_read;
-	image = GAME_STATE_IMAGE_NEW(xbox_game_state_globals.buffer, xbox_game_state_globals.buffer_size);
-	if (psp_state_read(xbox_game_state_globals.handle, (byte *)image, xbox_game_state_globals.buffer_size) &&
+	image = game_state_image_buffer(xbox_game_state_globals.buffer_size);
+	if (image &&
+		psp_state_read(xbox_game_state_globals.handle, (byte *)image, xbox_game_state_globals.buffer_size) &&
 		game_state_image_accept(image, xbox_game_state_globals.buffer_size))
 #else
 	/* port: read beside the game state, and taken once checked */
-	image = malloc(xbox_game_state_globals.buffer_size);
+	image = game_state_image_buffer(xbox_game_state_globals.buffer_size);
 	if (image &&
 		SetFilePointer(xbox_game_state_globals.handle, 0, NULL, FILE_BEGIN) !=
 			INVALID_SET_FILE_POINTER &&
@@ -10505,7 +10524,7 @@ FIXES_106["source/hs/hs.c"] = [
 """),
 # ChupathingyCE only: its script data check, for a table sized to the map
 ("""	long const syntax_data_size =
-		sizeof(struct data_array)+MAXIMUM_HS_SYNTAX_NODES_PER_SCENARIO*sizeof(struct hs_syntax_node);
+		sizeof(struct data_array)+maximum_nodes*sizeof(struct hs_syntax_node);
 """,
   """#ifdef HALO_PSP
 	/* psp_fixups.py (build 106): a table sized to the map (invader-build -Y),
@@ -10514,7 +10533,7 @@ FIXES_106["source/hs/hs.c"] = [
 		scenario->hs_syntax_data.size : -1;
 #else
 	long const syntax_data_size =
-		sizeof(struct data_array)+MAXIMUM_HS_SYNTAX_NODES_PER_SCENARIO*sizeof(struct hs_syntax_node);
+		sizeof(struct data_array)+maximum_nodes*sizeof(struct hs_syntax_node);
 #endif
 """),
 ]
@@ -12466,10 +12485,10 @@ FIXES_112["source/game/game.c#bench"] = [
 #endif
 	effects_update(seconds_per_tick);
 """),
-("""	recorded_animations_update();
+("""	opensauce_units_update();
 	objects_update();
 """,
- """	recorded_animations_update();
+ """	opensauce_units_update();
 #ifdef HALO_PSP
 	if (!(psp_bench_skip & PSP_SKIP_OBJECTS))
 #endif
@@ -12776,64 +12795,25 @@ FIXES_CHUPA = {}
 # they were made: a damaged save is refused, not run). That second game state
 # is 3.3 MB, half the PSP's heap; malloc fails, and the persistent storage
 # read would then delete the save. On the PSP the image is the game state
-# itself: read in place, checked in place, and not copied onto itself
+# itself: read in place, checked in place, and not copied onto itself.
+# v0.9.2c keeps one image block (game_state_image_buffer) and has this very
+# mode behind HALO_CONSOLE_STATE_IN_PLACE (the Vita's), which also covers its
+# new saved-game read (game_state_read_persistent_storage_image): it is
+# turned on here for this file, in place of the old macro pair
 FIXES_CHUPA["source/saved games/game_state_xbox.c#image"] = [
-("""boolean game_state_read_from_file(
-	void)
-{""",
- """#ifdef HALO_PSP
-/* psp_fixups.py (FIXES_CHUPA): no room on the PSP's heap for a second game
-state (3.3 MB), so a saved game is read in place and checked there. One the
-check refuses has already been read over the game state, as every saved
-game was before ChupathingyCE's check */
-#define GAME_STATE_IMAGE_NEW(place, size) ((void)(size), (void *)(place))
-#define GAME_STATE_IMAGE_DELETE(image) ((void)(image))
-#else
-#define GAME_STATE_IMAGE_NEW(place, size) ((void)(place), malloc(size))
-#define GAME_STATE_IMAGE_DELETE(image) free(image)
+("""static void *game_state_image;
+static long game_state_image_size;
+""",
+ """static void *game_state_image;
+static long game_state_image_size;
+
+#if defined(HALO_PSP) && !defined(HALO_CONSOLE_STATE_IN_PLACE)
+/* psp_fixups.py (FIXES_CHUPA #image): no room on the PSP's heap for a second
+game state (3.3 MB), so a saved game is read in place and checked there:
+upstream's own in-place mode, below, on for this file only */
+#define HALO_CONSOLE_STATE_IN_PLACE 1
 #endif
-
-boolean game_state_read_from_file(
-	void)
-{"""),
-("""	free(image);
-#endif
-
-	return result;""",
- """	GAME_STATE_IMAGE_DELETE(image);
-#endif
-
-	return result;"""),
-# the core load (core_load)
-("""	void *image = malloc(buffer_size);
-
-	sprintf(path,""",
- """	void *image = GAME_STATE_IMAGE_NEW(buffer, buffer_size);
-
-	sprintf(path,"""),
-("""	CloseHandle(file);
-	free(image);
-
-	return;""",
- """	CloseHandle(file);
-	GAME_STATE_IMAGE_DELETE(image);
-
-	return;"""),
-# the saved game the main menu resumes
-("""		void *image = malloc(buffer_size);
-
-		if (!image ||""",
- """		void *image = GAME_STATE_IMAGE_NEW(buffer, buffer_size);
-
-		if (!image ||"""),
-("""		(void)buffer;
-		free(image);
-#endif
-		CloseHandle(file);""",
- """		(void)buffer;
-		GAME_STATE_IMAGE_DELETE(image);
-#endif
-		CloseHandle(file);"""),
+"""),
 ]
 # (game_state.c's own copy is skipped upstream since 0.9.1a when the image is
 # the game state: FIXES_CHUPA's #image pair there retired)
@@ -25409,8 +25389,8 @@ FIXES_FRONT = {}
 # the launch menu's last map_name, which would take the game straight into
 # that level, so those lines are skipped; the rest of init.txt runs.
 FIXES_FRONT["source/main/console.c#frontdoor"] = [
-("""			strtok(buffer, "\\r\\n\\t");
-""", """			strtok(buffer, "\\r\\n\\t");
+("""			strtok(buffer, "\\t");
+""", """			strtok(buffer, "\\t");
 #ifdef HALO_PSP
 			/* psp_fixups.py (FIXES_FRONT) */
 			{
@@ -29231,8 +29211,19 @@ FIXES_LOADING["source/main/main.c#loading"] = [
 #endif
 """),
 ("""		/* port: (as main_change_map_name's, #1149) */
-		if (!game_precache_new_map(options.map_name, TRUE) && mcc_main_load_failed(options.map_name))
+		if (mcc_level_name(options.map_name))
+		{
+			if (!game_precache_new_map(options.map_name, TRUE) && mcc_main_load_failed(options.map_name))
+				return;
+		}
+		/* port: (and one whose copy fails: game_precache_new_map_refusable) */
+		else if (!game_precache_new_map_refusable(options.map_name))
+		{
+			main_map_change_failed(options.map_name, NULL);
+			main_globals.want_to_be_at_main_menu = TRUE;
+			main_menu_load();
 			return;
+		}
 		game_dispose_from_old_map();
 		main_new_map(&options);
 """, """#ifdef HALO_PSP
@@ -29244,13 +29235,29 @@ FIXES_LOADING["source/main/main.c#loading"] = [
 		}
 #endif
 		/* port: (as main_change_map_name's, #1149) */
-		if (!game_precache_new_map(options.map_name, TRUE) && mcc_main_load_failed(options.map_name))
+		if (mcc_level_name(options.map_name))
+		{
+			if (!game_precache_new_map(options.map_name, TRUE) && mcc_main_load_failed(options.map_name))
+			{
+#ifdef HALO_PSP
+				extern void psp_loading_end(void);
+
+				psp_loading_end();
+#endif
+				return;
+			}
+		}
+		/* port: (and one whose copy fails: game_precache_new_map_refusable) */
+		else if (!game_precache_new_map_refusable(options.map_name))
 		{
 #ifdef HALO_PSP
 			extern void psp_loading_end(void);
 
 			psp_loading_end();
 #endif
+			main_map_change_failed(options.map_name, NULL);
+			main_globals.want_to_be_at_main_menu = TRUE;
+			main_menu_load();
 			return;
 		}
 		game_dispose_from_old_map();
@@ -30717,15 +30724,13 @@ static game_state_before_load_proc before_load_procs[] =
 {"""),
 ("""	cluster_partitions_port_forget,
 	/* port: (the objects are put back: object_bounds_cache.c) */
-	object_bounds_cache_invalidate,
-};""",
+	object_bounds_cache_invalidate,""",
  """	cluster_partitions_port_forget,
 #ifdef HALO_PSP
 	psp_nms_game_state_loading,
 #endif
 	/* port: (the objects are put back: object_bounds_cache.c) */
-	object_bounds_cache_invalidate,
-};"""),
+	object_bounds_cache_invalidate,"""),
 ("""static game_state_before_save_proc before_save_procs[] =
 {
 	dummy,
@@ -44744,7 +44749,8 @@ FIXES_AIME2A["source/game/game.c#aime2a"] = [
 ]
 FIXES_AIME2A["source/game/game_time.c#aime2a"] = [
 ("""		render_interpolation_frame_begin();
-		game_frame(game_time_get_speed()*time_delta_sec);
+		if (global_structure_bsp_try_and_get())
+			game_frame(game_time_get_speed()*time_delta_sec);
 """,
  """#if defined(HALO_PSP) && !defined(PSP_MULTIPLAYER)
 		{
@@ -44756,7 +44762,8 @@ FIXES_AIME2A["source/game/game_time.c#aime2a"] = [
 		}
 #endif
 		render_interpolation_frame_begin();
-		game_frame(game_time_get_speed()*time_delta_sec);
+		if (global_structure_bsp_try_and_get())
+			game_frame(game_time_get_speed()*time_delta_sec);
 """),
 ]
 # perception's queued answers are the main CPU's (the ME pass queues none):
