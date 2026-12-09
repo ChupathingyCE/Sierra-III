@@ -57781,14 +57781,20 @@ profiler's phase 4, entered at the M edge and left (to the tick, 1) at the
 end edge (psp_platform.c's psp_phase) */
 void psp_phase(int phase);
 static int psp_sm_on = -1;
-#define PSP_ST_KEEP() (psp_st_on < 0 ? (void)(psp_st_on = psp_keep("stagetime") != 0, psp_sm_on = psp_keep("stagem") != 0) : (void)0)
+/* gathersplit (keep word; the lab's task s2-gcount): the gather stage G's
+four parts, summed in collisions.c while psp_gs_in is set (MARK(2) to MARK(3)) */
+extern int psp_gs_in;
+extern unsigned int psp_gs_us[3], psp_gs_calls, psp_gs_kept;
+static int psp_gs_on;
+#define PSP_GS_SET(v) (psp_gs_on > 0 ? (void)(psp_gs_in = (v)) : (void)0)
+#define PSP_ST_KEEP() (psp_st_on < 0 ? (void)(psp_st_on = psp_keep("stagetime") != 0, psp_sm_on = psp_keep("stagem") != 0, psp_gs_on = psp_st_on && psp_keep("gathersplit") != 0) : (void)0)
 #define PSP_SM_PHASE(p) (psp_sm_on > 0 ? psp_phase(p) : (void)0)
 #define PSP_ST_MARK(k) (psp_st_on > 0 ? (void)(psp_st_mark[k] = sceKernelGetSystemTimeLow()) : (void)0)
 #define PSP_ST_BIPED() (psp_st_on > 0 ? (void)psp_st_bipeds++ : (void)0)
 #define PSP_ST_END() (psp_st_on > 0 ? psp_st_end(sceKernelGetSystemTimeLow()) : (void)0)
 static __attribute__((noinline)) void psp_st_end(unsigned int now)
 {
-	unsigned int a[6], k, t;
+	unsigned int a[6], k, t, g;
 
 	for (k = 0; k < 4; k++)
 		psp_st_us[k] += psp_st_mark[k + 1] - psp_st_mark[k];
@@ -57797,6 +57803,7 @@ static __attribute__((noinline)) void psp_st_end(unsigned int now)
 	t = ++psp_st_ticks;
 	if (t < 300)
 		return;
+	g = psp_st_us[2];
 	for (k = 0; k < 6; k++)
 	{
 		a[k] = (psp_st_us[k] + t / 2) / t;
@@ -57807,6 +57814,16 @@ static __attribute__((noinline)) void psp_st_end(unsigned int now)
 		"end %u.%03u, pass %u.%03u; M bipeds %u.%u a tick", t, a[0] / 1000, a[0] % 1000, a[1] / 1000, a[1] % 1000,
 		a[2] / 1000, a[2] % 1000, a[3] / 1000, a[3] % 1000, a[4] / 1000, a[4] % 1000, a[5] / 1000, a[5] % 1000,
 		k / 10, k % 10);
+	if (psp_gs_on > 0)
+	{
+		unsigned int c = (psp_gs_calls * 10 + t / 2) / t, m = (psp_gs_kept * 10 + t / 2) / t;
+		unsigned int l = psp_gs_us[0] / t, o = (psp_gs_us[1] - psp_gs_us[2]) / t, f = psp_gs_us[2] / t, r = (g - psp_gs_us[0] - psp_gs_us[1]) / t;
+
+		platform_psp_log("gathersplit: ticks %u; calls %u.%u a tick, kept %u.%u a tick; ms a tick: level %u.%03u, object loop %u.%03u, "
+			"object features %u.%03u, rest %u.%03u", t, c / 10, c % 10, m / 10, m % 10, l / 1000, l % 1000, o / 1000, o % 1000,
+			f / 1000, f % 1000, r / 1000, r % 1000);
+		psp_gs_us[0] = psp_gs_us[1] = psp_gs_us[2] = psp_gs_calls = psp_gs_kept = 0;
+	}
 	psp_st_ticks = psp_st_bipeds = 0;
 }
 """),
@@ -57820,13 +57837,13 @@ static __attribute__((noinline)) void psp_st_end(unsigned int now)
 """),
 ("""	if (psp_bipedstage2_begin())
 """,
- """	if (PSP_ST_MARK(2), psp_bipedstage2_begin())
+ """	if (PSP_ST_MARK(2), PSP_GS_SET(1), psp_bipedstage2_begin())
 """),
 ("""	psp_sweepme_end(); /* (FIXES_SWEEPME) */
 	for (k = 0; k < psp_bipedstage_count; k++)
 """,
  """	psp_sweepme_end(); /* (FIXES_SWEEPME) */
-	for (PSP_ST_MARK(3), PSP_SM_PHASE(4), k = 0; k < psp_bipedstage_count; k++)
+	for (PSP_ST_MARK(3), PSP_GS_SET(0), PSP_SM_PHASE(4), k = 0; k < psp_bipedstage_count; k++)
 """),
 ("""			psp_object_count(header->type);
 """,
@@ -57837,6 +57854,73 @@ static __attribute__((noinline)) void psp_st_end(unsigned int now)
 """,
  """	PSP_SM_PHASE(1), PSP_ST_MARK(4), psp_bipedstage2_end();
 	PSP_ST_END(), psp_bipedstage_phase = 0;
+"""),
+],
+# gathersplit (the lab's task s2-gcount): the gather stage G's four parts, in
+# collision_get_features_in_sphere while objects.c's psp_gs_in is set (MARK(2)
+# to MARK(3)): [0] the level (mark to the bsp block's end: walk, sweepme take,
+# level features), [1] the objects phase, [2] the object_get_features_in_sphere
+# calls inside it. Off: one test of psp_gs_in at each site, no clock read
+"source/physics/collisions.c#gathersplit": [
+("""psp_features_found, psp_features_mark;
+#endif
+""",
+ """psp_features_found, psp_features_mark;
+int psp_gs_in;
+unsigned int psp_gs_us[3], psp_gs_calls, psp_gs_kept;
+static unsigned long psp_gs_t0;
+#endif
+"""),
+("""		psp_features_calls++;
+""",
+ """		psp_features_calls++;
+		if (psp_gs_in)
+			psp_gs_calls++;
+"""),
+("""				psp_features_walk_us += now - psp_features_mark;
+""",
+ """				psp_features_walk_us += now - psp_features_mark;
+				if (psp_gs_in)
+					psp_gs_us[0] += now - psp_features_mark;
+"""),
+("""			psp_features_bsp_us += now - psp_features_mark;
+""",
+ """			psp_features_bsp_us += now - psp_features_mark;
+			if (psp_gs_in)
+				psp_gs_us[0] += now - psp_features_mark;
+"""),
+("""							psp_features_objects++;
+#endif
+""",
+ """							psp_features_objects++;
+#endif
+							if (psp_gs_in)
+								psp_gs_t0 = psp_microseconds();
+"""),
+("""height,
+								width,
+								ignore_object_index,
+								features);
+""",
+ """height,
+								width,
+								ignore_object_index,
+								features);
+							if (psp_gs_in)
+							{
+								psp_gs_us[2] += psp_microseconds() - psp_gs_t0;
+								psp_gs_kept++;
+							}
+"""),
+("""		psp_features_objects_us += psp_microseconds() - psp_features_mark;
+""",
+ """		{
+			unsigned long gsnow = psp_microseconds();
+
+			psp_features_objects_us += gsnow - psp_features_mark;
+			if (psp_gs_in)
+				psp_gs_us[1] += gsnow - psp_features_mark;
+		}
 """),
 ]}
 
