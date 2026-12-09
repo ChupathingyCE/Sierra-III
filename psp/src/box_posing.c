@@ -256,6 +256,67 @@ unsigned long long box_posing_make(const struct box_posing_plan *plan, const box
 	return made | need;
 }
 
+/* prwalk (a probe, never for play): the whole walk's loop, as pose() runs it,
+into scratch whose node 0 is the caller's root. noinline, so the two callers
+below read the same code's products */
+__attribute__((noinline)) static void shadow_walk(const struct box_posing_plan *plan,
+	const box_orientation *orientations, const float *root13, float scratch[BOX_POSING_NODES][13])
+{
+	int k;
+
+	for (k = 0; k < 13; k++)
+		scratch[0][k] = root13[k];
+	for (k = 1; k < plan->nodes; k++)
+	{
+		int at = plan->order[k];
+		float node[13];
+
+		from_orientation(orientations[at], node);
+		multiply(scratch[plan->parent[at]], node, scratch[at]);
+	}
+}
+
+static unsigned int crc32_bytes(const void *data, int bytes)
+{
+	const unsigned char *p = (const unsigned char *)data;
+	unsigned int c = ~0u;
+	int k;
+
+	while (bytes--)
+	{
+		c ^= *p++;
+		for (k = 0; k < 8; k++)
+			c = (c >> 1) ^ (0xEDB88320u & (0u - (c & 1u)));
+	}
+	return ~c;
+}
+
+void box_posing_walk_crc(const struct box_posing_plan *plan, const box_orientation *orientations,
+	const float *root13, unsigned int crcs[BOX_POSING_NODES])
+{
+	float scratch[BOX_POSING_NODES][13];
+	int k;
+
+	shadow_walk(plan, orientations, root13, scratch);
+	if (plan->nodes)
+		crcs[0] = crc32_bytes(scratch[0], 52);
+	for (k = 1; k < plan->nodes; k++)
+		crcs[plan->order[k]] = crc32_bytes(scratch[plan->order[k]], 52);
+}
+
+/* one node's words of the same walk, for the probe's lines; returns their crc */
+unsigned int box_posing_walk_node(const struct box_posing_plan *plan, const box_orientation *orientations,
+	const float *root13, int node, float out[13])
+{
+	float scratch[BOX_POSING_NODES][13];
+	int k;
+
+	shadow_walk(plan, orientations, root13, scratch);
+	for (k = 0; k < 13; k++)
+		out[k] = scratch[node][k];
+	return crc32_bytes(out, 52);
+}
+
 unsigned long long box_posing_below(const struct box_posing_plan *plan, int node)
 {
 	unsigned long long below = 1ull << node;

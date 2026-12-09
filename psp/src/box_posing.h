@@ -105,6 +105,13 @@ must be the ones the pose was given. Returns the nodes made now and before */
 unsigned long long box_posing_make(const struct box_posing_plan *plan, const box_orientation *orientations,
 	box_matrix *nodes, unsigned long long made, unsigned long long want);
 
+/* prwalk (a probe, never for play): each node's crc32 as the whole walk makes
+it from `root13`, into scratch; and one node's words of the same */
+void box_posing_walk_crc(const struct box_posing_plan *plan, const box_orientation *orientations,
+	const float *root13, unsigned int crcs[BOX_POSING_NODES]);
+unsigned int box_posing_walk_node(const struct box_posing_plan *plan, const box_orientation *orientations,
+	const float *root13, int node, float out[13]);
+
 /* the node and every node under it */
 unsigned long long box_posing_below(const struct box_posing_plan *plan, int node);
 

@@ -160,6 +160,19 @@ unsigned long long psp_box_posing_make(const void *plan, const float *orientatio
 		(box_matrix *)nodes, made, want);
 }
 
+/* prwalk's shadow walk of an object posed from `plan` (box_posing_walk_crc) */
+void psp_box_posing_walk_crc(const void *plan, const float *orientations, const float *root13, unsigned int *crcs)
+{
+	box_posing_walk_crc(&((const struct psp_box_plan *)plan)->plan, (const box_orientation *)orientations, root13, crcs);
+}
+
+unsigned int psp_box_posing_walk_node(const void *plan, const float *orientations, const float *root13, int node,
+	float *out)
+{
+	return box_posing_walk_node(&((const struct psp_box_plan *)plan)->plan, (const box_orientation *)orientations,
+		root13, node, out);
+}
+
 /* the node and the nodes under it, in `plan`'s model */
 unsigned long long psp_box_posing_below(const void *plan, int node)
 {
