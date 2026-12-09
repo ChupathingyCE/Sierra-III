@@ -57864,6 +57864,11 @@ static int psp_s4_on = -1;
 static long psp_s4_cur = NONE;
 static short psp_s4_curk = 0, psp_s4_count = 0, psp_s4_slot[PSP_S4_MAXIMUM];
 static unsigned char psp_s4_skipped[PSP_S4_MAXIMUM];
+/* s4 candidates (task s2-proto-a's play check: play differs at tick 874): keep word s4posein = 1 (the pose in the
+loop, the tail staged), s4gates = 2 (the pose, function-values and lights gates decided in the loop, acted on in S4);
+s4probe logs each M-loop biped's node-matrix hash after the loop at game ticks 870-878, on or off */
+static int psp_s4_mode = 0, psp_s4_probe = 0;
+static unsigned char psp_s4_gate[PSP_S4_MAXIMUM]; /* mode 2: 1 pose, 2 function values put off, 4 lights test, 8 lights deferred */
 """),
 ("""		if (!psp_ep_defer(object_index, object))
 		{
@@ -57878,7 +57883,36 @@ static unsigned char psp_s4_skipped[PSP_S4_MAXIMUM];
 		if (psp_s4_cur == object_index)
 		{
 			/* s4pose: the pose and the rest wait for the M loop's end */
+			unsigned char gate = 0;
+
 			psp_s4_cur = NONE;
+			if (psp_s4_mode == 1)
+			{
+				if (!TEST_FLAG(object->object.flags, _object_do_not_recompute_node_matrices_bit) && !psp_pose_skipped &&
+					!(psp_nms_open && TEST_FLAG(PSP_NMS_TYPES, object->object.type) && psp_nms_may(object_index, object) &&
+						(psp_pose_skipped = psp_nms_skip(object_index, object)) != 0))
+				{
+					object_compute_node_matrices_with(object_index, object, object_definition);
+				}
+			}
+			else if (psp_s4_mode == 2)
+			{
+				if (!TEST_FLAG(object->object.flags, _object_do_not_recompute_node_matrices_bit) && !psp_pose_skipped &&
+					!(psp_nms_open && TEST_FLAG(PSP_NMS_TYPES, object->object.type) && psp_nms_may(object_index, object) &&
+						(psp_pose_skipped = psp_nms_skip(object_index, object)) != 0))
+					gate |= 1;
+				if (psp_fvp_open && psp_fvp_put_off(object_index, object))
+					gate |= 2;
+				if (TEST_FLAG(object->object.flags, _object_dynamic_lighting_recompute_bit) &&
+					(!TEST_FLAG(object->object.flags, _object_invisible_bit) ||
+						object_definition->object.model.index==NONE))
+				{
+					gate |= 4;
+					if (psp_lights_defer(object_index))
+						gate |= 8;
+				}
+			}
+			psp_s4_gate[psp_s4_count] = gate;
 			psp_s4_slot[psp_s4_count] = psp_s4_curk;
 			psp_s4_skipped[psp_s4_count++] = (unsigned char)psp_pose_skipped;
 			return TRUE;
@@ -57905,7 +57939,11 @@ static __attribute__((noinline)) void psp_s4_window(void)
 static void psp_s4_arm(short k, struct object_header_datum *header)
 {
 	if (psp_s4_on < 0)
+	{
 		psp_s4_on = psp_keep("bipedstage4pose") != 0;
+		psp_s4_mode = psp_keep("s4posein") ? 1 : psp_keep("s4gates") ? 2 : 0;
+		psp_s4_probe = psp_keep("s4probe") != 0;
+	}
 	psp_s4_seen += psp_s4_on > 0;
 	psp_s4_curk = k;
 	psp_s4_cur = psp_s4_on > 0 && psp_bipedstage_phase != 0 && psp_s4_count < PSP_S4_MAXIMUM &&
@@ -57927,6 +57965,14 @@ static __attribute__((noinline)) void psp_s4_pose(void)
 			struct object_definition *object_definition = object_definition_get(object->definition_index);
 			int psp_pose_skipped = psp_s4_skipped[i];
 
+			if (psp_s4_mode == 1)
+				continue; /* the pose was made in the loop */
+			if (psp_s4_mode == 2)
+			{
+				if (psp_s4_gate[i] & 1)
+					object_compute_node_matrices_with(object_index, object, object_definition);
+				continue;
+			}
 			if (!TEST_FLAG(object->object.flags, _object_do_not_recompute_node_matrices_bit) && !psp_pose_skipped &&
 				!(psp_nms_open && TEST_FLAG(PSP_NMS_TYPES, object->object.type) && psp_nms_may(object_index, object) &&
 					(psp_pose_skipped = psp_nms_skip(object_index, object)) != 0))
@@ -57953,7 +57999,7 @@ static __attribute__((noinline)) void psp_s4_tail(void)
 			struct object_definition *object_definition = object_definition_get(object->definition_index);
 			int psp_pose_skipped = psp_s4_skipped[i];
 
-			if (!(psp_fvp_open && psp_fvp_put_off(object_index, object)))
+			if (!(psp_s4_mode == 2 ? (psp_s4_gate[i] & 2) != 0 : psp_fvp_open && psp_fvp_put_off(object_index, object)))
 			{
 				object_compute_function_values_with(object_index, object, object_definition);
 				object_compute_change_colors_with(object_index, object, object_definition);
@@ -57962,7 +58008,7 @@ static __attribute__((noinline)) void psp_s4_tail(void)
 				(!TEST_FLAG(object->object.flags, _object_invisible_bit) ||
 					object_definition->object.model.index==NONE))
 			{
-				if (!psp_lights_defer(object_index))
+				if (!(psp_s4_mode == 2 ? (psp_s4_gate[i] & 8) != 0 : psp_lights_defer(object_index)))
 				{
 					object_connect_lights_with(object_index, object, object_definition, TRUE, TRUE);
 				}
@@ -57997,6 +58043,34 @@ static __attribute__((noinline)) void psp_s4_tail(void)
 	}
 }
 
+/* s4probe: each M-loop biped's node-matrix hash after the loop, game ticks 870-878 */
+static __attribute__((noinline)) void psp_s4_probe_log(void)
+{
+	struct object_header_datum *header;
+	long t = (long)game_time_get();
+	short k;
+
+	if (t < 870 || t > 878)
+		return;
+	for (k = 0; k < psp_bipedstage_count; k++)
+	{
+		if (psp_bipedstage_live(k, &header))
+		{
+			long object_index = psp_bipedstage_index[k];
+			struct object_datum *object = header->datum;
+			long size = MIN((long)object->object.node_matrices.size, (long)(MAXIMUM_NODES_PER_MODEL * sizeof(real_matrix4x3)));
+			unsigned char const *bytes = (unsigned char const *)object_header_block_get(object_index, &object->object.node_matrices);
+			unsigned long hash = 2166136261ul;
+			long b;
+
+			for (b = 0; b < size; b++)
+				hash = (hash ^ bytes[b]) * 16777619ul;
+			platform_psp_log("s4probe: t %ld k %d idx %08lx dead %d nodes %ld mx %08lx", t, (int)k, (unsigned long)object_index,
+				TEST_FLAG(object->object.damage_flags, _object_dead_bit) != 0, size / (long)sizeof(real_matrix4x3), hash);
+		}
+	}
+}
+
 static void psp_bipedstage_run(void)
 {
 """),
@@ -58017,6 +58091,8 @@ static void psp_bipedstage_run(void)
 		psp_s4_tail();
 		psp_s4_count = 0;
 	}
+	if (psp_s4_probe > 0)
+		psp_s4_probe_log();
 	/* BIPEDMOVE 1c: a kept record whose solve didn't resume it written back */
 	box_ws_move_settle();
 """),
