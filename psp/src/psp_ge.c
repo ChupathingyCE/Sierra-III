@@ -14799,13 +14799,13 @@ void psp_ge_pcv_report(void)
 	{
 		/* d1-pass: the level pass's counts since the map began; printed only
 		 * once the pass has run a frame (the hook fired) */
-		unsigned long counts[9];
+		unsigned long counts[11];
 
 		drawbox_level_pass_counts(counts);
 		if (counts[0])
-			platform_log("GE: drawbox: level pass frames %lu clusters %lu calls %lu skipped %lu binds %lu unbound %lu switches %lu crossing %lu crossing_most %lu cut %lu kept %lu corners %lu full %lu",
+			platform_log("GE: drawbox: level pass frames %lu clusters %lu calls %lu skipped %lu binds %lu unbound %lu switches %lu crossing %lu crossing_most %lu cut %lu kept %lu corners %lu full %lu lmon %lu lmoff %lu",
 				counts[0], counts[1], counts[2], counts[3], counts[4], counts[5], counts[6], counts[7], counts[8],
-				pass_cut_chunks, pass_cut_kept, pass_cut_corners, pass_cut_full);
+				pass_cut_chunks, pass_cut_kept, pass_cut_corners, pass_cut_full, counts[9], counts[10]);
 	}
 #elif defined(PSP_DRAWLIST)
 	if (origin_held > 0 && origin_held_frames)

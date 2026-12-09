@@ -33,7 +33,7 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index) { (void)bsp;
 void drawbox_level_free(void) {}
 void drawbox_level_pass(short const *clusters, long cluster_count) { (void)clusters; (void)cluster_count; }
 void drawbox_level_pass_prepare(short const *clusters, long cluster_count) { (void)clusters; (void)cluster_count; }
-void drawbox_level_pass_counts(unsigned long counts[9]) { counts[0] = counts[1] = counts[2] = counts[3] = counts[4] = counts[5] = counts[6] = counts[7] = counts[8] = 0; }
+void drawbox_level_pass_counts(unsigned long counts[11]) { counts[0] = counts[1] = counts[2] = counts[3] = counts[4] = counts[5] = counts[6] = counts[7] = counts[8] = counts[9] = counts[10] = 0; }
 int drawbox_level_drawn(void const *vertex_buffer) { (void)vertex_buffer; return 0; }
 int drawbox_level_get_texcoords(unsigned int key, int vertex_index, float *uv, float *lightmap_uv)
 { (void)key; (void)vertex_index; (void)uv; (void)lightmap_uv; return 0; }
@@ -423,6 +423,9 @@ static struct { unsigned int r1, r2_switch, r2_pass, r3_calls; } list_parts;
  * alpha test off, "passnodepth" the depth test off for the whole list (on
  * again by pass_switches_restore) */
 static int bake_noalpha, bake_nodepth;
+/* d1-lmprobe: "lmforce" bakes the lightmap pass's switch as two NOPs and
+ * lightmap_switch_set returns at once; "lmsolid" bakes the pass solid magenta */
+static int bake_lmforce, bake_lmsolid;
 #define GE_DEPTH_TEST 0x23
 /* round 3, b30's pale cover: "passnofog" bakes the GE's fog off for the whole
  * list (on again by pass_switches_restore). The fog plane can't be the cover:
@@ -489,6 +492,20 @@ static unsigned int bake_list(struct drawbox_chunk *chunk, unsigned int *w, unsi
 		jump = w;
 		w += 2;
 		w = emit_address(w, GE_CALL, level.block + material->lightmap_slot_at);
+		if (bake_lmsolid)
+		{
+			/* d1-lmprobe: texture off, blend off, the flat colour solid magenta
+			 * 0xFFFF00FF (the compact vertex has no colour), depth EQUAL kept */
+			*w++ = GE_CMD(GE_TEXTURE, 0);
+			*w++ = GE_CMD(GE_AMBIENT_COLOR, 0xFF00FF);
+			*w++ = GE_CMD(GE_AMBIENT_ALPHA, 0xFF);
+			*w++ = GE_CMD(GE_DEPTH_FUNC, GE_EQUAL);
+			*w++ = GE_CMD(GE_DEPTH_MASK, 1);
+			*w++ = GE_CMD(GE_FOG_COLOR, 0xffffff);
+			*w++ = GE_CMD(GE_BLEND, 0);
+		}
+		else
+		{
 		*w++ = GE_CMD(GE_TEX_FUNC, (GE_TCC_RGB << 8) | GE_TFX_REPLACE);
 		*w++ = GE_CMD(GE_TEX_WRAP, (GE_CLAMP << 8) | GE_CLAMP);
 		*w++ = GE_CMD(GE_TEX_SCALE_U, ge_float(32768.0f / 32767.0f));
@@ -500,6 +517,7 @@ static unsigned int bake_list(struct drawbox_chunk *chunk, unsigned int *w, unsi
 		*w++ = GE_CMD(GE_BLEND_FIX_A, 0);
 		*w++ = GE_CMD(GE_BLEND_FIX_B, 0);
 		*w++ = GE_CMD(GE_BLEND, 1);
+		}
 		w = emit_address(w, GE_IADDR, indices);
 		w = emit_address(w, GE_VADDR, level.block + material->lightmap_at);
 		w = emit_prims(w, chunk->index_count);
@@ -510,7 +528,10 @@ static unsigned int bake_list(struct drawbox_chunk *chunk, unsigned int *w, unsi
 		/* off until the level pass binds the page (lightmap_switch_set: its
 		 * target is the list's five tail words below): the old path skips
 		 * pass 2 when psp_tex_bind_lightmap fails */
-		emit_address(jump, GE_JUMP, w);
+		if (bake_lmforce)
+			jump[0] = jump[1] = GE_CMD(GE_NOP, 0); /* d1-lmprobe: always drawn */
+		else
+			emit_address(jump, GE_JUMP, w);
 		list_parts.r2_switch += 2;
 		list_parts.r3_calls += 4; /* the lightmap slot's and the fog slot's CALLs */
 		list_parts.r2_pass += (unsigned int)(w - jump) - 2 - 4;
@@ -596,7 +617,7 @@ void drawbox_level_free(void)
  * the ME's replay, and writes none of this unit's variables (they share
  * cache lines with the main CPU's, psp_build.py's me_objects being psp_ge,
  * psp_tex, pspgu and pspgum only) */
-static struct { unsigned long frames, clusters, calls, skipped, binds, unbound, switches, crossing, crossing_most; } pass_counts;
+static struct { unsigned long frames, clusters, calls, skipped, binds, unbound, switches, crossing, crossing_most, lmon, lmoff; } pass_counts;
 /* drawbox_level_pass_prepare's calls: a slot's once-a-pass stamp (its key
  * record's word 3) */
 static unsigned long prepares;
@@ -673,7 +694,7 @@ static void lightmap_switch_set(struct drawbox_chunk const *chunk, unsigned int 
 	long k;
 	int on, is_on;
 
-	if (chunk->lightmap_switch == 0 || slot_offset == DRAWBOX_NONE)
+	if (chunk->lightmap_switch == 0 || slot_offset == DRAWBOX_NONE || bake_lmforce)
 		return;
 	k = (long)((slot_offset - (unsigned int)((char *)level.slots - level.block)) / (DRAWBOX_SLOT_WORDS * 4));
 	keys = level.slot_keys + DRAWBOX_SLOT_KEY_WORDS * k;
@@ -891,6 +912,16 @@ void drawbox_level_pass_prepare(short const *clusters, long cluster_count)
 			{
 				slot_refresh(material->lightmap_slot_at);
 				lightmap_switch_set(chunk, material->lightmap_slot_at);
+				/* d1-lmprobe: after the set, is this chunk's pass on (NOP) or off (JUMP) */
+				if (chunk->lightmap_switch)
+				{
+					unsigned int const *sw = (unsigned int const *)(level.block + chunk->list_at) + chunk->lightmap_switch;
+
+					if (sw[1] == GE_CMD(GE_NOP, 0))
+						pass_counts.lmon++;
+					else
+						pass_counts.lmoff++;
+				}
 			}
 			/* round 3 (2a): counted here; the pass cuts it (2b, scratch_list),
 			 * testing again where it runs */
@@ -960,8 +991,10 @@ void drawbox_level_pass(short const *clusters, long cluster_count)
 /* the pass's counts since the map began (frames, clusters drawn, list CALLs,
  * clusters skipped, slots rewritten bound, slot asks that found the texture
  * not resident, lightmap switches flipped), for a log line */
-void drawbox_level_pass_counts(unsigned long counts[9])
+void drawbox_level_pass_counts(unsigned long counts[11])
 {
+	counts[9] = pass_counts.lmon;
+	counts[10] = pass_counts.lmoff;
 	counts[7] = pass_counts.crossing;
 	counts[8] = pass_counts.crossing_most;
 	counts[0] = pass_counts.frames;
@@ -1705,6 +1738,10 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 	bake_nodepth = psp_keep("passnodepth");
 	bake_nofog = psp_keep("passnofog");
 	pass_nocut = psp_keep("passnocut");
+	/* d1-lmprobe (diagnostic): "lmforce" the lightmap pass always drawn, "lmsolid"
+	 * its pixels solid magenta where its triangles pass the depth test */
+	bake_lmforce = psp_keep("lmforce");
+	bake_lmsolid = psp_keep("lmsolid");
 	for (k = 0; k < level.chunk_count; k++)
 	{
 		struct drawbox_chunk *chunk = &level.chunks[k];

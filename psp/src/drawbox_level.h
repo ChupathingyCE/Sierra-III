@@ -39,7 +39,7 @@ void drawbox_level_pass_prepare(short const *clusters, long cluster_count);
  * slot asks finding the texture not resident, lightmap switches flipped,
  * chunks whose box crosses (needs the cut), the most crossing in one window,
  * since the map began */
-void drawbox_level_pass_counts(unsigned long counts[9]);
+void drawbox_level_pass_counts(unsigned long counts[11]); /* [9] lmon, [10] lmoff (d1-lmprobe): chunks whose lightmap switch reads NOP / JUMP */
 /* psp_ge.c: build 66's box test on a world box, 1 when it needs the near,
  * guard-band or far cut (d1-pass round 3) */
 int psp_ge_box_crosses(const float low[3], const float high[3]);
