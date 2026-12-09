@@ -1892,6 +1892,61 @@ static void chunk_boxes(long filled)
 	}
 }
 
+/* "d1pooldump" (d1-wide cause 3, a30's streak): a pool whose lattice step
+ * grew, its 16-bit words decoded against the pack's floats, which are the old
+ * copy's (level_stream_get). raw: the pack's count vertices (the bake's added
+ * ones left out). The uv words are decoded both ways, signed (compact_encode's
+ * writing) and unsigned (how PPSSPP's decoder reads a 16-bit texcoord) */
+static void pool_dump(long k, struct drawbox_material const *pool, char const *raw, unsigned int stride,
+	unsigned int uv_at, long count)
+{
+	short const *words = (short const *)(level.block + pool->base_at);
+	float low[5] = {1e30f, 1e30f, 1e30f, 1e30f, 1e30f}, high[5] = {-1e30f, -1e30f, -1e30f, -1e30f, -1e30f};
+	float position_error = 0.0f, signed_error[2] = {0.0f, 0.0f}, unsigned_error[2] = {0.0f, 0.0f};
+	long i, negative[2] = {0, 0}, every = count / 12 + 1;
+	int axis;
+
+	platform_log("d1pooldump: pool %ld: step x%d, origin %.4f %.4f %.4f, uv scale %.4f %.4f, %ld of %ld vertices",
+		k, (int)(pool->step / DRAWBOX_COMPACT_STEP), pool->compact_origin[0], pool->compact_origin[1],
+		pool->compact_origin[2], pool->uv_scale[0], pool->uv_scale[1], count, pool->count);
+	for (i = 0; i < count; i++)
+	{
+		float const *vertex = (float const *)(raw + stride * i);
+		short const *c = words + (DRAWBOX_COMPACT_BYTES / 2) * i;
+		float source[5] = {vertex[uv_at], vertex[uv_at + 1], vertex[0], vertex[1], vertex[2]};
+
+		for (axis = 0; axis < 5; axis++)
+		{
+			if (source[axis] < low[axis]) low[axis] = source[axis];
+			if (source[axis] > high[axis]) high[axis] = source[axis];
+		}
+		for (axis = 0; axis < 2; axis++)
+		{
+			float s = fabsf((float)c[axis] * (1.0f / 32768.0f) * pool->uv_scale[axis] - source[axis]);
+			float u = fabsf((float)(unsigned short)c[axis] * (1.0f / 32768.0f) * pool->uv_scale[axis] - source[axis]);
+
+			if (source[axis] < 0.0f) negative[axis]++;
+			if (s > signed_error[axis]) signed_error[axis] = s;
+			if (u > unsigned_error[axis]) unsigned_error[axis] = u;
+		}
+		for (axis = 0; axis < 3; axis++)
+		{
+			float e = fabsf(pool->compact_origin[axis] + (float)c[2 + axis] * pool->step - source[2 + axis]);
+
+			if (e > position_error) position_error = e;
+		}
+		if (i % every == 0)
+			platform_log("d1pooldump: pool %ld vertex %ld: source uv %.4f %.4f at %.3f %.3f %.3f, words %d %d at %d %d %d",
+				k, i, source[0], source[1], source[2], source[3], source[4], c[0], c[1], c[2], c[3], c[4]);
+	}
+	platform_log("d1pooldump: pool %ld source: u %.4f to %.4f, v %.4f to %.4f, x %.2f to %.2f, y %.2f to %.2f, "
+		"z %.2f to %.2f, negative u %ld, v %ld", k, low[0], high[0], low[1], high[1], low[2], high[2], low[3], high[3],
+		low[4], high[4], negative[0], negative[1]);
+	platform_log("d1pooldump: pool %ld decode: worst position error %.5f (step %.5f), worst uv error signed "
+		"%.5f %.5f, unsigned %.4f %.4f", k, position_error, pool->step, signed_error[0], signed_error[1],
+		unsigned_error[0], unsigned_error[1]);
+}
+
 void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 {
 	struct structure_lightmap *lightmap;
@@ -1922,6 +1977,10 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 	 * names the free's group); d1freelog: a line before each of the four */
 	int d1uvoff = psp_keep("d1uvoff"), d1slotoff = psp_keep("d1slotoff");
 	int d1nofreea = psp_keep("d1nofreea"), d1nofreeb = psp_keep("d1nofreeb"), d1freelog = psp_keep("d1freelog");
+	/* d1-wide cause 3: "d1pooldump" dumps each pool whose step grew;
+	 * "d1widefloat" leaves those unpooled (the old draw, in floats), so a
+	 * side with it says whether the streak is theirs */
+	int d1pooldump = psp_keep("d1pooldump"), d1widefloat = psp_keep("d1widefloat");
 
 	if (steps)
 		platform_log("bakesteps: enter bsp %d at %08x, level %08x allocated %08x", (int)bsp_index,
@@ -2248,6 +2307,11 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 		while (!(fitted = psp_ge_compact_fit(low, high, base, (int)all, pool->compact_origin, pool->uv_scale, pool->step)) &&
 			pool->step < DRAWBOX_COMPACT_STEP * 64.0f)
 			pool->step *= 2.0f;
+		if (d1widefloat && pool->step > DRAWBOX_COMPACT_STEP)
+		{
+			platform_log("d1widefloat: pool %ld left unpooled, step x%d", k, (int)(pool->step / DRAWBOX_COMPACT_STEP));
+			fitted = 0;
+		}
 		if (!fitted)
 		{
 			pool->step = 0.0f;
@@ -2271,6 +2335,8 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 			pool->step, (short *)(level.block + pool->base_at), lit ? (short *)(level.block + pool->lightmap_at) : NULL);
 		if (steps)
 			platform_log("bakesteps: pool %ld encoded", k);
+		if (d1pooldump && pool->step > DRAWBOX_COMPACT_STEP)
+			pool_dump(k, pool, raw, stride, uv_at, count);
 		vertex_bytes += DRAWBOX_ALIGN(count * DRAWBOX_COMPACT_BYTES) * (lit ? 2 : 1);
 		/* d1-normals: the normals beside the pool, from the word the copy keeps
 		 * (psp_ge.c's level_stream_get: ((const unsigned int *)vertex)[3]; a
