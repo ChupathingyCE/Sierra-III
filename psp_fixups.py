@@ -58450,7 +58450,41 @@ ME, the copy decides */
 # them (PSP_BOXB_READ; the ME through psp_boxb_me_read). Absent = today's pose. Counts a
 # tick: unseen poses taken by poseread (owed), of them settled by a read (settled), and
 # the sites of those settles. After FIXES_READCOUNT, on its text
+#
+# The product's form (task s2v-poseform): matrix4x3_multiply takes the VFPU's or the
+# FPU's form by where it runs, and the two differ in their last bits, so a node made
+# later must take the form its pose ran in. Each slot keeps it (psp_pr_form); an
+# FPU pose settled where the VFPU's form would run is made with psp_me_context
+# raised for the make alone (a volatile word its readers test against 0 or their own
+# thread's id; saved and put back; box_posing_make calls nothing but the product).
+# The other way round (a VFPU pose settled in the FPU's form) is only counted, "formx"
 FIXES_POSEREAD = {
+"source/math/matrix_math.c#poseread": [
+("""void matrix4x3_multiply(
+	real_matrix4x3 const *a,
+	real_matrix4x3 const *b,
+	real_matrix4x3 *result)
+{
+""",
+ """#ifdef HALO_PSP
+/* poseread (FIXES_POSEREAD): whether matrix4x3_multiply, called from here, takes
+the VFPU's form: its own test, word for word */
+int psp_matrix_form_vfpu(void)
+{
+	unsigned int psp_sp;
+
+	__asm__ volatile ("move %0, $sp" : "=r"(psp_sp));
+	return psp_vfpu_on && (psp_sp >> 27) == 1 && !psp_me_context && !psp_cpu_is_me() && !""" + _PSP_AIME_FPU_TEST + """;
+}
+#endif
+
+void matrix4x3_multiply(
+	real_matrix4x3 const *a,
+	real_matrix4x3 const *b,
+	real_matrix4x3 *result)
+{
+"""),
+],
 "source/objects/objects.c#poseread": [
 ("""static int psp_boxb_on = -1, psp_boxb_check = 0, psp_boxb_changed = 1;
 """,
@@ -58459,7 +58493,10 @@ FIXES_POSEREAD = {
 unseen pose taken by poseread owes nodes and no reader has settled them yet */
 static int psp_pr_on = -1, psp_pr_cur;
 static unsigned char psp_pr_flag[MAXIMUM_OBJECTS_PER_MAP];
-static unsigned int psp_pr_owed, psp_pr_settled;
+static unsigned int psp_pr_owed, psp_pr_settled, psp_pr_formx;
+/* the form each slot's pose ran in: 1 the VFPU's, 0 the FPU's */
+static unsigned char psp_pr_form[PSP_BOXB_SLOTS];
+int psp_matrix_form_vfpu(void); /* matrix_math.c */
 #define PSP_PR_SITES 6
 static void *psp_pr_site[PSP_PR_SITES];
 static unsigned int psp_pr_site_n[PSP_PR_SITES];
@@ -58487,12 +58524,12 @@ void psp_pr_log(unsigned int t)
 		return;
 	u = (psp_pr_owed * 10 + t / 2) / t;
 	v = (psp_pr_settled * 10 + t / 2) / t;
-	at = snprintf(line, sizeof(line), "poseread: ticks %u; owed %u.%u; settled %u.%u; sites (settles):",
-		t, u / 10, u % 10, v / 10, v % 10);
+	at = snprintf(line, sizeof(line), "poseread: ticks %u; owed %u.%u; settled %u.%u; formx %u; sites (settles):",
+		t, u / 10, u % 10, v / 10, v % 10, psp_pr_formx);
 	for (s = 0; s < PSP_PR_SITES && psp_pr_site[s]; s++)
 		at += snprintf(line + at, sizeof(line) - at, " %08lx:%u", (unsigned long)psp_pr_site[s], psp_pr_site_n[s]);
 	platform_psp_log("%s", line);
-	psp_pr_owed = psp_pr_settled = 0;
+	psp_pr_owed = psp_pr_settled = psp_pr_formx = 0;
 	csmemset(psp_pr_site, 0, sizeof(psp_pr_site));
 	csmemset(psp_pr_site_n, 0, sizeof(psp_pr_site_n));
 }
@@ -58523,7 +58560,9 @@ void psp_pr_log(unsigned int t)
 ("""				slot->plan = plan;
 """,
  """				slot->plan = plan;
-				if (psp_pr_cur && ((unsigned long)object_index & 0xFFFFUL) < MAXIMUM_OBJECTS_PER_MAP)
+				if (psp_pr_on > 0)
+					psp_pr_form[(unsigned long)object_index & (PSP_BOXB_SLOTS - 1)] = psp_matrix_form_vfpu();
+				if (psp_pr_cur &&((unsigned long)object_index & 0xFFFFUL) < MAXIMUM_OBJECTS_PER_MAP)
 					psp_pr_flag[(unsigned long)object_index & 0xFFFFUL] = 1; /* (FIXES_POSEREAD) */
 """),
 ("""	PSP_SP_B(psp_boxb_in_ik ? 9 : 8, object_index); /* (FIXES_SEENPRICE) */
@@ -58532,6 +58571,37 @@ void psp_pr_log(unsigned int t)
 	if (psp_pr_on > 0 && ((unsigned long)object_index & 0xFFFFUL) < MAXIMUM_OBJECTS_PER_MAP &&
 		psp_pr_flag[(unsigned long)object_index & 0xFFFFUL])
 		psp_pr_settle((unsigned long)object_index & 0xFFFFUL, site); /* (FIXES_POSEREAD) */
+"""),
+("""	slot->made = psp_box_posing_make(slot->plan,
+		(float const *)object_header_block_get(object_index, &object->object.node_orientations),
+		(float *)object_header_block_get(object_index, &object->object.node_matrices), before, want & slot->all);
+""",
+ """	{
+		/* poseread (FIXES_POSEREAD): the nodes are made in the form the pose ran in */
+		extern volatile unsigned int psp_me_context;
+		unsigned int me_context = 0;
+		int raised = 0;
+
+		if (psp_pr_on > 0)
+		{
+			int posed = psp_pr_form[object_index & (PSP_BOXB_SLOTS - 1)];
+			int here = psp_matrix_form_vfpu();
+
+			if (!posed && here)
+			{
+				me_context = psp_me_context;
+				psp_me_context = 1;
+				raised = 1;
+			}
+			else if (posed && !here)
+				psp_pr_formx++;
+		}
+		slot->made = psp_box_posing_make(slot->plan,
+			(float const *)object_header_block_get(object_index, &object->object.node_orientations),
+			(float *)object_header_block_get(object_index, &object->object.node_matrices), before, want & slot->all);
+		if (raised)
+			psp_me_context = me_context;
+	}
 """),
 ("""		csmemset(psp_rc_site_n, 0, sizeof(psp_rc_site_n));
 	}
