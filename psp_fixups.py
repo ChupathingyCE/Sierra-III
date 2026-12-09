@@ -2489,7 +2489,7 @@ def step_excluded(name):
     """asserts and other macros that expand to statements can't be made expressions"""
     # PSP_AIME_*: the AI job's marks in actors.c are do { } while (0) macros;
     # PSP_AIT_*: aitiers' step timers (FIXES_RECONLATE #aitiers) are too
-    return name in NOT_STEPS or name.startswith(("match_assert", "assert_valid", "match_vassert", "PSP_AIME_", "PSP_AIT_"))
+    return name in NOT_STEPS or name.startswith(("match_assert", "assert_valid", "match_vassert", "PSP_AIME_", "PSP_AIT_", "PSP_WH_"))
 STEP_DECLARATION = "\n#ifdef HALO_PSP\nvoid psp_step(const char *name); /* psp_fixups.py */\n#define PSP_STEP(name) psp_step(name)\n#else\n#define PSP_STEP(name) ((void)0)\n#endif\n"
 
 def declare_step(text):
@@ -57868,6 +57868,7 @@ unsigned int sceKernelGetSystemTimeLow(void);
 int psp_keep(const char *name);
 #define PSP_TP_STEPS 33
 static int psp_tp_on = -1;
+unsigned int psp_wp_gt0, psp_wp_gt1, psp_wp_gt2; /* TP(0), TP(end) and after its report: game_time.c's walkpart hb */
 static unsigned int psp_tp_us[PSP_TP_STEPS], psp_tp_last, psp_tp_cur, psp_tp_ticks;
 static const char *const psp_tp_name[PSP_TP_STEPS] = {
 \t"profile_tick_start", "collision_log_begin_period", "real_math_reset_precision",
@@ -57918,11 +57919,17 @@ static __attribute__((noinline)) void psp_tp_mark(unsigned int k)
 \tif (psp_tp_cur)
 \t\tpsp_tp_us[psp_tp_cur - 1] += now - psp_tp_last;
 \tpsp_tp_last = now;
+\tif (!k)
+\t\tpsp_wp_gt0 = now; /* walkpart hb (game_time.c) */
 \tif (k >= PSP_TP_STEPS)
 \t{
+\t\tpsp_wp_gt1 = psp_wp_gt2 = now;
 \t\tpsp_tp_cur = 0;
 \t\tif (++psp_tp_ticks >= 300)
+\t\t{
 \t\t\tpsp_tp_report();
+\t\t\tpsp_wp_gt2 = sceKernelGetSystemTimeLow();
+\t\t}
 \t\treturn;
 \t}
 \tpsp_tp_cur = k + 1;
@@ -58096,6 +58103,53 @@ void game_tick(
 \tprofile_tick_end();
 \tPSP_TP(PSP_TP_STEPS);
 """),
+],
+# walkpart hb (keep word walkpart with tickpart; the lab's task s3r-walk, amended):
+# the heartbeat wrap's tick split. One clock read after psp_phase(0) (psp_start is
+# the begin); game.c's psp_wp_gt0/1/2 are TP(0), TP(end) and the read after the
+# report. pre = gt0 - start, post = end - gt1 (holds the report), report = gt2 - gt1
+"source/game/game_time.c#tickpart": [
+("""#ifdef HALO_PSP
+/* the game time in ticks, or -1 before the game state exists: read by the""",
+ """#ifdef HALO_PSP
+/* walkpart hb (keep word; psp_fixups.py FIXES_TICKPART): see the pair below */
+unsigned int sceKernelGetSystemTimeLow(void);
+int psp_keep(const char *name);
+void platform_psp_log(const char *format, ...);
+extern unsigned int psp_wp_gt0, psp_wp_gt1, psp_wp_gt2;
+static int psp_wh_on = -1;
+static unsigned int psp_wh_hb, psp_wh_gt, psp_wh_pre, psp_wh_post, psp_wh_rep, psp_wh_ticks;
+#define PSP_WH_US(x) ((((x) + t / 2) / t) / 1000), ((((x) + t / 2) / t) % 1000)
+static __attribute__((noinline)) void psp_wh_tick(unsigned int start, unsigned int end)
+{
+\tunsigned int t;
+
+\tpsp_wh_hb += end - start;
+\tpsp_wh_gt += psp_wp_gt1 - psp_wp_gt0;
+\tpsp_wh_pre += psp_wp_gt0 - start;
+\tpsp_wh_post += end - psp_wp_gt1;
+\tpsp_wh_rep += psp_wp_gt2 - psp_wp_gt1;
+\tt = ++psp_wh_ticks;
+\tif (t < 300)
+\t\treturn;
+\tplatform_psp_log("walkpart hb: ticks %u; ms a tick: heartbeat %u.%03u; game_tick %u.%03u; pre %u.%03u (psp_start to TP 0); "
+\t\t"post %u.%03u (last mark to end read); report %u.%03u", t, PSP_WH_US(psp_wh_hb), PSP_WH_US(psp_wh_gt),
+\t\tPSP_WH_US(psp_wh_pre), PSP_WH_US(psp_wh_post), PSP_WH_US(psp_wh_rep));
+\tpsp_wh_hb = psp_wh_gt = psp_wh_pre = psp_wh_post = psp_wh_rep = psp_wh_ticks = 0;
+}
+#define PSP_WH_END(start) ((psp_wh_on < 0 ? (void)(psp_wh_on = psp_keep("walkpart") != 0 && psp_keep("tickpart") != 0) : (void)0), \\
+\t(psp_wh_on > 0 ? psp_wh_tick((start), sceKernelGetSystemTimeLow()) : (void)0))
+#else
+#define PSP_WH_END(start) ((void)0)
+#endif
+
+#ifdef HALO_PSP
+/* the game time in ticks, or -1 before the game state exists: read by the"""),
+("""\t\t\t\t\t\t\tpsp_phase(0);
+\t\t\t\t\t\t\tpsp_tick_account(psp_heartbeat_clock() - psp_start);""",
+ """\t\t\t\t\t\t\tpsp_phase(0);
+\t\t\t\t\t\t\tPSP_WH_END(psp_start);
+\t\t\t\t\t\t\tpsp_tick_account(psp_heartbeat_clock() - psp_start);"""),
 ],
 "source/objects/objects.c#tickpart": [
 ("""void objects_update(
