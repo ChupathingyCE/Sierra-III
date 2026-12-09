@@ -57888,11 +57888,25 @@ static unsigned char psp_s4_skipped[PSP_S4_MAXIMUM];
 ("""static void psp_bipedstage_run(void)
 {
 """,
- """/* s4pose: the M loop's call arms the biped it is about to update (a living one with no parent) */
+ """/* s4pose: the M loop's bipeds, and those whose pose was staged, over a 300-tick window (step 0's count) */
+static unsigned int psp_s4_seen, psp_s4_staged, psp_s4_ticks;
+static __attribute__((noinline)) void psp_s4_window(void)
+{
+	psp_s4_staged += psp_s4_count;
+	if (++psp_s4_ticks < 300)
+		return;
+	platform_psp_log("s4pose: ticks %u; M bipeds %u.%u a tick, staged %u.%u a tick", psp_s4_ticks,
+		(psp_s4_seen * 10 + 150) / 300 / 10, (psp_s4_seen * 10 + 150) / 300 % 10,
+		(psp_s4_staged * 10 + 150) / 300 / 10, (psp_s4_staged * 10 + 150) / 300 % 10);
+	psp_s4_seen = psp_s4_staged = psp_s4_ticks = 0;
+}
+
+/* s4pose: the M loop's call arms the biped it is about to update (a living one with no parent) */
 static void psp_s4_arm(short k, struct object_header_datum *header)
 {
 	if (psp_s4_on < 0)
 		psp_s4_on = psp_keep("bipedstage4pose") != 0;
+	psp_s4_seen += psp_s4_on > 0;
 	psp_s4_curk = k;
 	psp_s4_cur = psp_s4_on > 0 && psp_bipedstage_phase != 0 && psp_s4_count < PSP_S4_MAXIMUM &&
 		header->datum->object.parent_object_index == NONE ? psp_bipedstage_index[k] : NONE;
@@ -57995,7 +58009,9 @@ static void psp_bipedstage_run(void)
 ("""	/* BIPEDMOVE 1c: a kept record whose solve didn't resume it written back */
 	box_ws_move_settle();
 """,
- """	if (psp_s4_count)
+ """	if (psp_s4_on > 0)
+		psp_s4_window();
+	if (psp_s4_count)
 	{
 		psp_s4_pose(); /* (FIXES_S4POSE) */
 		psp_s4_tail();
