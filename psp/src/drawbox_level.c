@@ -114,6 +114,12 @@ struct drawbox_material
 	unsigned int base_key, lightmap_key, color, alpha_tested;
 	unsigned int matrix_at;
 	unsigned int base_slot_at, lightmap_slot_at; /* its keys' bind slots */
+	/* d1-detail (a): its shader's detail and micro detail maps (psp_fixups.py:642-682,
+	 * which hands them psp_ge_level_detail), key 0: none, the tiling, and each's
+	 * detail slot (DRAWBOX_NONE: none) */
+	unsigned int detail_key[2];
+	float detail_scale[2][2];
+	unsigned int detail_slot_at[2];
 	/* d1-pass step 4b: 1 when the level pass draws it (pooled, opaque, at
 	 * least one chunk and every chunk listed), and the old lightmap draw skips
 	 * it (drawbox_level_drawn); 0 and the old path draws it whole */
@@ -224,6 +230,13 @@ struct drawbox_run
  * ME, which can't make the cache's system calls */
 #define DRAWBOX_FOG_SLOT_WORDS 4
 #define DRAWBOX_FOG_ROOM 128
+/* a detail slot (d1-detail, findings/d1detail_2026-12-09.md): a detail map's
+ * pass state, CALLed by the level pass after a chunk's list: about 14 state
+ * words, up to 40 bind words (psp_tex_slot_words) and RET. Baked as RET: a
+ * pass whose map isn't resident skips. No CALL inside it: the pass CALLs it
+ * and a GE CALL nests two deep */
+#define DRAWBOX_DETAIL_SLOT_WORDS 64
+#define DRAWBOX_DETAIL_KEY_WORDS 6
 
 /* a chunk's pass, as structure_render_lightmaps splits a material today
  * (structure_render.c: a shader not transparent is drawn, a transparent one
@@ -287,6 +300,12 @@ static struct
 	unsigned int *slots; /* in the block, DRAWBOX_SLOT_WORDS a slot */
 	long slot_count, slot_room;
 	unsigned int *fog_slot; /* in the block, DRAWBOX_FOG_SLOT_WORDS */
+	/* d1-detail (a): the detail slots, one a distinct (key, u, v): their records
+	 * (DRAWBOX_DETAIL_KEY_WORDS a slot: key, u and v's float bits, the address
+	 * bound, the pass's stamp) and DRAWBOX_DETAIL_SLOT_WORDS words each */
+	unsigned int *detail_keys;
+	unsigned int *detail_slots;
+	long detail_count, detail_room;
 	unsigned int *lists; /* in the block, the chunks' lists in chunk order */
 	unsigned int list_words, list_room;
 	struct drawbox_run *runs; /* malloc's, one a lightmap with materials (d1-pass step 4b) */
@@ -410,6 +429,36 @@ static unsigned int slot_at(unsigned int key, unsigned int kind)
 		w[1] = GE_CMD(GE_RET, 0);
 	}
 	return (unsigned int)((char *)w - level.block);
+}
+
+/* the detail slot of (key, u, v), its offset into the block; taken the first
+ * time it is asked for, baked as RET (d1-detail (a)). DRAWBOX_NONE for key 0 */
+static unsigned int detail_slot_at(unsigned int key, float u, float v)
+{
+	unsigned int ubits, vbits, *r;
+	long k;
+
+	if (!key)
+		return DRAWBOX_NONE;
+	memcpy(&ubits, &u, 4);
+	memcpy(&vbits, &v, 4);
+	for (k = 0; k < level.detail_count; k++)
+	{
+		r = level.detail_keys + DRAWBOX_DETAIL_KEY_WORDS * k;
+		if (r[0] == key && r[1] == ubits && r[2] == vbits)
+			return (unsigned int)((char *)(level.detail_slots + DRAWBOX_DETAIL_SLOT_WORDS * k) - level.block);
+	}
+	if (level.detail_count == level.detail_room)
+		return DRAWBOX_NONE; /* not reached: the room is the distinct triples counted before */
+	k = level.detail_count++;
+	r = level.detail_keys + DRAWBOX_DETAIL_KEY_WORDS * k;
+	r[0] = key;
+	r[1] = ubits;
+	r[2] = vbits;
+	r[3] = r[4] = r[5] = 0;
+	memset(level.detail_slots + DRAWBOX_DETAIL_SLOT_WORDS * k, 0, DRAWBOX_DETAIL_SLOT_WORDS * 4);
+	level.detail_slots[DRAWBOX_DETAIL_SLOT_WORDS * k] = GE_CMD(GE_RET, 0);
+	return (unsigned int)((char *)(level.detail_slots + DRAWBOX_DETAIL_SLOT_WORDS * k) - level.block);
 }
 
 /* the lists' words by spec 3b's requirements, for the bake's log line (the
@@ -546,6 +595,35 @@ static void material_state(struct structure_bsp const *bsp, struct structure_lig
 	{
 		out->base_key = psp_relief_key(psp_tex_bitmap_key(*(long const *)(shader + 148), 0));
 		out->alpha_tested = *(unsigned short const *)(shader + 40) & 1;
+	}
+	/* d1-detail (a): the detail maps' keys and tiling, psp_fixups.py:642-682 word for
+	 * word (+176/+180 and +196 the detail map, +244/+248 and +264 the micro map; a
+	 * blended shader's first map dropped, the rescale by the base map's size) */
+	out->detail_key[0] = out->detail_key[1] = 0;
+	out->detail_scale[0][0] = out->detail_scale[0][1] = out->detail_scale[1][0] = out->detail_scale[1][1] = 1.0f;
+	if (shader && out->base_key)
+	{
+		int which;
+
+		for (which = 0; which < 2; which++)
+		{
+			short function = *(short const *)(shader + (which ? 244 : 176));
+			float scale = *(float const *)(shader + (which ? 248 : 180));
+			unsigned int key = function == 2 ? 0 : psp_tex_bitmap_key(*(long const *)(shader + (which ? 264 : 196)), 0);
+
+			if (!which && *(short const *)(shader + 42) != 0 && *(long const *)(shader + 216) != -1 &&
+				*(long const *)(shader + 216) != *(long const *)(shader + 196))
+				key = 0;
+			if (!key || scale <= 0.0f)
+				continue;
+			out->detail_key[which] = key;
+			out->detail_scale[which][0] = out->detail_scale[which][1] = scale;
+			if ((*(unsigned short const *)(shader + 108) & 1) && *(short const *)(key + 4) > 0 && *(short const *)(key + 6) > 0)
+			{
+				out->detail_scale[which][0] *= (float)*(short const *)((out->base_key & ~3u) + 4) / (float)*(short const *)(key + 4);
+				out->detail_scale[which][1] *= (float)*(short const *)((out->base_key & ~3u) + 6) / (float)*(short const *)(key + 6);
+			}
+		}
 	}
 	out->lightmap_key = 0;
 	if (lit && bsp->lightmap_group.index != NONE)
@@ -1314,8 +1392,8 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 	long lightmap_index, material_index, k, materials = 0, pooled = 0, wide = 0, unpacked = 0, most = 0, sorted = 1, drawn;
 	long most_all = 0, bake_walls = 0, bake_vertices = 0, bake_unpooled = 0;
 	unsigned int stride, bytes, at, vertex_bytes = 0, normal_bytes = 0, bake_bytes = 0, record_bytes, list_room = 0;
-	unsigned int *keys = NULL, cull, front;
-	long key_count = 0, slots = 0, listed = 0;
+	unsigned int *keys = NULL, cull, front, *dkeys = NULL;
+	long key_count = 0, slots = 0, listed = 0, dkey_count = 0;
 	float *scratch = NULL;
 	char *pack_bytes = NULL;
 	unsigned char *bits = NULL;
@@ -1358,12 +1436,14 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 	material_of = materials > 0 ? (struct structure_material **)malloc(materials * sizeof(*material_of)) : NULL;
 	bits = (unsigned char *)malloc(bsp->surfaces.count / 8 + 1);
 	keys = materials > 0 ? (unsigned int *)malloc(materials * 4 * sizeof(*keys)) : NULL;
-	if ((materials > 0 && (!material_of || !keys)) || !bits)
+	dkeys = materials > 0 ? (unsigned int *)malloc(materials * 6 * sizeof(*dkeys)) : NULL;
+	if ((materials > 0 && (!material_of || !keys || !dkeys)) || !bits)
 	{
 		platform_log("drawbox level: bsp %d: no memory for the walk", (int)bsp_index);
 		DRAWBOX_FREE(material_of);
 		DRAWBOX_FREE(bits);
 		DRAWBOX_FREE(keys);
+		DRAWBOX_FREE(dkeys);
 		return;
 	}
 	/* the bind slots' room: the distinct (key, kind) pairs, as material_state
@@ -1392,8 +1472,30 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 				key_count++;
 			}
 		}
+		/* d1-detail (a): the detail slots' room, the distinct (key, u, v) */
+		for (p = 0; p < 2; p++)
+		{
+			unsigned int triple[3];
+
+			if (!state.detail_key[p])
+				continue;
+			triple[0] = state.detail_key[p];
+			memcpy(&triple[1], &state.detail_scale[p][0], 4);
+			memcpy(&triple[2], &state.detail_scale[p][1], 4);
+			for (q = 0; q < dkey_count; q++)
+				if (dkeys[3 * q] == triple[0] && dkeys[3 * q + 1] == triple[1] && dkeys[3 * q + 2] == triple[2])
+					break;
+			if (q == dkey_count)
+			{
+				dkeys[3 * dkey_count] = triple[0];
+				dkeys[3 * dkey_count + 1] = triple[1];
+				dkeys[3 * dkey_count + 2] = triple[2];
+				dkey_count++;
+			}
+		}
 	}
 	DRAWBOX_FREE(keys);
+	DRAWBOX_FREE(dkeys);
 	slots = key_count;
 	if (material_of)
 		memset(material_of, 0, materials * sizeof(*material_of));
@@ -1423,6 +1525,7 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 		DRAWBOX_ALIGN(walk.chunks * sizeof(struct drawbox_chunk)) +
 		DRAWBOX_ALIGN(walk.chunks * DRAWBOX_BOX_SHORTS * sizeof(short)) + materials * DRAWBOX_MATRIX_WORDS * 4 +
 		DRAWBOX_ALIGN(slots * DRAWBOX_SLOT_KEY_WORDS * 4) + slots * DRAWBOX_SLOT_WORDS * 4 + DRAWBOX_FOG_ROOM +
+		DRAWBOX_ALIGN(dkey_count * DRAWBOX_DETAIL_KEY_WORDS * 4) + dkey_count * DRAWBOX_DETAIL_SLOT_WORDS * 4 +
 		DRAWBOX_ALIGN(materials * sizeof(unsigned short));
 	/* the lists' room: list_words_most a chunk, its PRIMs summed over the
 	 * chunks at most a chunk each more than the runs' whole */
@@ -1498,6 +1601,11 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 	level.slots = (unsigned int *)(level.block + at);
 	level.slot_room = slots;
 	at += slots * DRAWBOX_SLOT_WORDS * 4;
+	level.detail_keys = (unsigned int *)(level.block + at);
+	at += DRAWBOX_ALIGN(dkey_count * DRAWBOX_DETAIL_KEY_WORDS * 4);
+	level.detail_slots = (unsigned int *)(level.block + at);
+	level.detail_room = dkey_count;
+	at += dkey_count * DRAWBOX_DETAIL_SLOT_WORDS * 4;
 	/* the fog slot's own line: written here, then out of this CPU's cache
 	 * (written back and dropped), so only the uncached view touches it after */
 	level.fog_slot = (unsigned int *)(((unsigned int)(level.block + at) + 63u) & ~63u);
@@ -1540,6 +1648,8 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 		material_state(bsp, lightmap, material, address && lit, pool);
 		pool->base_slot_at = slot_at(pool->base_key, 0);
 		pool->lightmap_slot_at = slot_at(pool->lightmap_key, DRAWBOX_SLOT_LIGHTMAP);
+		pool->detail_slot_at[0] = detail_slot_at(pool->detail_key[0], pool->detail_scale[0][0], pool->detail_scale[0][1]);
+		pool->detail_slot_at[1] = detail_slot_at(pool->detail_key[1], pool->detail_scale[1][0], pool->detail_scale[1][1]);
 		/* d1-pass fault 3: a step line a pool call (c20's crash after pool 281's
 		 * line), with the keys (b30's untextured cliff: a base key 0 has no texture) */
 		if (steps)
