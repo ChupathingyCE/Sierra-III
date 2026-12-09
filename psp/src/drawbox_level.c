@@ -426,6 +426,9 @@ static int bake_noalpha, bake_nodepth;
 /* d1-lmprobe: "lmforce" bakes the lightmap pass's switch as two NOPs and
  * lightmap_switch_set returns at once; "lmsolid" bakes the pass solid magenta */
 static int bake_lmforce, bake_lmsolid;
+/* d1-lmraw: "lmraw" draws the lightmap pass with blend off (the raw texel);
+ * "lmdump" prints one 'lmdump:' set at the first switched-on chunk */
+static int bake_lmraw, bake_lmdump;
 #define GE_DEPTH_TEST 0x23
 /* round 3, b30's pale cover: "passnofog" bakes the GE's fog off for the whole
  * list (on again by pass_switches_restore). The fog plane can't be the cover:
@@ -513,10 +516,15 @@ static unsigned int bake_list(struct drawbox_chunk *chunk, unsigned int *w, unsi
 		*w++ = GE_CMD(GE_DEPTH_FUNC, GE_EQUAL);
 		*w++ = GE_CMD(GE_DEPTH_MASK, 1);
 		*w++ = GE_CMD(GE_FOG_COLOR, 0xffffff);
+		if (bake_lmraw)
+			*w++ = GE_CMD(GE_BLEND, 0); /* d1-lmraw: the texel (TFX_REPLACE) replaces the ground */
+		else
+		{
 		*w++ = GE_CMD(GE_BLEND_FUNC, GE_DST_COLOR | (GE_FIX << 4) | (GE_ADD << 8));
 		*w++ = GE_CMD(GE_BLEND_FIX_A, 0);
 		*w++ = GE_CMD(GE_BLEND_FIX_B, 0);
 		*w++ = GE_CMD(GE_BLEND, 1);
+		}
 		}
 		w = emit_address(w, GE_IADDR, indices);
 		w = emit_address(w, GE_VADDR, level.block + material->lightmap_at);
@@ -621,6 +629,47 @@ static struct { unsigned long frames, clusters, calls, skipped, binds, unbound, 
 /* drawbox_level_pass_prepare's calls: a slot's once-a-pass stamp (its key
  * record's word 3) */
 static unsigned long prepares;
+
+/* d1-lmraw "lmdump": once, at the first level pass after frame 300, for the
+ * first drawn chunk whose lightmap switch is on: its lightmap slot (keys[2],
+ * the words up to the RET), its first 4 lightmap vertices by its first 4
+ * indices and the first 16 bytes at keys[2], each read cached and uncached
+ * (| 0x40000000). One line each, under 500 chars (platform_log cuts at 512) */
+static int lmdump_done;
+static void lmdump_chunk(struct drawbox_chunk const *chunk, struct drawbox_material const *material)
+{
+	unsigned int slot_offset = material->lightmap_slot_at, i, j, n;
+	unsigned int const *keys, *w, *p, *u;
+	unsigned short const *index = (unsigned short const *)(level.block + chunk->index_at);
+	long k = (long)((slot_offset - (unsigned int)((char *)level.slots - level.block)) / (DRAWBOX_SLOT_WORDS * 4));
+
+	lmdump_done = 1;
+	keys = level.slot_keys + DRAWBOX_SLOT_KEY_WORDS * k;
+	w = level.slots + DRAWBOX_SLOT_WORDS * k;
+	for (n = 0; n < DRAWBOX_SLOT_WORDS - 1 && w[n] != GE_CMD(GE_RET, 0); n++)
+		;
+	platform_log("lmdump: slot %ld keys %08x %08x %08x %08x, %u words to RET", k, keys[0], keys[1], keys[2], keys[3], n + 1);
+	for (i = 0; i <= n && i < DRAWBOX_SLOT_WORDS; i += 8)
+		platform_log("lmdump: slot w%u %08x %08x %08x %08x %08x %08x %08x %08x", i, w[i], i + 1 <= n ? w[i + 1] : 0,
+			i + 2 <= n ? w[i + 2] : 0, i + 3 <= n ? w[i + 3] : 0, i + 4 <= n ? w[i + 4] : 0, i + 5 <= n ? w[i + 5] : 0,
+			i + 6 <= n ? w[i + 6] : 0, i + 7 <= n ? w[i + 7] : 0);
+	for (i = 0; i < 4 && i < (unsigned int)chunk->index_count; i++)
+	{
+		unsigned short const *c = (unsigned short const *)(level.block + material->lightmap_at) + (DRAWBOX_COMPACT_BYTES / 2) * index[i];
+		unsigned short const *c2 = (unsigned short const *)((unsigned int)c | 0x40000000u);
+
+		platform_log("lmdump: lmvert %u index %u at %08x cached/uncached halfwords:", i, (unsigned int)index[i], (unsigned int)c);
+		for (j = 0; j < DRAWBOX_COMPACT_BYTES / 2; j++)
+			platform_log("lmdump:   [%u] %04x %04x", j, (unsigned int)c[j], (unsigned int)c2[j]);
+	}
+	if (keys[2])
+	{
+		p = (unsigned int const *)keys[2];
+		u = (unsigned int const *)(keys[2] | 0x40000000u);
+		platform_log("lmdump: texels at %08x cached %08x %08x %08x %08x uncached %08x %08x %08x %08x", keys[2],
+			p[0], p[1], p[2], p[3], u[0], u[1], u[2], u[3]);
+	}
+}
 
 /* a bind slot (its offset into the block) brought up to date, once a frame:
  * its texture asked for (psp_tex_slot_words: brought in, counted used this
@@ -918,7 +967,7 @@ void drawbox_level_pass_prepare(short const *clusters, long cluster_count)
 					unsigned int const *sw = (unsigned int const *)(level.block + chunk->list_at) + chunk->lightmap_switch;
 
 					if (sw[1] == GE_CMD(GE_NOP, 0))
-						pass_counts.lmon++;
+						{ pass_counts.lmon++; if (bake_lmdump && !lmdump_done && pass_counts.frames > 300) lmdump_chunk(chunk, material); }
 					else
 						pass_counts.lmoff++;
 				}
@@ -1742,6 +1791,8 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 	 * its pixels solid magenta where its triangles pass the depth test */
 	bake_lmforce = psp_keep("lmforce");
 	bake_lmsolid = psp_keep("lmsolid");
+	bake_lmraw = psp_keep("lmraw");
+	bake_lmdump = psp_keep("lmdump");
 	for (k = 0; k < level.chunk_count; k++)
 	{
 		struct drawbox_chunk *chunk = &level.chunks[k];
