@@ -11144,6 +11144,7 @@ static unsigned int detail_neutral(unsigned int key)
 	return !old && psp_tex_palette16(key, &palette, &count) ? 0xFF7B7D7B : 0xFF808080;
 }
 
+#ifdef PSP_DRAWBOX
 /* d1-detail: the detail passes' per-frame inputs for the draw box's level pass
 (drawbox_level.c writes the GE words itself; nothing here calls pspgu). The
 values the old pass works out in psp_ge_draw_level's passes 3 and 4: the fade
@@ -11204,6 +11205,7 @@ unsigned int psp_ge_detail_neutral(unsigned int key)
 {
 	return detail_neutral(key);
 }
+#endif
 
 void psp_ge_level_detail(unsigned int primary_key, float primary_u, float primary_v,
 	unsigned int micro_key, float micro_u, float micro_v)
