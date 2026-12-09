@@ -21640,6 +21640,56 @@ FIXES_126["source/units/units.c#aimchange"] = [
 """),
 ]
 
+# up-b7 diagnostic (builder2/b7guard, never merged; lead 2026-12-09, task note):
+# the engine's two guards dfa66b21 made live at v0.9.2c (8e40f77b's, the
+# HALO_LINUX gate dropped) leave the PSP build, to see whether ticks 50498-50688
+# of c40 part because of them. units.c's is a no-op under RH1 above (change is
+# never NaN there) unless the keep word aimchangeold is set.
+FIXES_126["source/items/items.c#b7guard"] = [
+("""	/* port: a spin too small to divide by (a denormal: its axis infinite,
+	the item's rotation NaN, an assertion's halt - a host's message, fuzzed:
+	run_netns_online_test.sh hostfuzzh2), or not finite, is none */
+	if (!(angular_velocity_magnitude > 1.0e-6f && angular_velocity_magnitude < 1.0e6f))
+	{
+		if (angular_velocity_magnitude != 0.f)
+		{
+			item->object.angular_velocity.i = 0.f;
+			item->object.angular_velocity.j = 0.f;
+			item->object.angular_velocity.k = 0.f;
+		}
+		angular_velocity_magnitude = 0.f;
+	}
+""", """#ifndef HALO_PSP /* psp_fixups.py (b7guard): the guard off, as v0.9.1a had it */
+	/* port: a spin too small to divide by (a denormal: its axis infinite,
+	the item's rotation NaN, an assertion's halt - a host's message, fuzzed:
+	run_netns_online_test.sh hostfuzzh2), or not finite, is none */
+	if (!(angular_velocity_magnitude > 1.0e-6f && angular_velocity_magnitude < 1.0e6f))
+	{
+		if (angular_velocity_magnitude != 0.f)
+		{
+			item->object.angular_velocity.i = 0.f;
+			item->object.angular_velocity.j = 0.f;
+			item->object.angular_velocity.k = 0.f;
+		}
+		angular_velocity_magnitude = 0.f;
+	}
+#endif
+"""),
+]
+FIXES_126["source/units/units.c#b7guard"] = [
+("""			/* port: a unit with no aiming speed (a Halo 2 unit's, as made:
+			0/0) or a NaN aim changes nothing - the byte's cast was undefined */
+			if (!(change >= 0.f))
+				change = 0.f;
+""", """#ifndef HALO_PSP /* psp_fixups.py (b7guard): the guard off, as v0.9.1a had it */
+			/* port: a unit with no aiming speed (a Halo 2 unit's, as made:
+			0/0) or a NaN aim changes nothing - the byte's cast was undefined */
+			if (!(change >= 0.f))
+				change = 0.f;
+#endif
+"""),
+]
+
 FIXES_128 = {}
 # The collision log by user, for recon builds (PSP_DEBUG_TOOLS=1): Bungie's
 # log (collision_usage.c) counts and times every collision call by function
