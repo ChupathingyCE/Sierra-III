@@ -3921,6 +3921,14 @@ void psp_director_fly(float x, float y, float z, float fx, float fy, float fz)
 	director->camera_mode_index = _camera_flying;
 }
 #endif
+
+/* "pstatelog" (psp_pad.c's psp_pstate_tick): the camera mode, read only */
+#ifdef HALO_PSP
+int psp_director_mode(void)
+{
+	return (int)director_get(0)->camera_mode_index;
+}
+#endif
 '''
 
 

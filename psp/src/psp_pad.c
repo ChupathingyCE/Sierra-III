@@ -1438,6 +1438,37 @@ void psp_path_tick(void)
 	}
 }
 
+/* "pstatelog" (up-b8, log only): the local player's state parts, a line at
+each tick one of them changes (seat, weapon, flags, bsp, camera mode) and one
+every 30 ticks with position and look, for finding the first tick two builds
+play apart. Read only */
+int psp_director_mode(void); /* director.c (psp_fixups.py) */
+void psp_pstate_tick(void)
+{
+	static int on = -1, have;
+	static struct psp_path_state last;
+	static int last_mode = -99;
+	struct psp_path_state now;
+	int mode, changed;
+
+	if (on < 0)
+		on = psp_keep("pstatelog");
+	if (!on || !psp_path_state_get(&now))
+		return;
+	mode = psp_director_mode();
+	changed = !have || now.seat != last.seat || now.weapon != last.weapon || now.flags != last.flags ||
+		now.bsp != last.bsp || mode != last_mode;
+	if (changed || now.game_time % 30 == 0)
+	{
+		platform_log("pstate: t %ld %s seat %d weapon %d flags %d bsp %d cam %d pos %.2f %.2f %.2f yaw %.3f pitch %.3f",
+			now.game_time, changed ? "chg" : "tick", now.seat, now.weapon, now.flags, now.bsp, mode,
+			now.position[0], now.position[1], now.position[2], now.yaw, now.pitch);
+	}
+	last = now;
+	last_mode = mode;
+	have = 1;
+}
+
 /* the exit: the last window's lines, the path's last records written */
 void psp_path_exit(void)
 {
