@@ -57872,6 +57872,9 @@ static int psp_s4_mode = 0, psp_s4_probe = 0;
 int psp_s4_draws = 0; /* random_math.c's seed_random calls psp_s4_draw while it is set (s4walk) */
 int psp_s4_where = -1; /* object_new's s4new line: the loop's k, 1000 in S4, -1 elsewhere */
 int psp_s4_pending = 0; /* round 10: tails wait (a biped's pose recorded): random_math.c's global-seed draw flushes them first */
+/* round 12: keep word s4il makes the flush run each biped's pose and tail in turn (the engine's order: a later biped's pose is not yet made when an earlier one fires), by a range over the recorded list */
+static int psp_s4_il = 0;
+static short psp_s4_lo = 0, psp_s4_hi = -1;
 """),
 ("""		if (!psp_ep_defer(object_index, object))
 		{
@@ -57968,6 +57971,7 @@ static void psp_s4_arm(short k, struct object_header_datum *header)
 		psp_s4_mode = psp_keep("s4in4") ? 4 : psp_keep("s4in3") ? 3 : psp_keep("s4in2") ? 2 : psp_keep("s4in1") ? 1 : 0;
 		psp_s4_probe = psp_keep("s4walk") != 0;
 		psp_s4_draws = psp_s4_probe;
+		psp_s4_il = psp_keep("s4il") != 0;
 	}
 	psp_s4_seen += psp_s4_on > 0;
 	psp_s4_curk = k;
@@ -57992,7 +57996,7 @@ static __attribute__((noinline)) void psp_s4_pose(void)
 	struct object_header_datum *header;
 	short i;
 
-	for (i = 0; i < psp_s4_count; i++)
+	for (i = psp_s4_lo; i < (psp_s4_hi < 0 ? psp_s4_count : psp_s4_hi); i++)
 	{
 		if (psp_bipedstage_live(psp_s4_slot[i], &header))
 		{
@@ -58020,7 +58024,7 @@ static __attribute__((noinline)) void psp_s4_tail(void)
 	struct object_header_datum *header;
 	short i;
 
-	for (i = 0; i < psp_s4_count; i++)
+	for (i = psp_s4_lo; i < (psp_s4_hi < 0 ? psp_s4_count : psp_s4_hi); i++)
 	{
 		psp_s4_seed("tail", i);
 		if (psp_bipedstage_live(psp_s4_slot[i], &header))
@@ -58104,8 +58108,25 @@ __attribute__((noinline)) void psp_s4_flush(void)
 	psp_s4_cur = NONE;
 	psp_s4_where = 1000;
 	psp_s4_staged += psp_s4_count;
-	psp_s4_pose();
-	psp_s4_tail();
+	if (psp_s4_il)
+	{
+		short n = psp_s4_count, j;
+
+		for (j = 0; j < n; j++)
+		{
+			psp_s4_lo = j;
+			psp_s4_hi = j + 1;
+			psp_s4_pose();
+			psp_s4_tail();
+		}
+		psp_s4_lo = 0;
+		psp_s4_hi = -1;
+	}
+	else
+	{
+		psp_s4_pose();
+		psp_s4_tail();
+	}
 	psp_s4_count = 0;
 	psp_s4_where = where;
 	psp_s4_cur = cur;
@@ -58429,6 +58450,48 @@ static void trigger_create_projectiles(
 """,
  """				psp_s4_fire("new", weapon_index, owner_object_index, __builtin_return_address(0), NULL, 0, &data.forward, &data.up, &data.translational_velocity, error);
 				projectile_object_index= object_new(&data);
+"""),
+],
+"source/game/aim_assist.c#s4aim": [
+("""		/* Blend toward the autoaim target, then pin inside the deviation cone. */
+""",
+ """		{
+			extern long psp_s4_tick(void); /* (FIXES_S4POSE) round 12: what the player's aim reads, in the window: position, camera, target, collision direction */
+			long t = psp_s4_tick();
+
+			if (t >= 0)
+			{
+				void platform_psp_log(const char *format, ...);
+				unsigned long x[15], lv;
+
+				__builtin_memcpy(&x[0], position, 12);
+				__builtin_memcpy(&x[3], &camera_position, 12);
+				__builtin_memcpy(&x[6], &camera_direction, 12);
+				__builtin_memcpy(&x[9], &target_direction, 12);
+				__builtin_memcpy(&x[12], &collision_direction, 12);
+				__builtin_memcpy(&lv, &autoaim_level, 4);
+				platform_psp_log("s4aim: t %ld tgt %08lx lv %08lx pos %08lx %08lx %08lx cam %08lx %08lx %08lx dir %08lx %08lx %08lx tdir %08lx %08lx %08lx cdir %08lx %08lx %08lx",
+					t, (unsigned long)target_object_index, lv, x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7], x[8], x[9], x[10], x[11], x[12], x[13], x[14]);
+			}
+		}
+		/* Blend toward the autoaim target, then pin inside the deviation cone. */
+"""),
+("""			vector_from_points3d(position, &collision.point, &collision_direction);
+""",
+ """			{
+				extern long psp_s4_tick(void); /* (FIXES_S4POSE) round 12: the collision hit */
+				long t = psp_s4_tick();
+
+				if (t >= 0)
+				{
+					void platform_psp_log(const char *format, ...);
+					unsigned long p[3];
+
+					__builtin_memcpy(p, &collision.point, 12);
+					platform_psp_log("s4aim: t %ld hit %08lx %08lx %08lx", t, p[0], p[1], p[2]);
+				}
+			}
+			vector_from_points3d(position, &collision.point, &collision_direction);
 """),
 ],
 }
