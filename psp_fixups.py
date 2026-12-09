@@ -57868,26 +57868,42 @@ static __attribute__((noinline)) void psp_st_end(unsigned int now)
  """psp_features_found, psp_features_mark;
 int psp_gs_in;
 unsigned int psp_gs_us[3], psp_gs_calls, psp_gs_kept;
-static unsigned long psp_gs_t0;
+static unsigned int psp_gs_m, psp_gs_t0;
+extern unsigned int sceKernelGetSystemTimeLow(void); /* psp_microseconds() reads 0 under notimers (default) */
 #endif
 """),
 ("""		psp_features_calls++;
+		psp_features_mark = psp_microseconds();
 """,
  """		psp_features_calls++;
 		if (psp_gs_in)
+		{
 			psp_gs_calls++;
+			psp_gs_m = sceKernelGetSystemTimeLow();
+		}
+		psp_features_mark = psp_microseconds();
 """),
 ("""				psp_features_walk_us += now - psp_features_mark;
 """,
  """				psp_features_walk_us += now - psp_features_mark;
 				if (psp_gs_in)
-					psp_gs_us[0] += now - psp_features_mark;
+				{
+					unsigned int gst = sceKernelGetSystemTimeLow();
+
+					psp_gs_us[0] += gst - psp_gs_m;
+					psp_gs_m = gst;
+				}
 """),
 ("""			psp_features_bsp_us += now - psp_features_mark;
 """,
  """			psp_features_bsp_us += now - psp_features_mark;
 			if (psp_gs_in)
-				psp_gs_us[0] += now - psp_features_mark;
+			{
+				unsigned int gst = sceKernelGetSystemTimeLow();
+
+				psp_gs_us[0] += gst - psp_gs_m;
+				psp_gs_m = gst;
+			}
 """),
 ("""							psp_features_objects++;
 #endif
@@ -57895,7 +57911,7 @@ static unsigned long psp_gs_t0;
  """							psp_features_objects++;
 #endif
 							if (psp_gs_in)
-								psp_gs_t0 = psp_microseconds();
+								psp_gs_t0 = sceKernelGetSystemTimeLow();
 """),
 ("""height,
 								width,
@@ -57908,19 +57924,15 @@ static unsigned long psp_gs_t0;
 								features);
 							if (psp_gs_in)
 							{
-								psp_gs_us[2] += psp_microseconds() - psp_gs_t0;
+								psp_gs_us[2] += sceKernelGetSystemTimeLow() - psp_gs_t0;
 								psp_gs_kept++;
 							}
 """),
 ("""		psp_features_objects_us += psp_microseconds() - psp_features_mark;
 """,
- """		{
-			unsigned long gsnow = psp_microseconds();
-
-			psp_features_objects_us += gsnow - psp_features_mark;
-			if (psp_gs_in)
-				psp_gs_us[1] += gsnow - psp_features_mark;
-		}
+ """		psp_features_objects_us += psp_microseconds() - psp_features_mark;
+		if (psp_gs_in)
+			psp_gs_us[1] += sceKernelGetSystemTimeLow() - psp_gs_m;
 """),
 ]}
 
