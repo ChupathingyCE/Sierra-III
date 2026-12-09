@@ -12413,6 +12413,150 @@ void *psp_ge_list_take(int bytes)
 {
 	return list_take(bytes);
 }
+
+/* d1-wide cause 2: submerged_pass (the planar fog below the plane) for one of
+LEVEL's chunks. Only the old level draw ran it, so once b30's sea floor was
+pooled it came out unfogged (d1wide-emu4 on: 0 "level draws below the plane").
+Called right after the chunk's list and detail passes, the GE still on the
+material's matrix: the same triangles (kept and the cut's pieces for a crossing
+chunk, kept NULL: the whole run), the planar colour with the density at each
+vertex for alpha, depth equal. low, high: the chunk's box (world), NULL: not
+tested. Leaves blend off, depth GEQUAL and unmasked, texture off */
+void psp_ge_level_chunk_submerged(const unsigned short *indices, unsigned int index_count, const void *base_pool,
+	const float compact_origin[3], float step, const float *low, const float *high, const unsigned short *kept,
+	unsigned int kept_count, const void *corners, unsigned int corner_count)
+{
+	const struct compact_vertex *base = (const struct compact_vertex *)base_pool;
+	const struct ge_vertex *pieces_in = (const struct ge_vertex *)corners;
+	const float *n = submerged_plane;
+	struct submerged_short { unsigned int color; short x, y, z, pad; } *shorts = NULL;
+	struct submerged_float { unsigned int color; float x, y, z; } *pieces = NULL;
+	const unsigned short *draw = kept ? kept : indices;
+	unsigned int count = kept ? kept_count : index_count, lowest = 0xffffu, highest = 0, vertices = 0, i, start, at;
+	float eye_height;
+	int axis;
+
+	if (submerged_density <= 0.0f)
+		return;
+	if (submerged_cut_old < 0)
+		submerged_cut_old = psp_keep("submergedcutold") != 0;
+	if (!kept || submerged_cut_old || !pieces_in)
+		corner_count = 0;
+	if (count == 0 && corner_count == 0)
+		return;
+	if (low && high)
+	{
+		float lowest_height = -n[3];
+
+		for (axis = 0; axis < 3; axis++)
+			lowest_height += n[axis] * (n[axis] > 0.0f ? low[axis] : high[axis]);
+		if (lowest_height >= 0.0f)
+			return;
+	}
+	eye_height = n[0] * camera_eye[0] + n[1] * camera_eye[1] + n[2] * camera_eye[2] - n[3];
+	if (eye_height < 0.0f)
+		return;
+	start = ge_clock();
+	for (i = 0; i < count; i++)
+	{
+		if (draw[i] < lowest)
+			lowest = draw[i];
+		if (draw[i] > highest)
+			highest = draw[i];
+	}
+	if (count)
+		vertices = highest - lowest + 1;
+	submerged_draws++;
+	submerged_triangles += count / 3;
+	submerged_vertices += vertices;
+	if (submerged_old)
+	{
+		submerged_us += ge_clock() - start;
+		return;
+	}
+	if (vertices)
+		shorts = list_take((int)(vertices * sizeof(*shorts)));
+	if (corner_count)
+		pieces = list_take((int)(corner_count * sizeof(*pieces)));
+	if ((vertices && !shorts) || (corner_count && !pieces))
+	{
+		submerged_dropped++;
+		submerged_us += ge_clock() - start;
+		return;
+	}
+	for (i = 0; i < vertices + corner_count; i++)
+	{
+		float world[3], depth, density = 0.0f;
+		unsigned int color;
+
+		if (i < vertices)
+		{
+			const struct compact_vertex *v = &base[lowest + i];
+
+			world[0] = compact_origin[0] + (float)v->x * step;
+			world[1] = compact_origin[1] + (float)v->y * step;
+			world[2] = compact_origin[2] + (float)v->z * step;
+		}
+		else
+		{
+			/* the cut's corners are the lattice's q / 32768 */
+			const struct ge_vertex *v = &pieces_in[i - vertices];
+
+			world[0] = compact_origin[0] + v->x * 32768.0f * step;
+			world[1] = compact_origin[1] + v->y * 32768.0f * step;
+			world[2] = compact_origin[2] + v->z * 32768.0f * step;
+		}
+		depth = n[3] - (n[0] * world[0] + n[1] * world[1] + n[2] * world[2]);
+		if (depth > 0.0f)
+		{
+			float dx = world[0] - camera_eye[0], dy = world[1] - camera_eye[1], dz = world[2] - camera_eye[2];
+			float distance = sqrtf(dx * dx + dy * dy + dz * dz), a, b;
+
+			if (submerged_segment)
+				distance *= depth / (depth + eye_height);
+			a = depth * submerged_inverse_depth;
+			b = distance * submerged_inverse_distance;
+			density = submerged_density * (a < 1.0f ? a : 1.0f) * (b < 1.0f ? b : 1.0f);
+		}
+		color = ((unsigned int)(density * 255.0f + 0.5f) << 24) | submerged_color;
+		if (i < vertices)
+		{
+			const struct compact_vertex *v = &base[lowest + i];
+
+			shorts[i].color = color;
+			shorts[i].x = v->x;
+			shorts[i].y = v->y;
+			shorts[i].z = v->z;
+			shorts[i].pad = 0;
+		}
+		else
+		{
+			const struct ge_vertex *v = &pieces_in[i - vertices];
+
+			pieces[i - vertices].color = color;
+			pieces[i - vertices].x = v->x;
+			pieces[i - vertices].y = v->y;
+			pieces[i - vertices].z = v->z;
+		}
+	}
+	sceGuSendCommandi(0x1e /* texture */, 0);
+	sceGuDepthFunc(GU_EQUAL);
+	sceGuDepthMask(GU_TRUE);
+	sceGuBlendFunc(GU_ADD, GU_SRC_ALPHA, GU_ONE_MINUS_SRC_ALPHA, 0, 0);
+	sceGuSendCommandi(0x21 /* blend */, 1);
+	for (at = 0; at < count; at += 65535u)
+		sceGuDrawArray(GU_TRIANGLES, GU_COLOR_8888 | GU_VERTEX_16BIT | GU_INDEX_16BIT | GU_TRANSFORM_3D,
+			(int)(count - at > 65535u ? 65535u : count - at), draw + at, shorts - lowest);
+	if (corner_count)
+	{
+		sceGuDrawArray(GU_TRIANGLES, GU_COLOR_8888 | GU_VERTEX_32BITF | GU_TRANSFORM_3D, (int)corner_count, NULL, pieces);
+		submerged_cut_vertices += corner_count;
+	}
+	sceGuSendCommandi(0x21 /* blend */, 0);
+	sceGuDepthMask(GU_FALSE);
+	sceGuDepthFunc(GU_GEQUAL);
+	submerged_us += ge_clock() - start;
+}
 #endif
 
 /* ---------- objects: a model's parts, each drawn with one node's matrix

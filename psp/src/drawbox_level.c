@@ -143,6 +143,9 @@ unsigned int psp_geo_level_stride(void);
 int psp_tex_slot_words(unsigned int key, unsigned int *w, unsigned int *address, int *has_alpha);
 unsigned int psp_ge_fog_color_now(void);
 void psp_ge_fog_dist_now(float *near_d, float *far_d);
+void psp_ge_level_chunk_submerged(unsigned short const *indices, unsigned int index_count, void const *base_pool,
+	float const compact_origin[3], float step, float const *low, float const *high, unsigned short const *kept,
+	unsigned int kept_count, void const *corners, unsigned int corner_count);
 int psp_tex_size(unsigned int key, int *width, int *height);
 /* d1-detail: psp_ge.c's (psp_ge_detail_frame) */
 struct psp_ge_detail_frame_state
@@ -1416,6 +1419,31 @@ static int detail_chunk(struct drawbox_chunk const *chunk, struct drawbox_materi
 	return drawn;
 }
 
+/* d1-wide cause 2: a chunk's planar fog below the plane (psp_ge.c), after its
+ * list and detail passes, its box as chunk_detail_near makes it */
+static void submerged_chunk(struct drawbox_chunk const *chunk, struct drawbox_material const *material)
+{
+	float low[3], high[3];
+	int axis;
+
+	if (level.boxes)
+	{
+		short const *box = level.boxes + DRAWBOX_BOX_SHORTS * (chunk - level.chunks);
+
+		if (box[0] > box[3])
+			return;
+		for (axis = 0; axis < 3; axis++)
+		{
+			low[axis] = material->compact_origin[axis] + (float)box[axis] * material->step;
+			high[axis] = material->compact_origin[axis] + (float)box[3 + axis] * material->step;
+		}
+	}
+	psp_ge_level_chunk_submerged((unsigned short const *)(level.block + chunk->index_at), chunk->index_count,
+		level.block + material->base_at, material->compact_origin, material->step, level.boxes ? low : NULL,
+		level.boxes ? high : NULL, scratch_cut.kept, scratch_cut.kept ? scratch_cut.kept_count : 0,
+		scratch_cut.kept ? scratch_cut.corners[0] : NULL, scratch_cut.kept ? scratch_cut.corner_count : 0);
+}
+
 void drawbox_level_pass(short const *clusters, long cluster_count)
 {
 	long i;
@@ -1483,6 +1511,7 @@ void drawbox_level_pass(short const *clusters, long cluster_count)
 				else
 					pass_counts.detail_far++;
 			}
+			submerged_chunk(chunk, material);
 		}
 	}
 	if (calls)
