@@ -141,7 +141,7 @@ whole trees walked to their surface leaves; per leaf the distinct surfaces,
 their edge rings' distinct edges and those edges' start vertices. One line a
 bsp: leaves, sum and max per leaf, surfaces held by more than one leaf, and
 the bake's bytes (surface 20 = plane 16 + index 4, edge 24, vertex 16, leaf
-header 8) beside the bsp's own blocks' bytes. Block layout as the census's. */
+header 8; edge 12 since round 2, the packed edge) beside the bsp's own blocks' bytes. Block layout as the census's. */
 struct bakekb_leaf
 {
 	unsigned short flags;
@@ -149,10 +149,13 @@ struct bakekb_leaf
 	long first_reference;
 };
 
+/* the PSP build packs these three at 16 bits (psp_fixups.py FIXES_36 #packed:
+surface 8 B, edge 12 B, bsp2d reference 4 B; flags at bit 15); bsp2d nodes
+and leaves stay 32-bit */
 struct bakekb_reference
 {
-	long plane_designator;
-	long root_index;
+	short plane_designator;
+	short root_index;
 };
 
 struct bakekb_bsp2d_node
@@ -163,17 +166,17 @@ struct bakekb_bsp2d_node
 
 struct bakekb_surface
 {
-	long plane_designator;
-	long first_edge;
+	short plane_designator;
+	unsigned short first_edge;
 	unsigned char flags, breakable;
 	short material;
 };
 
 struct bakekb_edge
 {
-	long vertices[2];
-	long edges[2];
-	long surfaces[2];
+	unsigned short vertices[2];
+	unsigned short edges[2];
+	unsigned short surfaces[2];
 };
 
 static int bakekb_on = -1;
@@ -227,7 +230,10 @@ void psp_bakekb(const void *collision_bsp)
 
 			if (index < 0 || index >= reference_count)
 				continue;
-			stack[sp++] = references[index].root_index;
+			/* the 16-bit root's leaf flag (bit 15) to the 32-bit convention (PSP_DESIGNATOR) */
+			stack[sp++] = references[index].root_index < 0 ?
+				(long)(0x80000000UL | (unsigned long)(references[index].root_index & 0x7FFF)) :
+				(long)references[index].root_index;
 			while (sp > 0 && guard-- > 0)
 			{
 				int child = (int)stack[--sp];
@@ -292,15 +298,15 @@ void psp_bakekb(const void *collision_bsp)
 	platform_log("bakekb: bsp %08x leaves %ld used %ld surf sum %lu max %lu edge sum %lu max %lu vert sum %lu max %lu "
 		"surfdup %lu distinct %lu bakeB %lu (hdr %lu surf %lu edge %lu vert %lu)",
 		(unsigned int)collision_bsp, leaf_count, used, sum_s, max_s, sum_e, max_e, sum_v, max_v, over, distinct,
-		(unsigned long)leaf_count * 8 + sum_s * 20 + sum_e * 24 + sum_v * 16, (unsigned long)leaf_count * 8,
-		sum_s * 20, sum_e * 24, sum_v * 16);
+		(unsigned long)leaf_count * 8 + sum_s * 20 + sum_e * 12 + sum_v * 16, (unsigned long)leaf_count * 8,
+		sum_s * 20, sum_e * 12, sum_v * 16);
 	platform_log("bakekb own: bsp %08x ownB %lu (b3n %lu b3p %lu lf %lu ref %lu b2n %lu surf %lu edge %lu vert %lu)",
 		(unsigned int)collision_bsp,
-		(unsigned long)b[0].count * 12 + b[1].count * 16 + leaf_count * 8 + reference_count * 8 + node_count * 20 +
-			surface_count * 12 + edge_count * 24 + vertex_count * 16,
+		(unsigned long)b[0].count * 12 + b[1].count * 16 + leaf_count * 8 + reference_count * 4 + node_count * 20 +
+			surface_count * 8 + edge_count * 12 + vertex_count * 16,
 		(unsigned long)b[0].count * 12, (unsigned long)b[1].count * 16, (unsigned long)leaf_count * 8,
-		(unsigned long)reference_count * 8, (unsigned long)node_count * 20, (unsigned long)surface_count * 12,
-		(unsigned long)edge_count * 24, (unsigned long)vertex_count * 16);
+		(unsigned long)reference_count * 4, (unsigned long)node_count * 20, (unsigned long)surface_count * 8,
+		(unsigned long)edge_count * 12, (unsigned long)vertex_count * 16);
 done:
 	free(surface_stamp);
 	free(edge_stamp);
