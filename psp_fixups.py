@@ -58976,8 +58976,11 @@ if os.environ.get("PSP_DRAWBOX", "") == "1" and os.environ.get("PSP_DRAWBOX_HOOK
 		{
 			/* psp_fixups.py (FIXES_DRAWBOX): LEVEL's opaque chunks of the visible clusters */
 			void psp_ge_level_pass(short const *clusters, long cluster_count);
+			void drawbox_level_glow_time(float seconds);
 			short psp_drawbox_clusters[MAXIMUM_RENDERED_CLUSTERS];
 			short psp_drawbox_k;
+
+			drawbox_level_glow_time(global_frame_parameters.game_time_sec);
 
 			for (psp_drawbox_k = 0; psp_drawbox_k < render.rendered_cluster_count; psp_drawbox_k++)
 				psp_drawbox_clusters[psp_drawbox_k] = render.rendered_clusters[psp_drawbox_k].cluster_index;
