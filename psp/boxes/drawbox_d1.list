@@ -60,20 +60,20 @@ angle_sort	-	psp_ge.c	level kind (d1-upkept); inlined (no symbol [M]). Callers: 
 # psp_ge_level_carve (:8793)	-	psp_geo_map_opened (psp_geo.c:1814). Not on drawbox.upstream: called at map open only [D]; 692 B in 46171928448 [M]. Its calls to carve_let_go_copies (:8800) and carve_grow (:8835) go with the body
 # psp_ge_level_carve_suspend (:9076)	36	psp_geo_suspend (psp_geo.c:1852)
 #
-# staying callers of deleted rows: caller<TAB>line:callee compiled out under PSP_DRAWBOX<TAB>note
-# defer_replay	1764:psp_ge_level_detail 1770:psp_ge_draw_level 1800:psp_ge_queue_level_transparent	the replay's level cases; the function stays
-# frame_end_show	26857:level_stream_get 27151:carve_report	also compile out 26878 level_streams_trim, 26879 arena_frame_end, 26880 level_copies_follow, 26882 stream_room_frame_end: the only calls into the functions below marked 'dead'
-# psp_ge_forget_level	17495:stream_free 17496:stream_free 17497:copy_free 17498:copy_free 17499:copy_free 17500:copy_free	the function stays
-# psp_ge_forget_map	17538:carve_close	the function stays
-# gr_place	8403:room_of	stays (kept HUD section); in the line's place an address inside LEVEL's block answers GR_LEVEL (the ruling)
-# compact_build	7559:copy_alloc 7561:copy_alloc 7564:copy_free 7565:copy_free	dead: its only call is level_stream_get :10081. If d1-bake reuses it, its allocator and these frees must be LEVEL's
-# level_copy_follow	9850:level_reach 9850:carve_holds 9871:vm_level_note 9875:vm_level_note 9878:level_layers_follow	dead: only call level_copies_follow :22222
-# level_streams_trim	22199:level_stream_let_go_oldest	dead: only call frame_end_show :26878
-# stream_room_frame_end	10107:rooms_free 10111:room_of 10129:rooms_free 10129:level_stream_let_go_oldest 10167:level_stream_get 10188:carve_report	dead: only call frame_end_show :26882
-# arena_frame_end	9089:carve_frame_end 9127:carve_frame_grow	dead: only call frame_end_show :26879
-# arena_compact	8172:vm_level_move	dead: calls arena_frame_end :9119, stream_room_frame_end :10139
-# carve_compact_up	8219:vm_level_move	dead: only call arena_frame_end :9111
-# arena_migrate_piece	8255:room_of 8257:rooms_take 8264:vm_level_move	dead: only call arena_migrate :8292, itself only from arena_frame_end :9125
+# staying callers of deleted rows: caller<TAB>line:callee compiled out under PSP_DRAWBOX<TAB>note (line:callee at Sierra-III 0527b0e6, d1-delete's base; the notes' lines are f2565eb6's)
+# defer_replay	1799:psp_ge_level_detail 1805:psp_ge_draw_level 1835:psp_ge_queue_level_transparent	the replay's level cases; the function stays
+# frame_end_show	29857:level_stream_get 29859:level_stream_get 30176:carve_report	also compile out 26878 level_streams_trim, 26879 arena_frame_end, 26880 level_copies_follow, 26882 stream_room_frame_end: the only calls into the functions below marked 'dead'
+# psp_ge_forget_level	18495:stream_free 18496:stream_free 18497:copy_free 18498:copy_free 18499:copy_free 18500:copy_free	the function stays
+# psp_ge_forget_map	18538:carve_close	the function stays
+# gr_place	8582:room_of	stays (kept HUD section); in the line's place an address inside LEVEL's block answers GR_LEVEL (the ruling)
+# compact_build	7713:copy_alloc 7715:copy_alloc 7718:copy_free 7719:copy_free	dead: its only call is level_stream_get :10081. If d1-bake reuses it, its allocator and these frees must be LEVEL's
+# level_copy_follow	10140:level_reach 10140:carve_holds 10161:vm_level_note 10165:vm_level_note 10168:level_layers_follow	dead: only call level_copies_follow :22222
+# level_streams_trim	24815:level_stream_let_go_oldest	dead: only call frame_end_show :26878
+# stream_room_frame_end	10410:rooms_free 10414:room_of 10436:rooms_free 10436:level_stream_let_go_oldest 10477:level_stream_get 10498:carve_report	dead: only call frame_end_show :26882
+# arena_frame_end	9271:carve_frame_end 9309:carve_frame_grow	dead: only call frame_end_show :26879
+# arena_compact	8351:vm_level_move	dead: calls arena_frame_end :9119, stream_room_frame_end :10139
+# carve_compact_up	8398:vm_level_move	dead: only call arena_frame_end :9111
+# arena_migrate_piece	8434:room_of 8436:rooms_take 8443:vm_level_move	dead: only call arena_migrate :8292, itself only from arena_frame_end :9125
 #
 # not named by a task, for the foreman (not summed): arena_size, arena_take, room_give, stream_room_need, stream_size are drawbox.upstream rows of the same arena; level_copy_follow and the other 'dead' callers above aren't deleted rows. Other cold-headed functions may be missing from drawbox.upstream the same way as the three above [U]
 #

@@ -758,16 +758,20 @@ int psp_tex_shader_angle_tints(unsigned int shader, unsigned int *face, unsigned
 unsigned int psp_tex_shader_tint(unsigned int shader, int *flags);
 int psp_tex_resident(unsigned int key);
 void psp_ge_window_target(int target);
+#if !defined(PSP_DRAWBOX) /* d1-delete (drawbox_d1.list) */
 void psp_ge_level_detail(unsigned int primary_key, float primary_u, float primary_v,
 	unsigned int micro_key, float micro_u, float micro_v);
+#endif
 void psp_ge_level_glow(unsigned int primary_key, float const *primary, unsigned int secondary_key,
 	float const *secondary);
 static void level_glow_set(unsigned int primary_key, unsigned int primary_color, unsigned int secondary_key,
 	unsigned int secondary_color);
 static unsigned int abgr_from_rgb(float const *rgb);
+#if !defined(PSP_DRAWBOX) /* d1-delete (drawbox_d1.list) */
 void psp_ge_draw_level(const void *vertices, const void *lightmap_vertices, int vertex_count,
 	const unsigned short *indices, long triangle_count, unsigned int color,
 	unsigned int base_key, unsigned int lightmap_key, int alpha_tested);
+#endif
 int psp_ge_contrail(void const *vertices, int vertex_count, unsigned int bitmap_key, short blend);
 void psp_ge_zoom_mask(unsigned int key, unsigned int strength);
 void psp_ge_sky(int on);
@@ -777,9 +781,11 @@ void psp_ge_widget_texture(unsigned int key);
 void psp_ge_widget_occlusion(int visible);
 void psp_ge_widget_sprite(float const *point, float radius, float scale_x, float scale_y, float rotation,
 	unsigned long color);
+#if !defined(PSP_DRAWBOX) /* d1-delete (drawbox_d1.list) */
 void psp_ge_queue_level_transparent(const void *vertices, int vertex_count, const unsigned short *indices,
 	long triangle_count, unsigned int key, float u_scale, float v_scale, float u_offset, float v_offset, short blend,
 	const float *centroid);
+#endif
 void psp_ge_hud_zoom(float zoom);
 void psp_ge_ui_centered(int centered);
 void psp_ge_ui_space(int width, int height);
@@ -1797,16 +1803,20 @@ static void defer_replay(const defer_word *buffer, unsigned int used, int on_me)
 		case DEFER_WINDOW_TARGET:
 			psp_ge_window_target(w[0].i);
 			break;
+#if !defined(PSP_DRAWBOX) /* d1-delete: the replay's level cases go (drawbox_d1.list) */
 		case DEFER_LEVEL_DETAIL:
 			psp_ge_level_detail(w[0].u, w[1].f, w[2].f, w[3].u, w[4].f, w[5].f);
 			break;
+#endif
 		case DEFER_LEVEL_GLOW:
 			level_glow_set(w[0].u, w[1].u, w[2].u, w[3].u);
 			break;
+#if !defined(PSP_DRAWBOX)
 		case DEFER_DRAW_LEVEL:
 			psp_ge_draw_level(w[0].p, w[1].p, w[2].i, (const unsigned short *)w[3].p, w[4].i, w[5].u, w[6].u, w[7].u,
 				w[8].i);
 			break;
+#endif
 		case DEFER_SKY:
 			psp_ge_sky(w[0].i);
 			break;
@@ -1832,12 +1842,14 @@ static void defer_replay(const defer_word *buffer, unsigned int used, int on_me)
 		case DEFER_WIDGET_SPRITE:
 			psp_ge_widget_sprite(defer_copy_back(w + 5, &rest, 3), w[0].f, w[1].f, w[2].f, w[3].f, w[4].u);
 			break;
+#if !defined(PSP_DRAWBOX)
 		case DEFER_QUEUE_LEVEL_TRANSPARENT:
 			overlay_answers = w[14].i ? (const unsigned char *)(w + 15) : NULL;
 			psp_ge_queue_level_transparent(w[0].p, w[1].i, (const unsigned short *)w[2].p, w[3].i, w[4].u, w[5].f,
 				w[6].f, w[7].f, w[8].f, (short)w[9].i, defer_copy_back(w + 10, &rest, 3));
 			overlay_answers = NULL;
 			break;
+#endif
 		case DEFER_HUD_ZOOM:
 			psp_ge_hud_zoom(w[0].f);
 			break;
@@ -10833,6 +10845,7 @@ after the wait (whole lines of their own). The ME's part is at most half a
 draw */
 static unsigned char me_slant_out[ANGLE_TRIANGLES / 2] __attribute__((aligned(64)));
 
+#if !defined(PSP_DRAWBOX) /* d1-delete: slant_decide to angle_sort go, the level kind's sort (drawbox_d1.list) */
 /* the words, read once. Cold, like the other once-only and rare paths
 below: the hand-over's code, each draw's, stays fewer cache lines */
 static __attribute__((noinline, cold)) void slant_decide(void)
@@ -11043,6 +11056,7 @@ static const unsigned short *angle_sort(const struct ge_vertex *stream, const un
 	}
 	return sorted;
 }
+#endif /* d1-delete: slant_decide to angle_sort */
 
 /* one pass over the kept triangles (a list of indices into the stream) and
 the cut-up ones (camera-space corners, drawn with no view matrix) */
@@ -11260,6 +11274,7 @@ unsigned int psp_ge_detail_neutral(unsigned int key)
 }
 #endif
 
+#if !defined(PSP_DRAWBOX) /* d1-delete: the level kind's detail state goes (drawbox_d1.list) */
 void psp_ge_level_detail(unsigned int primary_key, float primary_u, float primary_v,
 	unsigned int micro_key, float micro_u, float micro_v)
 {
@@ -11270,6 +11285,7 @@ void psp_ge_level_detail(unsigned int primary_key, float primary_u, float primar
 	detail_key[0] = primary_key; detail_u[0] = primary_u; detail_v[0] = primary_v;
 	detail_key[1] = micro_key; detail_u[1] = micro_u; detail_v[1] = micro_v;
 }
+#endif
 
 /* a level shader's self-illumination (psp_fixups.py works out the two colours
 its illumination map's red and green weigh, as the Xbox does; texpack.py,
@@ -11536,6 +11552,7 @@ static void submerged_pass(const struct level_stream *stream, const unsigned sho
 	submerged_us += ge_clock() - start;
 }
 
+#if !defined(PSP_DRAWBOX) /* d1-delete: level_glow_pass, psp_ge_draw_level_body go (drawbox_d1.list) */
 static void level_glow_pass(const struct level_stream *stream, const unsigned short *draw, long kept_count,
 	struct cut_store *pieces, int cut_count, float slope, int textured)
 {
@@ -12183,6 +12200,7 @@ static void psp_ge_draw_level_body(const void *vertices, const void *lightmap_ve
 	triangles_this_frame += kept_count;
 	part_add(3);
 }
+#endif /* d1-delete: level_glow_pass, psp_ge_draw_level_body */
 
 /* "levelpretouch" (on; levelpretouchoff): a level draw without its copy
 gets it built now, as its record is written. The Media Engine's replay
@@ -12199,6 +12217,7 @@ pretouch did, and the see-through fallback's level_stream_get calls by why */
 static unsigned long dbo_calls, dbo_built;
 static unsigned long dbo_fb_missed, dbo_fb_no_room, dbo_fb_other;
 #endif
+#if !defined(PSP_DRAWBOX) /* d1-delete: level_pretouch, psp_ge_draw_level go (drawbox_d1.list) */
 static void level_pretouch(const void *vertices, const void *lightmap_vertices, int vertex_count, unsigned int key)
 {
 	static int level_pretouch_on = -1;
@@ -12249,6 +12268,7 @@ void psp_ge_draw_level(const void *vertices, const void *lightmap_vertices, int 
 	ge_category = 0;
 	ge_entry_us[0] += ge_clock() - start;
 }
+#endif /* d1-delete: level_pretouch, psp_ge_draw_level */
 
 #ifdef PSP_DRAWBOX
 /* d1-pass step 4b: the draw box's level pass (drawbox_level_pass: the visible
@@ -29892,6 +29912,7 @@ static void frame_end_show(void)
 		{
 			int k;
 
+#if !defined(PSP_DRAWBOX) /* d1-delete: no copies to build (drawbox_d1.list's frame_end_show row) */
 			for (k = 0; k < streams_wanted_count; k++)
 			{
 				stream_asked_texture = streams_wanted[k].texture;
@@ -29903,6 +29924,7 @@ static void frame_end_show(void)
 				level_stream_get(streams_wanted[k].vertices, streams_wanted[k].lightmap_vertices, streams_wanted[k].count);
 #endif
 			}
+#endif
 			streams_wanted_count = 0;
 			/* the see-through level triangles it wanted asked */
 			for (k = 0; k < walls_wanted_count; k++)
@@ -29940,12 +29962,14 @@ static void frame_end_show(void)
 			}
 			converts_wanted_count = 0;
 		}
+#if !defined(PSP_DRAWBOX) /* d1-delete: the copies' trim, arena, follow and room go (drawbox_d1.list) */
 		if (psp_geo_open_count())
 			level_streams_trim();
 		arena_frame_end(); /* build 111: compaction, the heap's copies brought back */
 		level_copies_follow();
 		if (stream_room > 0)
 			stream_room_frame_end(); /* after the move: a copy built now takes level_origin */
+#endif
 		ge_hot.stream_frame++;
 #if defined(PSP_SEEDUMP)
 		seedump_arm(ge_hot.stream_frame); /* before the frame's calls are recorded, so before the ME replays them */
@@ -30217,7 +30241,9 @@ static void frame_end_show(void)
 			platform_log("GE: the copies' arena: %lu of %u KB used, largest free %u KB; let go for room %lu; pieces to the heap %lu (%lu there now), kept off the heap's reserve %lu (tables %lu); compacted %lu times, %lu KB; brought back %lu",
 				ARENA_ROOM->used / 1024, ARENA_ROOM->bytes / 1024, arena_largest / 1024, arena_let_go, arena_from_heap, arena_heap_live,
 				copy_reserve_refused, heap_reserve_refused, arena_compactions, arena_moved_kb, arena_migrated);
+#if !defined(PSP_DRAWBOX) /* d1-delete: the carve goes (drawbox_d1.list) */
 			carve_report();
+#endif
 		}
 		platform_log("GE: widget sprites %lu (%lu begun, %lu untextured; %lu of %lu flare answers clear, %lu rays cast, %lu answers kept); change colour passes %lu (%lu left out, the map not resident), self-illumination %lu (%lu with glow maps, %lu clamped, %lu without a glow map: unlit); meter palettes %lu worked out, %lu reused; HUD quads %lu us a frame (with the see-through flush inside), characters %lu (picture changed %lu times)",
 			widget_sprites, widget_begins, widget_untextured, occlusion_visible, occlusion_tests, psp_occlusion_rays_cast, psp_occlusion_rays_kept, change_passes, change_unbound, glow_passes, glow_mapped, glow_clamped, glow_unmapped, meter_worked, meter_reused, hud_quad_us / (frames ? frames : 1), text_us / (frames ? frames : 1), text_changes);
