@@ -429,6 +429,9 @@ static int bake_lmforce, bake_lmsolid;
 /* d1-lmraw: "lmraw" draws the lightmap pass with blend off (the raw texel);
  * "lmdump" prints one 'lmdump:' set at the first switched-on chunk */
 static int bake_lmraw, bake_lmdump;
+/* d1-lmblend: blend-vs-input split (swap factors, add, flat grey, dither) */
+static int bake_lmswap, bake_lmadd, bake_lmgrey, bake_lmdither;
+#define GE_DITHER_ENABLE 0x20
 #define GE_DEPTH_TEST 0x23
 /* round 3, b30's pale cover: "passnofog" bakes the GE's fog off for the whole
  * list (on again by pass_switches_restore). The fog plane can't be the cover:
@@ -520,15 +523,32 @@ static unsigned int bake_list(struct drawbox_chunk *chunk, unsigned int *w, unsi
 			*w++ = GE_CMD(GE_BLEND, 0); /* d1-lmraw: the texel (TFX_REPLACE) replaces the ground */
 		else
 		{
-		*w++ = GE_CMD(GE_BLEND_FUNC, GE_DST_COLOR | (GE_FIX << 4) | (GE_ADD << 8));
-		*w++ = GE_CMD(GE_BLEND_FIX_A, 0);
-		*w++ = GE_CMD(GE_BLEND_FIX_B, 0);
+		/* d1-lmblend (diagnostic): each keep word changes only the blend words */
+		if (bake_lmswap)
+			*w++ = GE_CMD(GE_BLEND_FUNC, GE_FIX | (0 << 4) | (GE_ADD << 8)); /* dst x src, the other way round */
+		else if (bake_lmadd)
+			*w++ = GE_CMD(GE_BLEND_FUNC, GE_FIX | (GE_FIX << 4) | (GE_ADD << 8)); /* src + dst */
+		else
+			*w++ = GE_CMD(GE_BLEND_FUNC, GE_DST_COLOR | (GE_FIX << 4) | (GE_ADD << 8));
+		*w++ = GE_CMD(GE_BLEND_FIX_A, bake_lmadd ? 0xffffff : 0);
+		*w++ = GE_CMD(GE_BLEND_FIX_B, bake_lmadd ? 0xffffff : 0);
+		if (bake_lmgrey)
+		{
+			/* a known source: texture off, flat 0x808080, the ground should halve */
+			*w++ = GE_CMD(GE_TEXTURE, 0);
+			*w++ = GE_CMD(GE_AMBIENT_COLOR, 0x808080);
+			*w++ = GE_CMD(GE_AMBIENT_ALPHA, 0xFF);
+		}
+		if (bake_lmdither)
+			*w++ = GE_CMD(GE_DITHER_ENABLE, 1);
 		*w++ = GE_CMD(GE_BLEND, 1);
 		}
 		}
 		w = emit_address(w, GE_IADDR, indices);
 		w = emit_address(w, GE_VADDR, level.block + material->lightmap_at);
 		w = emit_prims(w, chunk->index_count);
+		if (bake_lmdither)
+			*w++ = GE_CMD(GE_DITHER_ENABLE, 0);
 		*w++ = GE_CMD(GE_BLEND, 0);
 		w = emit_address(w, GE_CALL, level.fog_slot);
 		*w++ = GE_CMD(GE_DEPTH_MASK, 0);
@@ -1793,6 +1813,10 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 	bake_lmsolid = psp_keep("lmsolid");
 	bake_lmraw = psp_keep("lmraw");
 	bake_lmdump = psp_keep("lmdump");
+	bake_lmswap = psp_keep("lmswap");
+	bake_lmadd = psp_keep("lmadd");
+	bake_lmgrey = psp_keep("lmgrey");
+	bake_lmdither = psp_keep("lmdither");
 	for (k = 0; k < level.chunk_count; k++)
 	{
 		struct drawbox_chunk *chunk = &level.chunks[k];
