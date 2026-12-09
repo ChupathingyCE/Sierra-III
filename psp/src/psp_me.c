@@ -1091,19 +1091,27 @@ struct aicol_stats
 	unsigned int audio_cycles, audio_mixes;   /* audio blocks mixed in the AI's yields */
 	unsigned int ring_cycles, ring_drains;    /* the ring drained there (audio mixed inside a drain included) */
 	unsigned int render_cycles, render_jobs;  /* render jobs served there (menestrender) */
-	unsigned int pad[10];
+	/* aisplit (task me2-aisplit; psp_fixups.py FIXES_AISPLIT's hooks in the
+	AI pass): the actors' copy-in, think (less the nested work in its yields),
+	copy-out cycles, the stops and the actors, summed (kinds 6-10), and the
+	game ticks since the last AI job's pass (a value, the job's own) */
+	unsigned int split_in, split_think, split_out, split_stops, split_actors;
+	unsigned int split_ticks, pad[4];
 } __attribute__((aligned(64)));
 static struct aicol_stats aicol PSP_AIME_ME_SIDE = { 0 };
 
 /* the main CPU's side, at each AI job's collection: the job's nested share
 is the counters' growth since the last one, so its own time less nested and
 the worsts are a job's, never a window's */
-#define AICOL_KINDS 6 /* aicol_stats' six counters, in its order */
+#define AICOL_KINDS 11 /* aicol_stats' counters, in its order: the six nested kinds, then aisplit's five sums */
 static struct
 {
 	unsigned int seen[AICOL_KINDS], whole_worst, less_worst, nested_worst;
 	unsigned long jobs, wait_worst_us;
 	unsigned long long whole_cycles, less_cycles, wait_us, kind[AICOL_KINDS];
+	/* aisplit: jobs and their less-nested cycles by the ticks since the last job's pass: 1 (or none), 2, 3, 4 and more */
+	unsigned long tjobs[4];
+	unsigned long long tless[4];
 } aicol_main;
 
 static void aicol_collect(unsigned int cycles, unsigned long waited)
@@ -1121,6 +1129,12 @@ static void aicol_collect(unsigned int cycles, unsigned long waited)
 	less = cycles > job ? cycles - job : 0;
 	for (k = 0; k < AICOL_KINDS; k++)
 		aicol_main.seen[k] = now[k];
+	{
+		unsigned int ticks = a[11], bucket = ticks < 2 ? 0 : ticks > 4 ? 3 : ticks - 1;
+
+		aicol_main.tjobs[bucket]++;
+		aicol_main.tless[bucket] += less;
+	}
 	aicol_main.jobs++;
 	aicol_main.whole_cycles += cycles;
 	aicol_main.less_cycles += less;
@@ -1133,6 +1147,54 @@ static void aicol_collect(unsigned int cycles, unsigned long waited)
 		aicol_main.nested_worst = job;
 	if (waited > aicol_main.wait_worst_us)
 		aicol_main.wait_worst_us = waited;
+}
+
+/* aisplit's ME side, called from the AI pass's hooks in actors.c (psp_fixups.py
+FIXES_AISPLIT, built only with PSP_MEAICOL=1) and counting only on the ME: an
+actor's marks 0 (before the copy-in), 1 (copy-in done), 2 (think over: the
+actor returned or the stop landed) and 3 (copy-out done), each with the nested
+kinds' running sum at it; the actor's end adds its three parts. The marks are
+statics, not the hook's registers: a stop jumps back into that frame */
+static PSP_AIME_ME_SIDE unsigned int aisplit_mark[4], aisplit_nest[4], aisplit_last_pass;
+static PSP_AIME_ME_SIDE int aisplit_have_last = 0;
+
+void psp_aisplit_mark(int k)
+{
+	if (!psp_on_me())
+		return;
+	if (k == 0)
+		aisplit_mark[3] = 0; /* no copy-out yet: a stop the stack guard took has none timed */
+	aisplit_mark[k] = me_cycles();
+	aisplit_nest[k] = aicol.audio_cycles + aicol.ring_cycles + aicol.render_cycles;
+}
+
+/* stopped: the stop landed (mark 3 taken); early: the actor was saved but left to
+the tick (the copy holds too few props), so only its copy-in counts */
+void psp_aisplit_done(int stopped, int early)
+{
+	if (!psp_on_me())
+		return;
+	aicol.split_in += aisplit_mark[1] - aisplit_mark[0];
+	if (!early)
+		aicol.split_think += (aisplit_mark[2] - aisplit_mark[1]) - (aisplit_nest[2] - aisplit_nest[1]);
+	if (stopped)
+	{
+		if (aisplit_mark[3])
+			aicol.split_out += aisplit_mark[3] - aisplit_mark[2];
+		aicol.split_stops++;
+	}
+	aicol.split_actors++;
+}
+
+/* the AI pass's start: the ticks since the last pass of an AI job (0 for the
+first, or after the clock went back) */
+void psp_aisplit_job(long now)
+{
+	if (!psp_on_me())
+		return;
+	aicol.split_ticks = aisplit_have_last && now > (long)aisplit_last_pass ? (unsigned int)(now - (long)aisplit_last_pass) : 0;
+	aisplit_last_pass = (unsigned int)now;
+	aisplit_have_last = 1;
 }
 #endif
 
@@ -6083,6 +6145,28 @@ void psp_me_report(void)
 		else
 			platform_log("ME: aicol: no AI job collected with the ME's clock in this window (%lu ai jobs in the slot's count)",
 				stats[ME_SLOT_AI].jobs);
+		if (aicol_main.jobs && aicol_main.kind[10] && me_cycles_per_us > 0.0f)
+		{
+			/* aisplit: a job's copy-in, think (less nested) and copy-out, the rest of its
+			less-nested time, the actors a job, and the jobs by the ticks since the last */
+			float rate = me_cycles_per_us, jobs = (float)aicol_main.jobs, tj[4], tl[4];
+			long long rest = (long long)aicol_main.less_cycles - (long long)aicol_main.kind[6] -
+				(long long)aicol_main.kind[7] - (long long)aicol_main.kind[8];
+			unsigned long actors10 = (unsigned long)((float)aicol_main.kind[10] * 10.0f / jobs + 0.5f);
+			int b;
+
+			for (b = 0; b < 4; b++)
+			{
+				tj[b] = (float)aicol_main.tjobs[b];
+				tl[b] = tj[b] > 0.0f ? (float)aicol_main.tless[b] / rate / tj[b] : 0.0f;
+			}
+			platform_log("ME: aisplit: jobs %lu; us a job: copy-in %lu, think %lu, copy-out %lu (%lu stops), rest %ld (less nested - copy-in - think - copy-out); actors a job %lu.%lu; by ticks a job 1/2/3/4+: jobs %lu/%lu/%lu/%lu, less nested us a job %lu/%lu/%lu/%lu",
+				aicol_main.jobs, (unsigned long)((float)aicol_main.kind[6] / rate / jobs),
+				(unsigned long)((float)aicol_main.kind[7] / rate / jobs), (unsigned long)((float)aicol_main.kind[8] / rate / jobs),
+				(unsigned long)aicol_main.kind[9], (long)((float)rest / rate / jobs), actors10 / 10, actors10 % 10,
+				aicol_main.tjobs[0], aicol_main.tjobs[1], aicol_main.tjobs[2], aicol_main.tjobs[3],
+				(unsigned long)tl[0], (unsigned long)tl[1], (unsigned long)tl[2], (unsigned long)tl[3]);
+		}
 		{
 			unsigned int seen[AICOL_KINDS];
 
