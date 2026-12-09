@@ -57,6 +57,9 @@ void *psp_ge_list_take(int bytes);
  * old lightmap draw's &material->vertices), so the old draw skips it (d1-pass
  * step 4b) */
 int drawbox_level_drawn(void const *vertex_buffer);
+/* d1-delete: 1 when an address (uncached bit cleared) lies in LEVEL's block
+ * (gereads' GR_LEVEL, the old arena's room_of in gr_place) */
+int drawbox_level_holds(unsigned int address);
 /* psp_ge.c: the pass as the GE layer's call, written down with the frame's
  * other draws (gedefer) and carried out in their order (d1-pass step 4b) */
 void psp_ge_level_pass(short const *clusters, long cluster_count);

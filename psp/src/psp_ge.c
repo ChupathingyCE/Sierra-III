@@ -160,6 +160,7 @@ static void copy_free(void *pointer);
 
 /* the arrays the GE reads (the float copies): benchrun's VRAM room first.
 owner: the field that will hold the address (the arena moves blocks) */
+#if !defined(PSP_DRAWBOX) /* d1-delete: the copies' allocator goes (drawbox_d1.list) */
 static void *stream_alloc(unsigned int bytes, void **owner)
 {
 	if (level_vram)
@@ -186,6 +187,7 @@ static void stream_free(void *pointer)
 	vm_level_forget(pointer);
 	copy_free(pointer);
 }
+#endif
 static int list_bytes = DISPLAY_LIST_BYTES;
 
 /* build 93: benchrun's bus tests. The CPU builds every frame the same way;
@@ -5469,6 +5471,7 @@ static inline float level_snap(float x)
 }
 
 /* whether every position of a box (world) is exact from origin */
+#if !defined(PSP_DRAWBOX) /* d1-delete: the copies' origin goes (drawbox_d1.list) */
 static int level_reach(const float *low, const float *high, const float *origin)
 {
 	int k;
@@ -5478,6 +5481,7 @@ static int level_reach(const float *low, const float *high, const float *origin)
 			return 0;
 	return 1;
 }
+#endif
 
 /* level_origin re-centred on the lattice point nearest the eye, once the eye
 has moved LEVEL_ORIGIN_SLACK from it on any axis */
@@ -7702,6 +7706,7 @@ writes the 16-bit copies CBASE, CLIGHTMAP (NULL with no lightmap) */
 
 /* builds a stream's 16-bit copies, snapping its float copies to the lattice;
 0 when the material is too wide for the lattice (it stays in floats) */
+#if !defined(PSP_DRAWBOX) /* d1-delete: only level_stream_get built copies (drawbox_d1.list, dead) */
 static int compact_build(struct level_stream *stream)
 {
 	float low[3], high[3], umax = 1e-6f, vmax = 1e-6f;
@@ -7726,6 +7731,7 @@ static int compact_build(struct level_stream *stream)
 	compact_streams++;
 	return 1;
 }
+#endif
 
 #if defined(PSP_DRAWBOX)
 #include "drawbox_level.h"
@@ -8012,6 +8018,7 @@ static int room_open(const struct copy_room *room)
 }
 
 /* the room whose range holds pointer, open or not; NULL: the heap or VRAM */
+#if !defined(PSP_DRAWBOX) /* d1-delete: the arena goes (drawbox_d1.list) */
 static struct copy_room *room_of(const void *pointer)
 {
 	const char *p = pointer;
@@ -8022,6 +8029,7 @@ static struct copy_room *room_of(const void *pointer)
 			return &rooms[k];
 	return NULL;
 }
+#endif
 
 /* one free block, the whole room */
 static void room_reset(struct copy_room *room)
@@ -8168,6 +8176,7 @@ static void *arena_take(struct copy_room *room, unsigned int size, void **owner)
 }
 
 /* the arena first; the carve only for what the arena can't hold */
+#if !defined(PSP_DRAWBOX) /* d1-delete: rooms_take, copy_alloc go (drawbox_d1.list) */
 static void *rooms_take(unsigned int size, void **owner)
 {
 	void *pointer = size <= ARENA_ROOM->bytes ? arena_take(ARENA_ROOM, size, owner) : NULL;
@@ -8246,6 +8255,7 @@ static void *copy_alloc(unsigned int bytes, void **owner)
 		carve_want += size;
 	return pointer;
 }
+#endif
 
 /* a used block given back to its room, merged with free neighbours */
 static void room_give(struct copy_room *room, struct arena_block *block)
@@ -8273,6 +8283,7 @@ static void room_give(struct copy_room *room, struct arena_block *block)
 		next->previous = block->size;
 }
 
+#if !defined(PSP_DRAWBOX) /* d1-delete: copy_free (listed) to arena_migrate (dead: only arena_frame_end) go */
 static void copy_free(void *pointer)
 {
 	struct copy_room *room;
@@ -8481,6 +8492,7 @@ static void __attribute__((cold)) arena_migrate(void)
 		}
 	}
 }
+#endif
 
 /* at the frame's end, after the trim (the GE has finished the frame). The
 arena's housekeeping is marked cold: rare, compiled for size, kept out of the
@@ -8579,8 +8591,13 @@ static int gr_place(unsigned int address)
 	if (display_list && a >= ((unsigned int)display_list & ~0x40000000u) &&
 		a < ((unsigned int)display_list & ~0x40000000u) + (unsigned int)display_list_size)
 		return GR_LIST;
+#if defined(PSP_DRAWBOX)
+	if (drawbox_level_holds(a)) /* d1-delete: LEVEL's block in the copies' arena's place */
+		return GR_LEVEL;
+#else
 	if (room_of((const void *)a))
 		return GR_LEVEL;
+#endif
 	psp_geo_range(&geo_start, &geo_end);
 	if ((geo_end > geo_start && a >= (geo_start & ~0x40000000u) && a < (geo_end & ~0x40000000u)) || psp_geo_holds(a))
 		return GR_GEOMETRY;
@@ -8894,6 +8911,7 @@ static unsigned int __attribute__((cold)) room_largest(struct copy_room *room, u
 }
 
 /* what the open rooms have free */
+#if !defined(PSP_DRAWBOX) /* d1-delete: rooms_free, carve_holds, carve_let_go_copies, carve_frame_end go (drawbox_d1.list) */
 static unsigned int rooms_free(void)
 {
 	unsigned int bytes = 0;
@@ -8968,12 +8986,19 @@ static void __attribute__((cold)) carve_frame_end(void)
 	carve_lost = 0;
 	platform_log("GE: the level carve back after a sleep: the %d copies it held let go, built again as drawn", dropped);
 }
+#endif
 
 /* the map's tags are loaded and its geometry cache placed (psp_geo.c):
 whether this map may carve, and how much. Nothing is taken yet. The copies of
 the last map are gone (psp_ge_forget_map) */
 void psp_ge_level_carve(int carve_from_textures)
 {
+#if defined(PSP_DRAWBOX)
+	/* d1-delete: emptied (drawbox_d1.list): the carve took texture RAM only
+	for the copies, which go */
+	(void)carve_from_textures;
+}
+#else
 	extern int psp_showcase_map;
 	int kb = psp_keep_number("levelcarve", LEVEL_CARVE_DEFAULT_KB);
 
@@ -9028,8 +9053,10 @@ void psp_ge_level_carve(int carve_from_textures)
 		}
 	}
 }
+#endif
 
 /* the carve given back whole to the texture cache; its copies let go */
+#if !defined(PSP_DRAWBOX) /* d1-delete: carve_release to carve_report go (drawbox_d1.list) */
 static void carve_release(void)
 {
 	if (!CARVE_ROOM->start)
@@ -9252,15 +9279,19 @@ static void __attribute__((cold)) carve_report(void)
 		platform_log("GE: carveshare: %lu steps lent to the textures, %lu taken back within %d frames of a lending; %lu upward compactions",
 			carve_shares, carve_retakes, CARVE_RETAKE_FRAMES, carve_share_compactions);
 }
+#endif
 
 /* the power callback's thread, before the PSP sleeps: the carve goes back to
 the system with the texture RAM cache */
 void psp_ge_level_carve_suspend(void)
 {
+#if !defined(PSP_DRAWBOX) /* d1-delete: emptied (drawbox_d1.list) */
 	if (CARVE_ROOM->start)
 		carve_lost = 1;
+#endif
 }
 
+#if !defined(PSP_DRAWBOX) /* d1-delete: dead, only frame_end_show called it (drawbox_d1.list) */
 static void __attribute__((cold)) arena_frame_end(void)
 {
 	unsigned int free_total[2], largest[2];
@@ -9308,6 +9339,7 @@ static void __attribute__((cold)) arena_frame_end(void)
 	}
 	carve_frame_grow();
 }
+#endif
 
 /* level_stream_get's question: 1 when the material waits for room (its draw
 skips it). The frame end's own build passes */
@@ -10099,6 +10131,7 @@ static struct level_stream *level_stream_find(const void *vertices);
 /* "levelpretouch" (psp_ge_draw_level): copies built as their draws were written down, and those without room */
 static unsigned long level_pretouches = 0, level_pretouch_missed = 0;
 
+#if !defined(PSP_DRAWBOX) /* d1-delete: level_layers_follow, level_copy_follow (dead), level_stream_get, stream_room_frame_end (dead) go (drawbox_d1.list) */
 /* a wall's stencil layers given from its copy's origin: they lie on the
 wall's pieces, drawn with depth EQUAL, so they take the same snapped
 positions from the same origin. Main CPU only, when nothing reads them */
@@ -10500,6 +10533,7 @@ static void __attribute__((cold)) stream_room_frame_end(void)
 		stream_room_log_frame = ge_hot.stream_frame;
 	}
 }
+#endif
 
 int psp_tex_bind(unsigned int key, int *has_alpha);
 int psp_tex_bind_texels(unsigned int key, int *has_alpha);
@@ -14178,6 +14212,7 @@ those releases its copy (the quarantine covers a list the GE is still
 drawing), so a stale copy is never drawn. The same bytes: the same pixels */
 static PSP_MAIN_SIDE int vm_level_on = -1;
 
+#if !defined(PSP_DRAWBOX) /* d1-delete: vm_level_note, vm_level_forget, vm_level_move go (drawbox_d1.list) */
 /* a level stream just written (built, or its origin moved): its copy, if
 any, no longer holds its bytes */
 static void vm_level_note(void *vertices, unsigned int bytes)
@@ -14229,6 +14264,7 @@ static void vm_level_move(void *from, void *to)
 	vm_level_forget(from);
 	vm_level_note(to, bytes);
 }
+#endif
 
 /* the gate: the copy's address for a buffer that has a good one */
 static const void *vm_redirect(const void *vertices, int count)
@@ -18490,6 +18526,7 @@ void psp_ge_forget_level(void)
 
 	if (vm_on > 0)
 		vm_on = -1; /* build 116: vrammodels' tables again at the next frame */
+#if !defined(PSP_DRAWBOX) /* d1-delete: no copies to free (drawbox_d1.list's psp_ge_forget_level row) */
 	for (index = 0; index < LEVEL_STREAMS; index++)
 	{
 		stream_free(level_streams[index].base);
@@ -18499,6 +18536,9 @@ void psp_ge_forget_level(void)
 		copy_free(level_streams[index].compact_base);
 		copy_free(level_streams[index].compact_lightmap);
 	}
+#else
+	(void)index;
+#endif
 	memset(level_streams, 0, sizeof(level_streams));
 	vram_vertex_next = 0; /* build 103 */
 	/* build 64: the overlays' on-a-wall answers belong to this BSP */
@@ -18535,7 +18575,9 @@ void psp_ge_forget_map(void)
 	converted_sweep_mark = CONVERTED_BUFFERS / 4; /* build 112 */
 	converted_count = reconverted_count = skinned_parts = skin_batches = skin_bytes = skin_failures = 0;
 	psp_ge_forget_level();
+#if !defined(PSP_DRAWBOX) /* d1-delete: the carve goes (drawbox_d1.list's psp_ge_forget_map row) */
 	carve_close();
+#endif
 	/* build 87: the last map's stencil bake (the next map's pack brings its own) */
 	bake_forget();
 }
@@ -24742,6 +24784,7 @@ int psp_ge_level_vertex_lighting(unsigned int key, int vertex_index, unsigned in
 }
 #endif
 
+#if !defined(PSP_DRAWBOX) /* d1-delete: level_stream_let_go, _oldest (listed), level_streams_trim, level_copies_follow (dead) go */
 /* build 68: with a geometry pack open, the copies over their budget: the
 least recently drawn go, never one drawn this frame. Open addressing can't
 drop a slot without breaking the chains through it, so a dropped slot keeps
@@ -24839,6 +24882,7 @@ static void level_copies_follow(void)
 	}
 	level_move_us += sceKernelGetSystemTimeLow() - start;
 }
+#endif
 
 /* A receiving vertex's corner, worked out once per shadow draw instead of
 once per triangle that uses it: the receivers come as an index list, and

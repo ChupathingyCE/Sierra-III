@@ -36,6 +36,7 @@ void drawbox_level_pass(short const *clusters, long cluster_count) { (void)clust
 void drawbox_level_pass_prepare(short const *clusters, long cluster_count) { (void)clusters; (void)cluster_count; }
 void drawbox_level_pass_counts(unsigned long counts[13]) { counts[0] = counts[1] = counts[2] = counts[3] = counts[4] = counts[5] = counts[6] = counts[7] = counts[8] = counts[9] = counts[10] = counts[11] = counts[12] = 0; }
 int drawbox_level_drawn(void const *vertex_buffer) { (void)vertex_buffer; return 0; }
+int drawbox_level_holds(unsigned int address) { (void)address; return 0; }
 int drawbox_level_get_texcoords(unsigned int key, int vertex_index, float *uv, float *lightmap_uv)
 { (void)key; (void)vertex_index; (void)uv; (void)lightmap_uv; return 0; }
 int drawbox_level_get_vertex_lighting(unsigned int key, int vertex_index, unsigned int *normal, unsigned int *radiosity)
@@ -1739,6 +1740,16 @@ void drawbox_level_pass_counts(unsigned long counts[13])
 	counts[4] = pass_counts.binds;
 	counts[5] = pass_counts.unbound;
 	counts[6] = pass_counts.switches;
+}
+
+/* d1-delete: 1 when an address (uncached bit cleared) lies in LEVEL's block,
+ * for gereads' GR_LEVEL in the old copies' arena's place (drawbox_d1.list's
+ * gr_place row) */
+int drawbox_level_holds(unsigned int address)
+{
+	unsigned int start = (unsigned int)level.block & ~0x40000000u;
+
+	return level.block && address >= start && address < start + level.bytes;
 }
 
 /* d1-pass step 4b: 1 when the level pass draws the material whose vertex
