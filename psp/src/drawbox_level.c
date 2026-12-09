@@ -582,6 +582,7 @@ static int bake_nofog;
  * for an A/B side; read at bake, on the main CPU (the pass may be the ME's) */
 static int pass_nocut;
 static int pass_noslope; /* "d1nobaseslope" (base_level) */
+static int pass_unboundlm; /* "d1unboundlm" (lightmap_switch_set) */
 /* GU_TEXTURE_32BITF | GU_VERTEX_32BITF | GU_TRANSFORM_3D: struct ge_vertex,
  * the cut's pieces, drawn without indices */
 #define GE_FLOAT_VTYPE ((3u << 0) | (3u << 7))
@@ -887,7 +888,8 @@ static void slot_refresh(unsigned int slot_offset)
  * order that keeps every middle state whole for a list the GE may still be
  * drawing: on, the JUMP first (a lone BASE is harmless, every address word
  * after it sets its own); off, the BASE first, then the JUMP */
-static void lightmap_switch_set(struct drawbox_chunk const *chunk, unsigned int slot_offset)
+static void lightmap_switch_set(struct drawbox_chunk const *chunk, unsigned int slot_offset,
+	unsigned int base_slot_offset)
 {
 	unsigned int *list, *at, *keys, off[2];
 	long k;
@@ -898,6 +900,21 @@ static void lightmap_switch_set(struct drawbox_chunk const *chunk, unsigned int 
 	k = (long)((slot_offset - (unsigned int)((char *)level.slots - level.block)) / (DRAWBOX_SLOT_WORDS * 4));
 	keys = level.slot_keys + DRAWBOX_SLOT_KEY_WORDS * k;
 	on = keys[2] != 0;
+	/* d1-wide round 11 (c20's dark panels): the old draw runs no lightmap pass
+	 * unless the base is textured; over an unbound base the pass multiplies
+	 * the flat colour onto itself. "d1unboundlm" runs it anyway, as before */
+	if (on && !pass_unboundlm && (base_slot_offset == DRAWBOX_NONE || level.slot_keys[DRAWBOX_SLOT_KEY_WORDS *
+			((base_slot_offset - (unsigned int)((char *)level.slots - level.block)) / (DRAWBOX_SLOT_WORDS * 4)) + 2] == 0))
+	{
+		static int said;
+
+		on = 0;
+		if (!said)
+		{
+			said = 1;
+			platform_log("d1unboundlm: a lightmap pass jumped, its base unbound");
+		}
+	}
 	list = (unsigned int *)(level.block + chunk->list_at);
 	at = list + chunk->lightmap_switch;
 	is_on = at[1] == GE_CMD(GE_NOP, 0);
@@ -1330,7 +1347,7 @@ void drawbox_level_pass_prepare(short const *clusters, long cluster_count)
 			if (material->lightmap_at != DRAWBOX_NONE)
 			{
 				slot_refresh(material->lightmap_slot_at);
-				lightmap_switch_set(chunk, material->lightmap_slot_at);
+				lightmap_switch_set(chunk, material->lightmap_slot_at, material->base_slot_at);
 			}
 			if (detail_on)
 			{
@@ -2505,6 +2522,7 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 	pass_nocut = psp_keep("passnocut");
 	bake_nouvoff = psp_keep("d1nouvoff");
 	pass_noslope = psp_keep("d1nobaseslope");
+	pass_unboundlm = psp_keep("d1unboundlm");
 	for (k = 0; k < level.chunk_count; k++)
 	{
 		struct drawbox_chunk *chunk = &level.chunks[k];
