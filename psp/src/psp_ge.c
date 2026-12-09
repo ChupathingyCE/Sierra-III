@@ -27154,8 +27154,10 @@ static const float *decal_origin(void)
 	return level_local > 0 && level_origin_set ? level_origin : world_origin;
 }
 
+#if !defined(PSP_DRAWBOX)
 /* a plane's texture matrix (world to the decal's coordinates) and the model
-matrix, for drawing a level copy's own positions */
+matrix, for drawing a level copy's own positions. d1-decaloff: out under
+PSP_DRAWBOX with decal_project_draw, its only caller */
 static void decal_project_copy(const struct decal_plane *g, const float *origin)
 {
 	ScePspFMatrix4 m;
@@ -27172,6 +27174,7 @@ static void decal_project_copy(const struct decal_plane *g, const float *origin)
 	sceGuSetMatrix(GU_TEXTURE, &m);
 	level_model(origin);
 }
+#endif
 
 /* decal_project_hit for a copy's positions */
 static int decal_project_hit_copy(const float *origin, const float *a, const float *b, const float *c,
@@ -27189,6 +27192,9 @@ static int decal_project_hit_copy(const float *origin, const float *a, const flo
 	return decal_project_hit(w[0], w[1], w[2], g);
 }
 
+#if !defined(PSP_DRAWBOX)
+/* d1-decaloff (decisions.md 2026-12-07 22:3x, option i): out under
+PSP_DRAWBOX; the decal draws its own quads (psp_ge_decal_body) */
 static int decal_project_draw(const unsigned char *in, int quad_count)
 {
 	struct decal_plane planes[8];
@@ -27448,6 +27454,7 @@ static int decal_project_draw(const unsigned char *in, int quad_count)
 	}
 	return triangles;
 }
+#endif
 
 static void psp_ge_decal_body(void const *vertices, int quad_count, unsigned int key, short blend, unsigned long color,
 	int intensity, int alpha_tested, int permanent)
@@ -27761,11 +27768,13 @@ static void psp_ge_decal_body(void const *vertices, int quad_count, unsigned int
 	sceGuFog(fog_near, fog_far, fog);
 	sceGuColor(fragment);
 	level_model(origin);
+#if !defined(PSP_DRAWBOX)
 	if (permanent && decal_project && level_compact <= 0 &&
 		(project_start = decal_clock(), project_done = decal_project_draw(in, original_quads),
 		decal_project_us += (decal_clock() - project_start) * DECAL_TIMED_ONE_IN, project_done))
 		;
 	else
+#endif
 	{
 		if (permanent && decal_project)
 			decals_project_fallback++;
