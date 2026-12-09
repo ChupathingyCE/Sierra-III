@@ -57871,6 +57871,7 @@ s4walk (psp_s4_probe) logs, on or off at game ticks 872-875, each M-loop biped's
 static int psp_s4_mode = 0, psp_s4_probe = 0;
 int psp_s4_draws = 0; /* random_math.c's seed_random calls psp_s4_draw while it is set (s4walk) */
 int psp_s4_where = -1; /* object_new's s4new line: the loop's k, 1000 in S4, -1 elsewhere */
+int psp_s4_pending = 0; /* round 10: tails wait (a biped's pose recorded): random_math.c's global-seed draw flushes them first */
 """),
 ("""		if (!psp_ep_defer(object_index, object))
 		{
@@ -57937,6 +57938,7 @@ int psp_s4_where = -1; /* object_new's s4new line: the loop's k, 1000 in S4, -1 
 			}
 			psp_s4_slot[psp_s4_count] = psp_s4_curk;
 			psp_s4_skipped[psp_s4_count++] = (unsigned char)psp_pose_skipped;
+			psp_s4_pending = 1;
 			return TRUE;
 		}
 		if (!TEST_FLAG(object->object.flags, _object_do_not_recompute_node_matrices_bit) && !psp_pose_skipped &&
@@ -58085,6 +58087,29 @@ static unsigned long psp_s4_hash(long object_index)
 	return hash;
 }
 
+/* s4pose round 10: the first global-seed draw after a biped's pose was recorded runs S4 and the tail for the bipeds walked so far,
+then the draw: the order the engine has (a biped's whole update, then the next biped's). Called from random_math.c's draws. */
+static int psp_s4_nflush;
+
+__attribute__((noinline)) void psp_s4_flush(void)
+{
+	int where = psp_s4_where;
+	long cur = psp_s4_cur;
+
+	psp_s4_pending = 0; /* the tail's own draws don't flush */
+	if (!psp_s4_count)
+		return;
+	psp_s4_cur = NONE;
+	psp_s4_where = 1000;
+	psp_s4_staged += psp_s4_count;
+	psp_s4_pose();
+	psp_s4_tail();
+	psp_s4_count = 0;
+	psp_s4_where = where;
+	psp_s4_cur = cur;
+	psp_s4_nflush++;
+}
+
 static __attribute__((noinline)) void psp_s4_walk_log(const char *tag, short k, long object_index)
 {
 	struct object_header_datum *header;
@@ -58177,7 +58202,8 @@ static __attribute__((noinline)) void psp_s4_end_log(void)
 	int i;
 
 	if (psp_s4_tick() >= 0)
-		platform_psp_log("s4seed: end t %ld seed %08lx draws %d", (long)game_time_get(), get_random_seed(), psp_s4_ndraw);
+		platform_psp_log("s4seed: end t %ld seed %08lx draws %d flushes %d", (long)game_time_get(), get_random_seed(), psp_s4_ndraw, psp_s4_nflush);
+	psp_s4_nflush = 0;
 
 	for (i = 0; i < psp_s4_pjn; i++)
 		psp_s4_dump("s4end", psp_s4_pj[i]);
@@ -58202,6 +58228,7 @@ static void psp_bipedstage_run(void)
 """,
  """	if (psp_s4_on > 0)
 		psp_s4_window();
+	psp_s4_pending = 0;
 	psp_s4_where = 1000;
 	if (psp_s4_count)
 	{
@@ -58285,9 +58312,13 @@ boolean projectile_update(
  """unsigned short seed_random(
 	unsigned long *seed)
 {
-	extern int psp_s4_draws; /* (FIXES_S4POSE) s4walk round 8: a draw from the global seed is logged at tick 874 */
-	extern void psp_s4_draw(unsigned long before, unsigned long after);
-	unsigned long before = *seed;
+	extern int psp_s4_draws, psp_s4_pending; /* (FIXES_S4POSE) s4walk round 8: a draw from the global seed is logged at tick 874 */
+	extern void psp_s4_draw(unsigned long before, unsigned long after), psp_s4_flush(void);
+	unsigned long before;
+
+	if (psp_s4_pending && seed == &random_math_globals.global_random_seed)
+		psp_s4_flush(); /* round 10: the bipeds walked so far finish first */
+	before = *seed;
 
 	*seed = *seed*RANDOM_A+RANDOM_C;
 	if (psp_s4_draws && seed == &random_math_globals.global_random_seed)
@@ -58305,9 +58336,13 @@ boolean projectile_update(
  """real real_seed_random(
 	unsigned long *seed)
 {
-	extern int psp_s4_draws; /* (FIXES_S4POSE) s4walk round 9: this draw has its own step of the generator */
-	extern void psp_s4_draw(unsigned long before, unsigned long after);
-	unsigned long before = *seed;
+	extern int psp_s4_draws, psp_s4_pending; /* (FIXES_S4POSE) s4walk round 9: this draw has its own step of the generator */
+	extern void psp_s4_draw(unsigned long before, unsigned long after), psp_s4_flush(void);
+	unsigned long before;
+
+	if (psp_s4_pending && seed == &random_math_globals.global_random_seed)
+		psp_s4_flush(); /* round 10 */
+	before = *seed;
 
 	*seed = *seed*RANDOM_A+RANDOM_C;
 	if (psp_s4_draws && seed == &random_math_globals.global_random_seed)
