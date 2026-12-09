@@ -642,6 +642,33 @@ static void chunk_uv_offset(struct drawbox_chunk const *chunk, struct drawbox_ma
 		offset[axis] = -floorf((float)(low[axis] + high[axis]) * (0.5f / 32768.0f) * material->uv_scale[axis] + 0.5f);
 }
 
+/* d1-glowwalk: the glow pass's texture offset each frame, chunk_uv_offset's
+ * formula over 8 sampled indices (step index_count/8+1) instead of every one
+ * (c20 draws ~42 glow chunks a frame). Any whole number of repeats draws the
+ * same under REPEAT, so the sample's middle need only be near the chunk's; 0
+ * under d1nouvoff, as the base's */
+static void glow_uv_offset(struct drawbox_chunk const *chunk, struct drawbox_material const *material, float offset[2])
+{
+	short const *pool = (short const *)(level.block + material->base_at);
+	unsigned short const *index = (unsigned short const *)(level.block + chunk->index_at);
+	int low[2] = {32767, 32767}, high[2] = {-32768, -32768}, axis;
+	unsigned int i, step = chunk->index_count / 8 + 1;
+
+	offset[0] = offset[1] = 0.0f;
+	if (bake_nouvoff)
+		return;
+	for (i = 0; i < chunk->index_count; i += step)
+		for (axis = 0; axis < 2; axis++)
+		{
+			int q = pool[5 * index[i] + axis];
+
+			if (q < low[axis]) low[axis] = q;
+			if (q > high[axis]) high[axis] = q;
+		}
+	for (axis = 0; axis < 2; axis++)
+		offset[axis] = -floorf((float)(low[axis] + high[axis]) * (0.5f / 32768.0f) * material->uv_scale[axis] + 0.5f);
+}
+
 static unsigned int bake_list(struct drawbox_chunk *chunk, unsigned int *w, unsigned int cull, unsigned int front)
 {
 	struct drawbox_material const *material = &level.materials[chunk->material];
@@ -1718,12 +1745,13 @@ void drawbox_level_pass(short const *clusters, long cluster_count)
 
 				if (colors[0] || colors[1])
 				{
-					/* as level_glow_pass: the base's coordinates (uv_shift: the
-					 * list's baked offset, 0 under d1nouvoff) and its level of
-					 * detail (the base slope); detail left the frame's mode */
+					/* as level_glow_pass: the base's coordinates (uv_shift: an
+					 * offset of whole repeats from 8 sampled indices, 0 under
+					 * d1nouvoff) and its level of detail (the base slope);
+					 * detail left the frame's mode */
 					float uv_offset[2];
 
-					chunk_uv_offset(chunk, material, uv_offset);
+					glow_uv_offset(chunk, material, uv_offset);
 					if (slope > 0.0f)
 					{
 						sceGuSendCommandi(GE_TEX_SLOPE, (int)(ge_float(slope) & 0xffffffu));
