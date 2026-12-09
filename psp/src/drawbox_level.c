@@ -147,11 +147,12 @@ void psp_ge_fog_dist_now(float *near_d, float *far_d);
 extern real periodic_function_evaluate(short function, real input);
 void psp_ge_level_glow_colors(void const *shader, float const *primary, float const *secondary, unsigned int out[2]);
 void psp_ge_level_chunk_glow(void const *shader, unsigned int const colors[2], float const uv_scale[2],
-	void const *base_pool, unsigned short const *indices, unsigned int index_count, unsigned short const *kept,
+	float const uv_offset[2], void const *base_pool, unsigned short const *indices, unsigned int index_count, unsigned short const *kept,
 	unsigned int kept_count, void const *corners, unsigned int corner_count);
 void psp_ge_level_chunk_submerged(unsigned short const *indices, unsigned int index_count, void const *base_pool,
 	float const compact_origin[3], float step, float const *low, float const *high, unsigned short const *kept,
-	unsigned int kept_count, void const *corners, unsigned int corner_count);
+	unsigned int kept_count, void const *corners, unsigned int corner_count, int dither_off);
+int psp_ge_layer_dither_off(void);
 int psp_tex_size(unsigned int key, int *width, int *height);
 /* d1-detail: psp_ge.c's (psp_ge_detail_frame) */
 struct psp_ge_detail_frame_state
@@ -160,6 +161,7 @@ struct psp_ge_detail_frame_state
 	int mode, base_mode;
 };
 int psp_ge_detail_frame(struct psp_ge_detail_frame_state *out);
+float psp_ge_base_level(int *mode, float *bias);
 float psp_ge_detail_slope(float uv_per_unit, int width, int height, float scale, float pixels);
 unsigned int psp_ge_detail_neutral(unsigned int key);
 int psp_ge_box_detail_near(const float low[3], const float high[3], float far_d);
@@ -206,6 +208,9 @@ struct drawbox_material
 	 * triangles (psp_ge.c's uv_density, its first 512 triangles), the detail
 	 * slope's input; 0 when it has none */
 	float uv_per_unit;
+	/* d1-wide round 10: the base map's size, width << 16 | height, the base
+	 * pass's slope's input; 0 with no base map */
+	unsigned int base_size;
 	/* d1-pass step 4b: 1 when the level pass draws it (pooled, opaque, at
 	 * least one chunk and every chunk listed), and the old lightmap draw skips
 	 * it (drawbox_level_drawn); 0 and the old path draws it whole */
@@ -495,10 +500,10 @@ static unsigned int prim_words(unsigned int count)
 /* d1-heapA: the words bake_list writes for a chunk of a pooled material,
  * counted section by section from its emits (an emit_address is 2 words):
  * pass 1 from LIGHTING to the ALPHA_TEST after its PRIMs, 23; pass 2 when lit,
- * the JUMP to the DEPTH_FUNC it lands past, 24; the tail to RET, 5. A change to
+ * the JUMP to the DEPTH_FUNC it lands past, 26; the tail to RET, 5. A change to
  * bake_list changes these (bakesteps logs a chunk where the two part) */
 #define LIST_PASS1_WORDS (5 + 2 + 4 + 2 + 5 + 2 + 2 + 1)
-#define LIST_PASS2_WORDS (2 + 2 + 11 + 2 + 2 + 1 + 2 + 2)
+#define LIST_PASS2_WORDS (2 + 2 + 2 + 11 + 2 + 2 + 1 + 2 + 2)
 #define LIST_TAIL_WORDS 5
 static unsigned int list_words_exact(int lit, unsigned int count)
 {
@@ -588,6 +593,13 @@ static int bake_nofog;
 /* round 3 (2b): "passnocut" sends every crossing chunk whole, as before (2b),
  * for an A/B side; read at bake, on the main CPU (the pass may be the ME's) */
 static int pass_nocut;
+static int pass_noslope; /* "d1nobaseslope" (base_level) */
+/* d1-wide round 11, each a fix with the keep word that turns it off:
+ * "d1lmunbound" runs the lightmap and detail passes over an unbound base, as
+ * before (H1); "d1nodetoff" leaves the detail passes' texture offset 0 (H3);
+ * "d1dither" leaves the dither on in the detail and submerged passes (H5) */
+static int pass_lmunbound, pass_nodetoff, pass_dither;
+#define GE_DITHER 0x20
 /* GU_TEXTURE_32BITF | GU_VERTEX_32BITF | GU_TRANSFORM_3D: struct ge_vertex,
  * the cut's pieces, drawn without indices */
 #define GE_FLOAT_VTYPE ((3u << 0) | (3u << 7))
@@ -600,11 +612,42 @@ static int pass_nocut;
  * lights); the lightmap pass a switch the level pass flips (r2: CALLs nest two
  * deep, so the pass sits in the list and is JUMPed over, not CALLed); the binds
  * a slot (r3). Its words, or 0 when its material has no pool */
+/* d1-wide round 10 (a30's streak): "d1nouvoff" bakes the base pass's texture
+ * offset as 0, as before */
+static int bake_nouvoff;
+
+/* the base pass's texture offset for a chunk: the whole number of repeats that
+ * brings the middle of its uvs near 0, as the old draw's uv_shift does by the
+ * vertex nearest the eye (the GE loses precision on large coordinates; a whole
+ * repeat changes nothing under REPEAT). From the pool as the GE reads it */
+static void chunk_uv_offset(struct drawbox_chunk const *chunk, struct drawbox_material const *material, float offset[2])
+{
+	short const *pool = (short const *)(level.block + material->base_at);
+	unsigned short const *index = (unsigned short const *)(level.block + chunk->index_at);
+	int low[2] = {32767, 32767}, high[2] = {-32768, -32768}, axis;
+	unsigned int i;
+
+	offset[0] = offset[1] = 0.0f;
+	if (bake_nouvoff)
+		return;
+	for (i = 0; i < chunk->index_count; i++)
+		for (axis = 0; axis < 2; axis++)
+		{
+			int q = pool[5 * index[i] + axis];
+
+			if (q < low[axis]) low[axis] = q;
+			if (q > high[axis]) high[axis] = q;
+		}
+	for (axis = 0; axis < 2; axis++)
+		offset[axis] = -floorf((float)(low[axis] + high[axis]) * (0.5f / 32768.0f) * material->uv_scale[axis] + 0.5f);
+}
+
 static unsigned int bake_list(struct drawbox_chunk *chunk, unsigned int *w, unsigned int cull, unsigned int front)
 {
 	struct drawbox_material const *material = &level.materials[chunk->material];
 	unsigned int *start = w, *jump;
 	void const *indices = level.block + chunk->index_at;
+	float uv_offset[2];
 
 	chunk->lightmap_switch = 0;
 	if (material->base_at == DRAWBOX_NONE || chunk->index_count == 0)
@@ -630,8 +673,9 @@ static unsigned int bake_list(struct drawbox_chunk *chunk, unsigned int *w, unsi
 	w = emit_address(w, GE_CALL, level.block + material->base_slot_at);
 	*w++ = GE_CMD(GE_TEX_SCALE_U, ge_float(material->uv_scale[0]));
 	*w++ = GE_CMD(GE_TEX_SCALE_V, ge_float(material->uv_scale[1]));
-	*w++ = GE_CMD(GE_TEX_OFFSET_U, 0);
-	*w++ = GE_CMD(GE_TEX_OFFSET_V, 0);
+	chunk_uv_offset(chunk, material, uv_offset);
+	*w++ = GE_CMD(GE_TEX_OFFSET_U, ge_float(uv_offset[0]));
+	*w++ = GE_CMD(GE_TEX_OFFSET_V, ge_float(uv_offset[1]));
 	*w++ = GE_CMD(GE_VTYPE, GE_COMPACT_VTYPE);
 	w = emit_address(w, GE_IADDR, indices);
 	w = emit_address(w, GE_VADDR, level.block + material->base_at);
@@ -648,6 +692,9 @@ static unsigned int bake_list(struct drawbox_chunk *chunk, unsigned int *w, unsi
 		*w++ = GE_CMD(GE_TEX_WRAP, (GE_CLAMP << 8) | GE_CLAMP);
 		*w++ = GE_CMD(GE_TEX_SCALE_U, ge_float(32768.0f / 32767.0f));
 		*w++ = GE_CMD(GE_TEX_SCALE_V, ge_float(32768.0f / 32767.0f));
+		/* the lightmap clamps: no offset */
+		*w++ = GE_CMD(GE_TEX_OFFSET_U, 0);
+		*w++ = GE_CMD(GE_TEX_OFFSET_V, 0);
 		*w++ = GE_CMD(GE_DEPTH_FUNC, GE_EQUAL);
 		*w++ = GE_CMD(GE_DEPTH_MASK, 1);
 		*w++ = GE_CMD(GE_FOG_COLOR, 0xffffff);
@@ -705,6 +752,13 @@ static void material_state(struct structure_bsp const *bsp, struct structure_lig
 	{
 		out->base_key = psp_relief_key(psp_tex_bitmap_key(*(long const *)(shader + 148), 0));
 		out->alpha_tested = *(unsigned short const *)(shader + 40) & 1;
+	}
+	{
+		int width = 0, height = 0;
+
+		if (out->base_key)
+			psp_tex_size(out->base_key, &width, &height);
+		out->base_size = ((unsigned int)width << 16) | ((unsigned int)height & 0xffffu);
 	}
 	/* d1-detail (a): the detail maps' keys and tiling, psp_fixups.py:642-682 word for
 	 * word (+176/+180 and +196 the detail map, +244/+248 and +264 the micro map; a
@@ -855,7 +909,8 @@ static void slot_refresh(unsigned int slot_offset)
  * order that keeps every middle state whole for a list the GE may still be
  * drawing: on, the JUMP first (a lone BASE is harmless, every address word
  * after it sets its own); off, the BASE first, then the JUMP */
-static void lightmap_switch_set(struct drawbox_chunk const *chunk, unsigned int slot_offset)
+static void lightmap_switch_set(struct drawbox_chunk const *chunk, unsigned int slot_offset,
+	unsigned int base_slot_offset)
 {
 	unsigned int *list, *at, *keys, off[2];
 	long k;
@@ -866,6 +921,21 @@ static void lightmap_switch_set(struct drawbox_chunk const *chunk, unsigned int 
 	k = (long)((slot_offset - (unsigned int)((char *)level.slots - level.block)) / (DRAWBOX_SLOT_WORDS * 4));
 	keys = level.slot_keys + DRAWBOX_SLOT_KEY_WORDS * k;
 	on = keys[2] != 0;
+	/* d1-wide round 11 (c20's dark panels): the old draw runs no lightmap pass
+	 * unless the base is textured; over an unbound base the pass multiplies
+	 * the flat colour onto itself. "d1lmunbound" runs it anyway, as before */
+	if (on && !pass_lmunbound &&(base_slot_offset == DRAWBOX_NONE || level.slot_keys[DRAWBOX_SLOT_KEY_WORDS *
+			((base_slot_offset - (unsigned int)((char *)level.slots - level.block)) / (DRAWBOX_SLOT_WORDS * 4)) + 2] == 0))
+	{
+		static int said;
+
+		on = 0;
+		if (!said)
+		{
+			said = 1;
+			platform_log("d1lmunbound: a lightmap pass jumped, its base unbound");
+		}
+	}
 	list = (unsigned int *)(level.block + chunk->list_at);
 	at = list + chunk->lightmap_switch;
 	is_on = at[1] == GE_CMD(GE_NOP, 0);
@@ -912,6 +982,13 @@ static void fog_slot_refresh(void)
  * passes are off this frame. The pass (b) reads them */
 static struct psp_ge_detail_frame_state detail_frame;
 static int detail_on;
+
+/* d1-wide round 10 (a30's speckle): the base pass's mip level as the old draw
+ * picks it (texture_levels_by_distance, a slope a material), asked once a frame
+ * beside detail_frame and read uncached by the pass. on 0: "d1nobaseslope",
+ * the state left as it comes, as before */
+static struct { float pixels, bias; int mode, on, dither_off; } base_level; /* dither_off: H5, this frame */
+#define GE_LEVEL_SLOPE 2 /* pspgu's GU_TEXTURE_SLOPE */
 
 /* a GE level-mode word (sceGuTexLevelMode): the bias in sixteenths, clamped to a
  * signed byte, over the mode */
@@ -1297,6 +1374,10 @@ void drawbox_level_pass_prepare(short const *clusters, long cluster_count)
 	/* the pass may be the ME's replay: it reads these two through the uncached view */
 	sceKernelDcacheWritebackRange(&detail_frame, sizeof(detail_frame));
 	sceKernelDcacheWritebackRange(&detail_on, sizeof(detail_on));
+	base_level.pixels = psp_ge_base_level(&base_level.mode, &base_level.bias);
+	base_level.on = !pass_noslope;
+	base_level.dither_off = !pass_dither && psp_ge_layer_dither_off();
+	sceKernelDcacheWritebackRange(&base_level, sizeof(base_level));
 	for (i = 0; i < cluster_count; i++)
 	{
 		struct drawbox_cluster const *cluster;
@@ -1324,7 +1405,7 @@ void drawbox_level_pass_prepare(short const *clusters, long cluster_count)
 			if (material->lightmap_at != DRAWBOX_NONE)
 			{
 				slot_refresh(material->lightmap_slot_at);
-				lightmap_switch_set(chunk, material->lightmap_slot_at);
+				lightmap_switch_set(chunk, material->lightmap_slot_at, material->base_slot_at);
 			}
 			if (detail_on)
 			{
@@ -1402,8 +1483,46 @@ static void send_prims(unsigned int count)
  * level mode of the frame, the fog's two distances and its colour slot. The
  * list left VTYPE compact, CULL 0 and ALPHA_TEST 0, which these keep. Returns
  * the maps drawn */
+/* H3: a detail map's whole-repeat offset for a chunk, as the old draw's
+ * uv_shift(detail_u, detail_v): the detail coordinates are the base's times
+ * tens of repeats, and the GE loses precision on large ones. The chunk's
+ * middle from 8 of its indices (no room in the chunk record to bake it) */
+static void detail_uv_offset(struct drawbox_chunk const *chunk, struct drawbox_material const *material,
+	float scale_u, float scale_v, float offset[2])
+{
+	short const *pool = (short const *)(level.block + material->base_at);
+	unsigned short const *index = (unsigned short const *)(level.block + chunk->index_at);
+	int low[2] = {32767, 32767}, high[2] = {-32768, -32768}, axis;
+	unsigned int i, step = chunk->index_count / 8 + 1;
+
+	offset[0] = offset[1] = 0.0f;
+	if (pass_nodetoff || chunk->index_count == 0)
+		return;
+	for (i = 0; i < chunk->index_count; i += step)
+		for (axis = 0; axis < 2; axis++)
+		{
+			int q = pool[5 * index[i] + axis];
+
+			if (q < low[axis]) low[axis] = q;
+			if (q > high[axis]) high[axis] = q;
+		}
+	for (axis = 0; axis < 2; axis++)
+		offset[axis] = -floorf((float)(low[axis] + high[axis]) * (0.5f / 32768.0f) * material->uv_scale[axis] *
+			(axis ? scale_v : scale_u) + 0.5f);
+}
+
+/* H1: whether a material's base slot binds its texture now: the slot's gate
+ * word, read uncached (the slot is the main CPU's) */
+static int base_bound(struct drawbox_material const *material)
+{
+	if (material->base_slot_at == DRAWBOX_NONE)
+		return 0;
+	return *(unsigned int const volatile *)((unsigned int)(level.block + material->base_slot_at) | 0x40000000u) ==
+		GE_CMD(GE_TEXTURE, 1);
+}
+
 static int detail_chunk(struct drawbox_chunk const *chunk, struct drawbox_material const *material,
-	struct psp_ge_detail_frame_state const *frame, unsigned int const *fog_restore)
+	struct psp_ge_detail_frame_state const *frame, unsigned int const *fog_restore, int dither_off)
 {
 	int which, drawn = 0;
 
@@ -1424,6 +1543,17 @@ static int detail_chunk(struct drawbox_chunk const *chunk, struct drawbox_materi
 		memcpy(&scale_v, &r[2], 4);
 		size = r[5];
 		send_address(GE_CALL, level.block + slot);
+		/* always sent: the chunk's base offset can be left over (its lightmap
+		 * pass jumped) */
+		{
+			float offset[2];
+
+			detail_uv_offset(chunk, material, scale_u, scale_v, offset);
+			sceGuSendCommandi(GE_TEX_OFFSET_U, (int)(ge_float(offset[0]) & 0xffffffu));
+			sceGuSendCommandi(GE_TEX_OFFSET_V, (int)(ge_float(offset[1]) & 0xffffffu));
+		}
+		if (dither_off)
+			sceGuSendCommandi(GE_DITHER, 0);
 		sceGuSendCommandi(GE_TEX_SCALE_U, (int)(ge_float(material->uv_scale[0] * scale_u) & 0xffffffu));
 		sceGuSendCommandi(GE_TEX_SCALE_V, (int)(ge_float(material->uv_scale[1] * scale_v) & 0xffffffu));
 		if (frame->pixels_per_unit > 0.0f)
@@ -1464,6 +1594,10 @@ static int detail_chunk(struct drawbox_chunk const *chunk, struct drawbox_materi
 		sceGuSendCommandi(GE_TEX_SCALE_U, (int)(ge_float(1.0f) & 0xffffffu));
 		sceGuSendCommandi(GE_TEX_SCALE_V, (int)(ge_float(1.0f) & 0xffffffu));
 		sceGuSendCommandi(GE_TEXTURE, 0);
+		sceGuSendCommandi(GE_TEX_OFFSET_U, 0);
+		sceGuSendCommandi(GE_TEX_OFFSET_V, 0);
+		if (dither_off)
+			sceGuSendCommandi(GE_DITHER, 1);
 		sceGuSendCommandi(GE_TEX_LEVEL, (int)(level_mode_word(frame->base_mode, frame->base_bias) & 0xffffffu));
 		sceGuSendCommandi(GE_FOG1, (int)(words[0] & 0xffffffu));
 		sceGuSendCommandi(GE_FOG2, (int)(words[1] & 0xffffffu));
@@ -1474,7 +1608,7 @@ static int detail_chunk(struct drawbox_chunk const *chunk, struct drawbox_materi
 
 /* d1-wide cause 2: a chunk's planar fog below the plane (psp_ge.c), after its
  * list and detail passes, its box as chunk_detail_near makes it */
-static void submerged_chunk(struct drawbox_chunk const *chunk, struct drawbox_material const *material)
+static void submerged_chunk(struct drawbox_chunk const *chunk, struct drawbox_material const *material, int dither_off)
 {
 	float low[3], high[3];
 	int axis;
@@ -1494,7 +1628,7 @@ static void submerged_chunk(struct drawbox_chunk const *chunk, struct drawbox_ma
 	psp_ge_level_chunk_submerged((unsigned short const *)(level.block + chunk->index_at), chunk->index_count,
 		level.block + material->base_at, material->compact_origin, material->step, level.boxes ? low : NULL,
 		level.boxes ? high : NULL, scratch_cut.kept, scratch_cut.kept ? scratch_cut.kept_count : 0,
-		scratch_cut.kept ? scratch_cut.corners[0] : NULL, scratch_cut.kept ? scratch_cut.corner_count : 0);
+		scratch_cut.kept ? scratch_cut.corners[0] : NULL, scratch_cut.kept ? scratch_cut.corner_count : 0, dither_off);
 }
 
 void drawbox_level_pass(short const *clusters, long cluster_count)
@@ -1504,6 +1638,7 @@ void drawbox_level_pass(short const *clusters, long cluster_count)
 	struct psp_ge_detail_frame_state const *frame =
 		(struct psp_ge_detail_frame_state const *)((unsigned int)&detail_frame | 0x40000000u);
 	int detail = *(int const *)((unsigned int)&detail_on | 0x40000000u);
+	__typeof__(base_level) const *base = (__typeof__(base_level) const *)((unsigned int)&base_level | 0x40000000u);
 	unsigned int fog_restore[2];
 	float fog_n, fog_f;
 
@@ -1526,6 +1661,7 @@ void drawbox_level_pass(short const *clusters, long cluster_count)
 		for (; chunk < end; chunk++)
 		{
 			unsigned int at;
+			float slope;
 
 			if (chunk->pass != DRAWBOX_PASS_OPAQUE || chunk->list_at == DRAWBOX_NONE || chunk->list_words == 0)
 				continue;
@@ -1547,16 +1683,27 @@ void drawbox_level_pass(short const *clusters, long cluster_count)
 			scratch_cut.kept = NULL;
 			if (!pass_nocut && level.boxes && chunk_crosses(chunk, material))
 				at = scratch_list(chunk, material);
+			slope = 0.0f;
+			if (base->on)
+			{
+				slope = psp_ge_detail_slope(material->uv_per_unit, (int)(material->base_size >> 16),
+					(int)(material->base_size & 0xffffu), 1.0f, base->pixels);
+				if (slope > 0.0f)
+					sceGuSendCommandi(GE_TEX_SLOPE, (int)(ge_float(slope) & 0xffffffu));
+				sceGuSendCommandi(GE_TEX_LEVEL,
+					(int)(level_mode_word(slope > 0.0f ? GE_LEVEL_SLOPE : base->mode, base->bias) & 0xffffffu));
+			}
 			sceGuSendCommandi(GE_BASE, (int)((at >> 8) & 0xf0000u));
 			sceGuSendCommandi(GE_CALL, (int)(at & 0xffffffu));
 			calls++;
 			/* d1-detail (b): the detail passes, for a chunk with a bound map and a
 			 * box the fade's far end reaches (the old draw's near buckets) */
-			if (detail && (material->detail_slot_at[0] != DRAWBOX_NONE || material->detail_slot_at[1] != DRAWBOX_NONE))
+			if (detail && (material->detail_slot_at[0] != DRAWBOX_NONE || material->detail_slot_at[1] != DRAWBOX_NONE) &&
+				(pass_lmunbound || base_bound(material)))
 			{
 				if (chunk_detail_near(chunk, material, frame->far_d))
 				{
-					int drawn = detail_chunk(chunk, material, frame, fog_restore);
+					int drawn = detail_chunk(chunk, material, frame, fog_restore, base->dither_off);
 
 					pass_counts.detail_chunks += drawn > 0;
 					pass_counts.detail_draws += (unsigned long)drawn;
@@ -1570,16 +1717,36 @@ void drawbox_level_pass(short const *clusters, long cluster_count)
 				unsigned int const *colors = (unsigned int const *)((unsigned int)material->glow_color | 0x40000000u);
 
 				if (colors[0] || colors[1])
-					psp_ge_level_chunk_glow(material->glow_shader, colors, material->uv_scale,
+				{
+					/* as level_glow_pass: the base's coordinates (uv_shift: the
+					 * list's baked offset, 0 under d1nouvoff) and its level of
+					 * detail (the base slope); detail left the frame's mode */
+					float uv_offset[2];
+
+					chunk_uv_offset(chunk, material, uv_offset);
+					if (slope > 0.0f)
+					{
+						sceGuSendCommandi(GE_TEX_SLOPE, (int)(ge_float(slope) & 0xffffffu));
+						sceGuSendCommandi(GE_TEX_LEVEL, (int)(level_mode_word(GE_LEVEL_SLOPE, base->bias) & 0xffffffu));
+					}
+					psp_ge_level_chunk_glow(material->glow_shader, colors, material->uv_scale, uv_offset,
 						level.block + material->base_at, (unsigned short const *)(level.block + chunk->index_at),
 						chunk->index_count, scratch_cut.kept, scratch_cut.kept ? scratch_cut.kept_count : 0,
 						scratch_cut.kept ? scratch_cut.corners[0] : NULL, scratch_cut.kept ? scratch_cut.corner_count : 0);
+					if (slope > 0.0f)
+						sceGuSendCommandi(GE_TEX_LEVEL, (int)(level_mode_word(base->mode, base->bias) & 0xffffffu));
+				}
 			}
-			submerged_chunk(chunk, material);
+			submerged_chunk(chunk, material, base->dither_off);
 		}
 	}
 	if (calls)
 	{
+		/* the lists' base offset and level mode back to the frame's */
+		sceGuSendCommandi(GE_TEX_OFFSET_U, 0);
+		sceGuSendCommandi(GE_TEX_OFFSET_V, 0);
+		if (base->on)
+			sceGuSendCommandi(GE_TEX_LEVEL, (int)(level_mode_word(base->mode, base->bias) & 0xffffffu));
 		pass_switches_restore();
 		pass_model_restore();
 	}
@@ -1956,6 +2123,61 @@ static void chunk_boxes(long filled)
 	}
 }
 
+/* "d1pooldump" (d1-wide cause 3, a30's streak): a pool whose lattice step
+ * grew, its 16-bit words decoded against the pack's floats, which are the old
+ * copy's (level_stream_get). raw: the pack's count vertices (the bake's added
+ * ones left out). The uv words are decoded both ways, signed (compact_encode's
+ * writing) and unsigned (how PPSSPP's decoder reads a 16-bit texcoord) */
+static void pool_dump(long k, struct drawbox_material const *pool, char const *raw, unsigned int stride,
+	unsigned int uv_at, long count)
+{
+	short const *words = (short const *)(level.block + pool->base_at);
+	float low[5] = {1e30f, 1e30f, 1e30f, 1e30f, 1e30f}, high[5] = {-1e30f, -1e30f, -1e30f, -1e30f, -1e30f};
+	float position_error = 0.0f, signed_error[2] = {0.0f, 0.0f}, unsigned_error[2] = {0.0f, 0.0f};
+	long i, negative[2] = {0, 0}, every = count / 12 + 1;
+	int axis;
+
+	platform_log("d1pooldump: pool %ld: step x%d, origin %.4f %.4f %.4f, uv scale %.4f %.4f, %ld of %ld vertices",
+		k, (int)(pool->step / DRAWBOX_COMPACT_STEP), pool->compact_origin[0], pool->compact_origin[1],
+		pool->compact_origin[2], pool->uv_scale[0], pool->uv_scale[1], count, pool->count);
+	for (i = 0; i < count; i++)
+	{
+		float const *vertex = (float const *)(raw + stride * i);
+		short const *c = words + (DRAWBOX_COMPACT_BYTES / 2) * i;
+		float source[5] = {vertex[uv_at], vertex[uv_at + 1], vertex[0], vertex[1], vertex[2]};
+
+		for (axis = 0; axis < 5; axis++)
+		{
+			if (source[axis] < low[axis]) low[axis] = source[axis];
+			if (source[axis] > high[axis]) high[axis] = source[axis];
+		}
+		for (axis = 0; axis < 2; axis++)
+		{
+			float s = fabsf((float)c[axis] * (1.0f / 32768.0f) * pool->uv_scale[axis] - source[axis]);
+			float u = fabsf((float)(unsigned short)c[axis] * (1.0f / 32768.0f) * pool->uv_scale[axis] - source[axis]);
+
+			if (source[axis] < 0.0f) negative[axis]++;
+			if (s > signed_error[axis]) signed_error[axis] = s;
+			if (u > unsigned_error[axis]) unsigned_error[axis] = u;
+		}
+		for (axis = 0; axis < 3; axis++)
+		{
+			float e = fabsf(pool->compact_origin[axis] + (float)c[2 + axis] * pool->step - source[2 + axis]);
+
+			if (e > position_error) position_error = e;
+		}
+		if (i % every == 0)
+			platform_log("d1pooldump: pool %ld vertex %ld: source uv %.4f %.4f at %.3f %.3f %.3f, words %d %d at %d %d %d",
+				k, i, source[0], source[1], source[2], source[3], source[4], c[0], c[1], c[2], c[3], c[4]);
+	}
+	platform_log("d1pooldump: pool %ld source: u %.4f to %.4f, v %.4f to %.4f, x %.2f to %.2f, y %.2f to %.2f, "
+		"z %.2f to %.2f, negative u %ld, v %ld", k, low[0], high[0], low[1], high[1], low[2], high[2], low[3], high[3],
+		low[4], high[4], negative[0], negative[1]);
+	platform_log("d1pooldump: pool %ld decode: worst position error %.5f (step %.5f), worst uv error signed "
+		"%.5f %.5f, unsigned %.4f %.4f", k, position_error, pool->step, signed_error[0], signed_error[1],
+		unsigned_error[0], unsigned_error[1]);
+}
+
 void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 {
 	struct structure_lightmap *lightmap;
@@ -1986,6 +2208,10 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 	 * names the free's group); d1freelog: a line before each of the four */
 	int d1uvoff = psp_keep("d1uvoff"), d1slotoff = psp_keep("d1slotoff");
 	int d1nofreea = psp_keep("d1nofreea"), d1nofreeb = psp_keep("d1nofreeb"), d1freelog = psp_keep("d1freelog");
+	/* d1-wide cause 3: "d1pooldump" dumps each pool whose step grew;
+	 * "d1widefloat" leaves those unpooled (the old draw, in floats), so a
+	 * side with it says whether the streak is theirs */
+	int d1pooldump = psp_keep("d1pooldump"), d1widefloat = psp_keep("d1widefloat");
 
 	if (steps)
 		platform_log("bakesteps: enter bsp %d at %08x, level %08x allocated %08x", (int)bsp_index,
@@ -2312,6 +2538,11 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 		while (!(fitted = psp_ge_compact_fit(low, high, base, (int)all, pool->compact_origin, pool->uv_scale, pool->step)) &&
 			pool->step < DRAWBOX_COMPACT_STEP * 64.0f)
 			pool->step *= 2.0f;
+		if (d1widefloat && pool->step > DRAWBOX_COMPACT_STEP)
+		{
+			platform_log("d1widefloat: pool %ld left unpooled, step x%d", k, (int)(pool->step / DRAWBOX_COMPACT_STEP));
+			fitted = 0;
+		}
 		if (!fitted)
 		{
 			pool->step = 0.0f;
@@ -2335,6 +2566,8 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 			pool->step, (short *)(level.block + pool->base_at), lit ? (short *)(level.block + pool->lightmap_at) : NULL);
 		if (steps)
 			platform_log("bakesteps: pool %ld encoded", k);
+		if (d1pooldump && pool->step > DRAWBOX_COMPACT_STEP)
+			pool_dump(k, pool, raw, stride, uv_at, count);
 		vertex_bytes += DRAWBOX_ALIGN(count * DRAWBOX_COMPACT_BYTES) * (lit ? 2 : 1);
 		/* d1-normals: the normals beside the pool, from the word the copy keeps
 		 * (psp_ge.c's level_stream_get: ((const unsigned int *)vertex)[3]; a
@@ -2425,6 +2658,11 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 	bake_nodepth = psp_keep("passnodepth");
 	bake_nofog = psp_keep("passnofog");
 	pass_nocut = psp_keep("passnocut");
+	bake_nouvoff = psp_keep("d1nouvoff");
+	pass_noslope = psp_keep("d1nobaseslope");
+	pass_lmunbound = psp_keep("d1lmunbound");
+	pass_nodetoff = psp_keep("d1nodetoff");
+	pass_dither = psp_keep("d1dither");
 	for (k = 0; k < level.chunk_count; k++)
 	{
 		struct drawbox_chunk *chunk = &level.chunks[k];
@@ -2470,6 +2708,71 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 		level.materials[k].drawn = level.materials[k].drawn == 3;
 		drawn += (long)level.materials[k].drawn;
 	}
+	/* d1-wide round 8 (a30's streak, c20's panels): "d1matold0", "d1matold1"
+	 * and "d1matold2" leave the first, middle or last third of the materials to
+	 * the old draw, "d1matoldall" every one, so a side where a fault goes names
+	 * its materials; "d1matlog" a line a material. Round 9: "d1matr0" to
+	 * "d1matr5" leave nine materials each, 0-8 to 45-53 (a30's streak is in
+	 * 0-53). Bake only */
+	{
+		static char const *const nine[6] = {"d1matr0", "d1matr1", "d1matr2", "d1matr3", "d1matr4", "d1matr5"};
+		int old0 = psp_keep("d1matold0"), old1 = psp_keep("d1matold1"), old2 = psp_keep("d1matold2");
+		int old_all = psp_keep("d1matoldall");
+		int old_nine[6], any_nine = 0;
+		long left = 0;
+
+		for (k = 0; k < 6; k++)
+			any_nine |= old_nine[k] = psp_keep(nine[k]);
+		for (k = 0; k < level.material_count; k++)
+		{
+			long third = k * 3 / level.material_count;
+
+			if (level.materials[k].drawn &&
+				(old_all || (third == 0 && old0) || (third == 1 && old1) || (third == 2 && old2) ||
+					(k < 54 && old_nine[k / 9])))
+			{
+				level.materials[k].drawn = 0;
+				left++;
+			}
+		}
+		if (old0 || old1 || old2 || old_all || any_nine)
+			platform_log("d1matold: %ld materials left to the old draw of %ld drawn", left, drawn);
+		drawn -= left;
+	}
+	/* d1-wide round 10 (c20's panels): "d1matglow" leaves every self-lit
+	 * environment material (a glow map at +608, psp_fixups.py:698) to the old
+	 * draw, which has the glow pass LEVEL's doesn't yet. Bake only */
+	if (psp_keep("d1matglow"))
+	{
+		long glow = 0;
+
+		FOR_EACH_MATERIAL(bsp, k, material)
+		{
+			char const *shader = material->shader.index == NONE ? NULL :
+				(char const *)shader_definition_get(material->shader.index);
+
+			if (level.materials[k].drawn && shader && *(short const *)(shader + 36) == 3 &&
+				*(long const *)(shader + 608) != NONE)
+			{
+				level.materials[k].drawn = 0;
+				glow++;
+			}
+		}
+		drawn -= glow;
+		platform_log("d1matglow: %ld glow materials left to the old draw", glow);
+	}
+	if (psp_keep("d1matlog"))
+		FOR_EACH_MATERIAL(bsp, k, material)
+		{
+			struct drawbox_material const *pool = &level.materials[k];
+			struct shader *shader = material->shader.index == NONE ? NULL : shader_definition_get(material->shader.index);
+
+			platform_log("d1matlog: material %ld: shader type %d, pass %d, drawn %d, pooled %d, step x%d, base %d, lightmap %d, detail %d %d, alpha %d, vertices %ld",
+				k, shader ? (int)shader->base.type : -1, material_pass(material), (int)pool->drawn,
+				pool->base_at != DRAWBOX_NONE, (int)(pool->step / DRAWBOX_COMPACT_STEP), pool->base_key != 0,
+				pool->lightmap_at != DRAWBOX_NONE, pool->detail_slot_at[0] != DRAWBOX_NONE,
+				pool->detail_slot_at[1] != DRAWBOX_NONE, (int)pool->alpha_tested, (long)material->vertices.count);
+		}
 	k = 0;
 	for (lightmap_index = 0; level.runs && lightmap_index < bsp->lightmaps.count; lightmap_index++)
 	{

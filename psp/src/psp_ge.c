@@ -11200,6 +11200,17 @@ int psp_ge_detail_frame(struct psp_ge_detail_frame_state *out)
 	return 1;
 }
 
+/* texture_levels_by_distance's frame inputs for LEVEL's base pass: pixels per
+unit (0: no slope, "mipauto" or a constant level), the mode and the bias */
+float psp_ge_base_level(int *mode, float *bias)
+{
+	if (mip_slope < 0)
+		mip_slope = !psp_keep("mipauto");
+	*mode = tex_level_mode;
+	*bias = tex_bias;
+	return mip_slope && tex_level_mode != GU_TEXTURE_CONST ? pixels_per_unit() : 0.0f;
+}
+
 /* a detail map's slope for a material drawn at uv_per_unit (texture_levels_by_distance's
 arithmetic, none of its pspgu calls); 0 when it isn't used */
 float psp_ge_detail_slope(float uv_per_unit, int width, int height, float scale, float pixels)
@@ -12434,11 +12445,12 @@ depth equal, fading to nothing in the fog) for one of LEVEL's chunks, which
 only the old level draw ran. Called after the chunk's list and detail passes,
 the GE still on the material's matrix: the same triangles through the base
 pool (kept and the cut's pieces for a crossing chunk, kept NULL: the whole
-run) at the material's uv scale. Leaves blend and texture off, scale 1, depth
+run) at the material's uv scale and the base pass's offset (the caller sets
+the base slope). Leaves blend and texture off, scale 1, offset 0, depth
 GEQUAL and unmasked, the frame's fog, colour white */
 void psp_tex_memo_forget(void);
 void psp_ge_level_chunk_glow(const void *shader, const unsigned int colors[2], const float uv_scale[2],
-	const void *base_pool, const unsigned short *indices, unsigned int index_count, const unsigned short *kept,
+	const float uv_offset[2], const void *base_pool, const unsigned short *indices, unsigned int index_count, const unsigned short *kept,
 	unsigned int kept_count, const void *corners, unsigned int corner_count)
 {
 	const unsigned short *draw = kept ? kept : indices;
@@ -12468,7 +12480,7 @@ void psp_ge_level_chunk_glow(const void *shader, const unsigned int colors[2], c
 			sceGuTexFunc(GU_TFX_MODULATE, GU_TCC_RGB);
 			sceGuTexWrap(GU_REPEAT, GU_REPEAT);
 			sceGuTexScale(uv_scale[0], uv_scale[1]);
-			sceGuTexOffset(0.0f, 0.0f);
+			sceGuTexOffset(uv_offset[0], uv_offset[1]);
 			sceGuDepthFunc(GU_EQUAL);
 			sceGuDepthMask(GU_TRUE);
 			sceGuFog(fog_near, fog_far, 0xFF000000);
@@ -12490,6 +12502,7 @@ void psp_ge_level_chunk_glow(const void *shader, const unsigned int colors[2], c
 	sceGuSendCommandi(0x21 /* blend */, 0);
 	sceGuSendCommandi(0x1e /* texture */, 0);
 	sceGuTexScale(1.0f, 1.0f);
+	sceGuTexOffset(0.0f, 0.0f);
 	sceGuFog(fog_near, fog_far, fog_color);
 	sceGuDepthMask(GU_FALSE);
 	sceGuDepthFunc(GU_GEQUAL);
@@ -12506,7 +12519,7 @@ vertex for alpha, depth equal. low, high: the chunk's box (world), NULL: not
 tested. Leaves blend off, depth GEQUAL and unmasked, texture off */
 void psp_ge_level_chunk_submerged(const unsigned short *indices, unsigned int index_count, const void *base_pool,
 	const float compact_origin[3], float step, const float *low, const float *high, const unsigned short *kept,
-	unsigned int kept_count, const void *corners, unsigned int corner_count)
+	unsigned int kept_count, const void *corners, unsigned int corner_count, int dither_off)
 {
 	const struct compact_vertex *base = (const struct compact_vertex *)base_pool;
 	const struct ge_vertex *pieces_in = (const struct ge_vertex *)corners;
@@ -12626,6 +12639,8 @@ void psp_ge_level_chunk_submerged(const unsigned short *indices, unsigned int in
 	sceGuDepthMask(GU_TRUE);
 	sceGuBlendFunc(GU_ADD, GU_SRC_ALPHA, GU_ONE_MINUS_SRC_ALPHA, 0, 0);
 	sceGuSendCommandi(0x21 /* blend */, 1);
+	if (dither_off) /* d1-wide round 11 (H5): as the old submerged pass's ge_blend(1) */
+		sceGuSendCommandi(0x20 /* dither */, 0);
 	for (at = 0; at < count; at += 65535u)
 		sceGuDrawArray(GU_TRIANGLES, GU_COLOR_8888 | GU_VERTEX_16BIT | GU_INDEX_16BIT | GU_TRANSFORM_3D,
 			(int)(count - at > 65535u ? 65535u : count - at), draw + at, shorts - lowest);
@@ -12634,10 +12649,20 @@ void psp_ge_level_chunk_submerged(const unsigned short *indices, unsigned int in
 		sceGuDrawArray(GU_TRIANGLES, GU_COLOR_8888 | GU_VERTEX_32BITF | GU_TRANSFORM_3D, (int)corner_count, NULL, pieces);
 		submerged_cut_vertices += corner_count;
 	}
+	if (dither_off)
+		sceGuSendCommandi(0x20 /* dither */, 1);
 	sceGuSendCommandi(0x21 /* blend */, 0);
 	sceGuDepthMask(GU_FALSE);
 	sceGuDepthFunc(GU_GEQUAL);
 	submerged_us += ge_clock() - start;
+}
+
+/* d1-wide round 11 (H5): whether the old draw turns the dither off for a
+blended pass over the world (ge_blend(1)), so LEVEL's detail and submerged
+passes do and put it back on: the world is dithered, and not "ditherall" */
+int psp_ge_layer_dither_off(void)
+{
+	return dither_off == 0 && !dither_all;
 }
 #endif
 
