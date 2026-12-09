@@ -12244,6 +12244,26 @@ int psp_ge_box_crosses(const float low[3], const float high[3])
 	return far_cut_active && box_far > far_cut_at && box_near <= far_cut_at;
 }
 
+/* d1-detail (b): 1 when a chunk's box (world positions, as psp_ge_box_crosses
+takes it) holds a point the detail passes can still show: its nearest point to
+the eye is within the detail fade's far end, as the old draw's bucket test
+reads it (angle_bucket_one against detail_far_squared: far * far * (1 + tv^2 +
+th^2), tv and th the half-view's tangents). far_d: psp_ge_detail_frame's far_d.
+Main CPU or the replay: reads the camera's eye and the field of view only */
+int psp_ge_box_detail_near(const float low[3], const float high[3], float far_d)
+{
+	float tv = fov_tan_half(), th = tv * ((float)SCREEN_WIDTH / (float)SCREEN_HEIGHT), near_squared = 0.0f;
+	int axis;
+
+	for (axis = 0; axis < 3; axis++)
+	{
+		float e = camera_eye[axis], d = e < low[axis] ? low[axis] - e : e > high[axis] ? e - high[axis] : 0.0f;
+
+		near_squared += d * d;
+	}
+	return near_squared <= far_d * far_d * (1.0f + tv * tv + th * th);
+}
+
 /* d1-pass round 3 (2b): the crossing chunks the pass cut, their triangles
 kept whole, the pieces' corners, and the chunks sent whole for want of list
 room; written where the pass runs (psp_ge's data, the replay's), read by the
@@ -14860,13 +14880,13 @@ void psp_ge_pcv_report(void)
 	{
 		/* d1-pass: the level pass's counts since the map began; printed only
 		 * once the pass has run a frame (the hook fired) */
-		unsigned long counts[9];
+		unsigned long counts[13];
 
 		drawbox_level_pass_counts(counts);
 		if (counts[0])
-			platform_log("GE: drawbox: level pass frames %lu clusters %lu calls %lu skipped %lu binds %lu unbound %lu switches %lu crossing %lu crossing_most %lu cut %lu kept %lu corners %lu full %lu",
+			platform_log("GE: drawbox: level pass frames %lu clusters %lu calls %lu skipped %lu binds %lu unbound %lu switches %lu crossing %lu crossing_most %lu cut %lu kept %lu corners %lu full %lu detail binds %lu chunks %lu draws %lu far %lu",
 				counts[0], counts[1], counts[2], counts[3], counts[4], counts[5], counts[6], counts[7], counts[8],
-				pass_cut_chunks, pass_cut_kept, pass_cut_corners, pass_cut_full);
+				pass_cut_chunks, pass_cut_kept, pass_cut_corners, pass_cut_full, counts[9], counts[10], counts[11], counts[12]);
 	}
 #elif defined(PSP_DRAWLIST)
 	if (origin_held > 0 && origin_held_frames)

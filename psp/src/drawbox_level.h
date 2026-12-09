@@ -38,8 +38,9 @@ void drawbox_level_pass_prepare(short const *clusters, long cluster_count);
 /* frames, clusters drawn, list CALLs, clusters skipped, slots rewritten bound,
  * slot asks finding the texture not resident, lightmap switches flipped,
  * chunks whose box crosses (needs the cut), the most crossing in one window,
- * since the map began */
-void drawbox_level_pass_counts(unsigned long counts[9]);
+ * since the map began; then (d1-detail) detail slots rewritten bound, chunks
+ * given detail passes, detail map draws, chunks past the fade's far end */
+void drawbox_level_pass_counts(unsigned long counts[13]);
 /* psp_ge.c: build 66's box test on a world box, 1 when it needs the near,
  * guard-band or far cut (d1-pass round 3) */
 int psp_ge_box_crosses(const float low[3], const float high[3]);
