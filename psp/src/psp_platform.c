@@ -3904,6 +3904,11 @@ steps in order: the console has no way to wait */
 		extern void psp_path_tick(void);
 
 		psp_path_tick();
+		{
+			extern void psp_pstate_tick(void);
+
+			psp_pstate_tick(); /* "pstatelog" (psp_pad.c): log only */
+		}
 	}
 #endif
 	/* "lanetraceatN": lanetrace's window at game tick N (psp_lanetrace.c);
