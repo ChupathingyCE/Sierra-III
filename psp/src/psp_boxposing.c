@@ -173,6 +173,19 @@ unsigned int psp_box_posing_walk_node(const void *plan, const float *orientation
 		root13, node, out);
 }
 
+/* prwhole (a probe, never for play): the nodes the whole walk writes in `plan`'s
+model, every one in the walk's order past the root */
+unsigned long long psp_box_posing_walked(const void *plan)
+{
+	const struct box_posing_plan *walk = &((const struct psp_box_plan *)plan)->plan;
+	unsigned long long walked = 0;
+	int k;
+
+	for (k = 1; k < walk->nodes; k++)
+		walked |= 1ull << walk->order[k];
+	return walked;
+}
+
 /* the node and the nodes under it, in `plan`'s model */
 unsigned long long psp_box_posing_below(const void *plan, int node)
 {
