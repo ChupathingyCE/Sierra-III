@@ -82,6 +82,16 @@ int psp_geo_pack_read(unsigned int address, void *to, unsigned int size);
 unsigned int psp_geo_level_stride(void);
 int psp_tex_slot_words(unsigned int key, unsigned int *w, unsigned int *address, int *has_alpha);
 unsigned int psp_ge_fog_color_now(void);
+int psp_tex_size(unsigned int key, int *width, int *height);
+/* d1-detail: psp_ge.c's (psp_ge_detail_frame) */
+struct psp_ge_detail_frame_state
+{
+	float near_d, far_d, bias, pixels_per_unit, base_bias, fog_near, fog_far;
+	int mode, base_mode;
+};
+int psp_ge_detail_frame(struct psp_ge_detail_frame_state *out);
+float psp_ge_detail_slope(float uv_per_unit, int width, int height, float scale, float pixels);
+unsigned int psp_ge_detail_neutral(unsigned int key);
 extern long psp_structure_vertex_stride; /* psp_geo.c: 6 a packed map, 32 an old one */
 extern int gu_states; /* pspgu's (guInternal.h): the CPU's copy of the GE's switches */
 /* pspgum's matrix state (gumInternal.h), for the model matrix after the pass's
@@ -180,6 +190,10 @@ struct drawbox_run
 #define GE_TEX_OFFSET_V 0x4b
 #define GE_FRONT_FACE 0x9b /* sceGuFrontFace (pspsdk): 1 for GU_CW, 0 for GU_CCW (round 4: 0 for GU_CW culled LEVEL's front faces, d1pfix8-emu) */
 #define GE_TEX_WRAP 0xc7
+#define GE_TEX_LEVEL 0xc8 /* pspsdk's sceGuTexLevelMode: 200, (bias * 16 as a byte) << 16 | mode */
+#define GE_TEX_SLOPE 0xd0 /* sceGuTexSlope: 208, a float */
+#define GE_FOG1 0xcd /* sceGuFog: 205 the far end, 206 1 / (far - near), 207 the colour */
+#define GE_FOG2 0xce
 #define GE_TEX_FUNC 0xc9
 #define GE_FOG_COLOR 0xcf
 #define GE_ALPHA_FUNC 0xdb
@@ -674,7 +688,7 @@ void drawbox_level_free(void)
  * the ME's replay, and writes none of this unit's variables (they share
  * cache lines with the main CPU's, psp_build.py's me_objects being psp_ge,
  * psp_tex, pspgu and pspgum only) */
-static struct { unsigned long frames, clusters, calls, skipped, binds, unbound, switches, crossing, crossing_most; } pass_counts;
+static struct { unsigned long frames, clusters, calls, skipped, binds, unbound, switches, crossing, crossing_most, detail_binds; } pass_counts;
 /* drawbox_level_pass_prepare's calls: a slot's once-a-pass stamp (its key
  * record's word 3) */
 static unsigned long prepares;
@@ -795,6 +809,110 @@ static void fog_slot_refresh(void)
 	__asm__ __volatile__("sync" ::: "memory");
 	slot[0] = word;
 	__asm__ __volatile__("sync" ::: "memory");
+}
+
+/* d1-detail (a): the frame's detail inputs (psp_ge_detail_frame), asked once a
+ * frame by drawbox_level_pass_prepare on the main CPU; detail_on 0: the detail
+ * passes are off this frame. The pass (b) reads them */
+static struct psp_ge_detail_frame_state detail_frame;
+static int detail_on;
+
+/* a GE level-mode word (sceGuTexLevelMode): the bias in sixteenths, clamped to a
+ * signed byte, over the mode */
+static unsigned int level_mode_word(int mode, float bias)
+{
+	int offset = (int)(bias * 16.0f);
+
+	if (offset > 128)
+		offset = 128;
+	if (offset < -128)
+		offset = -128;
+	return GE_CMD(GE_TEX_LEVEL, ((unsigned int)offset << 16) | (unsigned int)mode);
+}
+
+/* a fog's two distance words (sceGuFog): the far end, then 1 / (far - near) */
+static void fog_words(unsigned int *w, float near_d, float far_d)
+{
+	float distance = far_d - near_d;
+
+	distance = (distance > 0.00001f || distance < -0.00001f) ? 1.0f / distance : 0.0f;
+	w[0] = GE_CMD(GE_FOG1, ge_float(far_d));
+	w[1] = GE_CMD(GE_FOG2, ge_float(distance));
+}
+
+/* d1-detail (a): a detail slot (its offset into the block) brought up to date,
+ * once a frame. Its words are a detail pass's state, as psp_ge.c's passes 3
+ * and 4 set it (psp_ge.c:11960-11993): the map's texture on, the replace
+ * function, repeat, the tiling, offset 0, depth EQUAL and masked, the fog faded
+ * to the map's neutral grey between near and far, 2 x src x dst blending and
+ * the level mode; then the bind words (psp_tex_slot_words) and RET. The
+ * slope is a material's (its uv density), so the pass sends it, not the slot.
+ * Not here: the dither (ge_layer_dither, a frame state the list's draws keep)
+ * and the cull (the list left it off; EQUAL depth keeps a back face out).
+ * Written like slot_refresh: the first word RET while the rest is written, then
+ * the first word; unbound (not resident) it is RET alone, the record's word 3
+ * the address bound, 0 for none, which the pass reads to skip the draw */
+static void detail_slot_refresh(unsigned int slot_offset)
+{
+	unsigned int *r, *w, words[DRAWBOX_DETAIL_SLOT_WORDS], address = 0, n = 0, grey;
+	long k;
+	int has_alpha = 0;
+	float scale_u, scale_v;
+
+	if (slot_offset == DRAWBOX_NONE)
+		return;
+	k = (long)((slot_offset - (unsigned int)((char *)level.detail_slots - level.block)) / (DRAWBOX_DETAIL_SLOT_WORDS * 4));
+	r = level.detail_keys + DRAWBOX_DETAIL_KEY_WORDS * k;
+	if (r[4] == (unsigned int)prepares)
+		return;
+	r[4] = (unsigned int)prepares;
+	w = level.detail_slots + DRAWBOX_DETAIL_SLOT_WORDS * k;
+	if (detail_on)
+		psp_tex_slot_words(r[0], NULL, &address, &has_alpha);
+	if (!address)
+	{
+		if (r[3] == 0)
+			return;
+		w[0] = GE_CMD(GE_RET, 0);
+		sceKernelDcacheWritebackRange(w, 4);
+		r[3] = 0;
+		sceKernelDcacheWritebackRange(r, DRAWBOX_DETAIL_KEY_WORDS * 4);
+		return;
+	}
+	grey = psp_ge_detail_neutral(r[0]);
+	words[n++] = GE_CMD(GE_NOP, 0); /* the gate, set last */
+	words[n++] = GE_CMD(GE_TEXTURE, 1);
+	words[n++] = GE_CMD(GE_TEX_FUNC, (GE_TCC_RGB << 8) | GE_TFX_REPLACE);
+	words[n++] = GE_CMD(GE_TEX_WRAP, (GE_REPEAT << 8) | GE_REPEAT);
+	memcpy(&scale_u, &r[1], 4);
+	memcpy(&scale_v, &r[2], 4);
+	words[n++] = GE_CMD(GE_TEX_SCALE_U, ge_float(scale_u));
+	words[n++] = GE_CMD(GE_TEX_SCALE_V, ge_float(scale_v));
+	words[n++] = GE_CMD(GE_TEX_OFFSET_U, 0);
+	words[n++] = GE_CMD(GE_TEX_OFFSET_V, 0);
+	words[n++] = GE_CMD(GE_DEPTH_FUNC, GE_EQUAL);
+	words[n++] = GE_CMD(GE_DEPTH_MASK, 1);
+	fog_words(words + n, detail_frame.near_d, detail_frame.far_d);
+	n += 2;
+	words[n++] = GE_CMD(GE_FOG_COLOR, grey);
+	words[n++] = GE_CMD(GE_BLEND_FUNC, GE_DST_COLOR | (GE_DST_COLOR << 4) | (GE_ADD << 8)); /* DST_COLOR over SRC_COLOR: both 0 */
+	words[n++] = GE_CMD(GE_BLEND, 1);
+	words[n++] = level_mode_word(detail_frame.mode, detail_frame.bias);
+	n += (unsigned int)psp_tex_slot_words(r[0], words + n, &address, &has_alpha);
+	words[n++] = GE_CMD(GE_RET, 0);
+	if (n > DRAWBOX_DETAIL_SLOT_WORDS)
+		return; /* not reached: 16 fixed words, 40 bind words at most, RET */
+	if (r[3] == address && memcmp(w + 1, words + 1, (n - 1) * 4) == 0)
+		return;
+	w[0] = GE_CMD(GE_RET, 0);
+	sceKernelDcacheWritebackRange(w, 4);
+	memcpy(w + 1, words + 1, (n - 1) * 4);
+	sceKernelDcacheWritebackRange(w, DRAWBOX_DETAIL_SLOT_WORDS * 4);
+	w[0] = words[0];
+	sceKernelDcacheWritebackRange(w, 4);
+	r[3] = address;
+	sceKernelDcacheWritebackRange(r, DRAWBOX_DETAIL_KEY_WORDS * 4);
+	pass_counts.detail_binds++;
 }
 
 /* the switches a chunk's list leaves off (LIGHTING, CULL, TEXTURE, ALPHA_TEST
@@ -941,6 +1059,7 @@ void drawbox_level_pass_prepare(short const *clusters, long cluster_count)
 		return;
 	prepares++;
 	pass_counts.frames++;
+	detail_on = psp_ge_detail_frame(&detail_frame);
 	for (i = 0; i < cluster_count; i++)
 	{
 		struct drawbox_cluster const *cluster;
@@ -969,6 +1088,11 @@ void drawbox_level_pass_prepare(short const *clusters, long cluster_count)
 			{
 				slot_refresh(material->lightmap_slot_at);
 				lightmap_switch_set(chunk, material->lightmap_slot_at);
+			}
+			if (detail_on)
+			{
+				detail_slot_refresh(material->detail_slot_at[0]);
+				detail_slot_refresh(material->detail_slot_at[1]);
 			}
 			/* round 3 (2a): counted here; the pass cuts it (2b, scratch_list),
 			 * testing again where it runs */

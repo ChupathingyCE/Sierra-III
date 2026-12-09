@@ -11144,6 +11144,67 @@ static unsigned int detail_neutral(unsigned int key)
 	return !old && psp_tex_palette16(key, &palette, &count) ? 0xFF7B7D7B : 0xFF808080;
 }
 
+/* d1-detail: the detail passes' per-frame inputs for the draw box's level pass
+(drawbox_level.c writes the GE words itself; nothing here calls pspgu). The
+values the old pass works out in psp_ge_draw_level's passes 3 and 4: the fade
+range clamped by the fog (near, far), the level mode and bias the detail pass
+sets (mode GU_TEXTURE_SLOPE when the slope is by distance), the frame's own
+mode and bias to put back, the fog to put back, and pixels per world unit for
+the slope (0: the slope isn't used, as "detailauto" or "mipauto"). Returns 0
+when the detail passes are off (keep word "nodetail"). Main CPU: it reads
+the keep list */
+struct psp_ge_detail_frame_state
+{
+	float near_d, far_d, bias, pixels_per_unit, base_bias, fog_near, fog_far;
+	int mode, base_mode;
+};
+
+int psp_ge_detail_frame(struct psp_ge_detail_frame_state *out)
+{
+	float near_d, far_d;
+	int by_slope;
+
+	if (detail_off < 0)
+		detail_off = psp_keep("nodetail");
+	if (detail_off)
+		return 0;
+	if (detail_bias < -1.0f)
+		detail_bias = psp_keep("detailbias15") ? 1.5f : psp_keep("detailbias2") ? 2.5f : 0.0f;
+	if (detail_far < 0)
+		detail_far = !psp_keep("detailnear");
+	if (detail_slope < 0)
+		detail_slope = !psp_keep("detailauto");
+	if (mip_slope < 0)
+		mip_slope = !psp_keep("mipauto");
+	far_d = fog_far < DETAIL_FAR ? fog_far : DETAIL_FAR;
+	near_d = fog_near < DETAIL_NEAR ? fog_near : DETAIL_NEAR;
+	by_slope = detail_slope && mip_slope;
+	out->near_d = near_d;
+	out->far_d = far_d > near_d ? far_d : near_d + 1.0f;
+	out->bias = tex_bias + detail_bias;
+	out->base_bias = tex_bias;
+	out->base_mode = tex_level_mode;
+	out->mode = by_slope && tex_level_mode != GU_TEXTURE_CONST ? GU_TEXTURE_SLOPE : tex_level_mode;
+	out->pixels_per_unit = by_slope && tex_level_mode != GU_TEXTURE_CONST ? pixels_per_unit() : 0.0f;
+	out->fog_near = fog_near;
+	out->fog_far = fog_far;
+	return 1;
+}
+
+/* a detail map's slope for a material drawn at uv_per_unit (texture_levels_by_distance's
+arithmetic, none of its pspgu calls); 0 when it isn't used */
+float psp_ge_detail_slope(float uv_per_unit, int width, int height, float scale, float pixels)
+{
+	if (pixels <= 0.0f || uv_per_unit <= 0.0f || width <= 0 || height <= 0)
+		return 0.0f;
+	return uv_per_unit * scale * sqrtf((float)width * (float)height) / (2.0f * pixels);
+}
+
+unsigned int psp_ge_detail_neutral(unsigned int key)
+{
+	return detail_neutral(key);
+}
+
 void psp_ge_level_detail(unsigned int primary_key, float primary_u, float primary_v,
 	unsigned int micro_key, float micro_u, float micro_v)
 {
