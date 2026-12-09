@@ -6145,7 +6145,8 @@ void psp_me_report(void)
 		else
 			platform_log("ME: aicol: no AI job collected with the ME's clock in this window (%lu ai jobs in the slot's count)",
 				stats[ME_SLOT_AI].jobs);
-		if (aicol_main.jobs && aicol_main.kind[10] && me_cycles_per_us > 0.0f)
+		/* no kind[10] test: a window whose jobs counted no actor still prints (actors 0), so a silent hook shows as a zero, not a missing line (the c40 window of me2job-c40 printed none) */
+		if (aicol_main.jobs && me_cycles_per_us > 0.0f)
 		{
 			/* aisplit: a job's copy-in, think (less nested) and copy-out, the rest of its
 			less-nested time, the actors a job, and the jobs by the ticks since the last */
