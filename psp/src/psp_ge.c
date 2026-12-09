@@ -4067,8 +4067,20 @@ static unsigned int list_filling_from = 0;
 static unsigned long list_lines_back = 0;
 
 /* right after the frame's sceGuStart */
+#if defined(PSP_SEEDUMP)
+static void seege_frame_start(void);
+/* seelet: who lets a level copy go (set at each call site), and the bytes it needed */
+static unsigned int seelet_who = 0, seelet_need = 0;
+/* the field copy_alloc fills (a level copy's: which copy asked) */
+static void **seelet_owner = NULL;
+static void seelayer_note(int layer, int wall, unsigned int key, unsigned int tris, unsigned int skipped,
+	unsigned int kept, unsigned int cut);
+#endif
 static void list_cached_frame_start(int in_vram)
 {
+#if defined(PSP_SEEDUMP)
+	seege_frame_start(); /* the frame list's real start (show3_room moves gu_list->start) */
+#endif
 	if (list_all_cached < 0)
 		list_all_cached = psp_keep("listcachedall") && !psp_keep("gemeon") && !psp_keep("listuncached");
 	list_cached_frame = list_all_cached && !in_vram;
@@ -6823,12 +6835,24 @@ static void window_begin_list(const float *position, const float *forward, const
 		{
 			int hop = !origin_held_set;
 
+#if defined(PSP_DRAWBOX_HELDEXACT)
+			/* d1-rd-see's bisect (build only): the held origin is the
+			eye-following one (off's ge_eye) every frame, a hop whenever it
+			moves, so no grid rounding is left between step 3 and off */
+			for (k = 0; k < 3 && !hop; k++)
+				hop = origin_follow[k] != origin_held_at[k];
+#else
 			for (k = 0; k < 3 && !hop; k++)
 				hop = fabsf(position[k] - origin_held_at[k]) > 0.75f * origin_held_cell;
+#endif
 			if (hop)
 			{
 				for (k = 0; k < 3; k++)
+#if defined(PSP_DRAWBOX_HELDEXACT)
+					origin_held_at[k] = origin_follow[k];
+#else
 					origin_held_at[k] = floorf(position[k] / origin_held_cell + 0.5f) * origin_held_cell;
+#endif
 				origin_held_hops += origin_held_set;
 				origin_held_set = 1;
 #ifdef PSP_DRAWBOX
@@ -7889,6 +7913,13 @@ static unsigned long arena_heap_live = 0;
 static unsigned int arena_largest = 0, carve_largest = 0;
 static int level_stream_let_go_oldest(void);
 static void level_stream_let_go(struct level_stream *stream);
+#if defined(PSP_DRAWBOX)
+/* d1-rd-see: set while copy_alloc lets copies go, so a copy drawn last frame
+(due this frame) is spared and copy_alloc takes its fallback instead;
+spared_due counts those stops */
+static int let_go_spare_due = 0;
+static unsigned long spared_due = 0;
+#endif
 
 /* ---------- the level carve
 
@@ -8148,8 +8179,25 @@ static void *copy_alloc(unsigned int bytes, void **owner)
 		arena_start();
 	if (arena_state > 0 && (size <= ARENA_ROOM->bytes || (room_open(CARVE_ROOM) && size <= CARVE_ROOM->bytes)))
 	{
+#if defined(PSP_SEEDUMP)
+		seelet_who = 1;
+		seelet_need = size;
+		seelet_owner = owner;
+#endif
+#if defined(PSP_DRAWBOX)
+		/* d1-rd-see (d1rdsee15): the arena is best-fit, so a big rebuild can
+		let go copies drawn last frame that are due again this one (wall 60's
+		22,048 B rebuild let walls 57/66/67/58 go at 61, all drawn at 60). The
+		loop stops at such a copy; the asker then takes the fallback below: the
+		heap if its reserve allows, else refused (carve_want), and the draw
+		reads the level's own data */
+		let_go_spare_due = 1;
+#endif
 		while (!(pointer = rooms_take(size, owner)) && level_stream_let_go_oldest())
 			arena_let_go++;
+#if defined(PSP_DRAWBOX)
+		let_go_spare_due = 0;
+#endif
 		if (pointer)
 			return pointer;
 		if (arena_squeeze > 0)
@@ -8866,6 +8914,9 @@ static int __attribute__((cold)) carve_let_go_copies(void)
 	if (!CARVE_ROOM->start)
 		return 0;
 	carve_dropping = 1;
+#if defined(PSP_SEEDUMP)
+	seelet_who = 2;
+#endif
 	for (index = 0; index < LEVEL_STREAMS; index++)
 		if (level_streams[index].base && carve_holds(&level_streams[index]))
 		{
@@ -9459,6 +9510,30 @@ static struct bake_wall *bake_wall_of(unsigned int key)
 	return NULL;
 }
 
+#if defined(PSP_DRAWBOX)
+/* d1-bakepool: LEVEL's bake (drawbox_level.c) asks for a material's wall by
+the copies' key, on the terms level_stream_get keeps it on (the wall's
+original count is the material's, and the whole fits 16-bit indices): its
+added vertices (8 words each: x y z u v lu lv, packed normal) and how many; 0
+when none. Not by stencil_mode, which only chooses whether a copy uses them:
+LEVEL holds them either way. The file's totals, and whether it waits for the
+load's end (psp_ge_stencils_retry), for its log line */
+unsigned int psp_ge_bake_vertices(unsigned int key, unsigned int original, const float **vertices)
+{
+	int k;
+
+	for (k = 0; k < bake.wall_count; k++)
+		if (bake.walls[k].key == key)
+		{
+			if (bake.walls[k].original != original || original + bake.walls[k].added > 65535)
+				return 0;
+			*vertices = bake.walls[k].added_vertices;
+			return bake.walls[k].added;
+		}
+	return 0;
+}
+#endif
+
 static struct bake_stencil *bake_stencil_of(unsigned int key)
 {
 	int k;
@@ -9485,6 +9560,19 @@ static char stencils_pending[64];
 static unsigned int stencils_pending_crc = 0;
 static int stencils_old = -1;
 static int stencils_retrying = 0;
+#if defined(PSP_DRAWBOX)
+unsigned int psp_ge_bake_totals(unsigned int *walls, int *pending)
+{
+	unsigned int added = 0;
+	int k;
+
+	for (k = 0; k < bake.wall_count; k++)
+		added += bake.walls[k].added;
+	*walls = (unsigned int)bake.wall_count;
+	*pending = stencils_pending[0] != 0;
+	return added;
+}
+#endif
 
 static int stencils_old_way(void)
 {
@@ -9819,6 +9907,73 @@ static int bake_find(const struct bake_wall *w, unsigned int a, unsigned int b, 
 
 static void *list_take(int bytes);
 
+#if defined(PSP_SEEDUMP)
+/* d1-rd-see's seedump words (the dump is with the see-through queue), here so
+the bake's marks and layers can count: [0] the armed frame or 0, [1] rows,
+[2] past the table, [3] flush rows, [4] flush rows past their table, [5] bake
+layers asked in the frame, [6] of their triangles, those skipped as their wall
+piece wasn't marked drawn this frame (drawn_frame), [7] layers queued, [8]
+wall pieces marked drawn (d1rdsee8's read: rows #2/#5 make 3 level-3 draws
+on L, 4-5 on O) */
+static unsigned int seedump_words[16] __attribute__((aligned(64)));
+#define SEEDUMP_WORD ((volatile unsigned int *)(0x40000000u | (unsigned int)seedump_words))
+
+/* seesite (d1rdsee13's read, foreman 07:36: five non-wall sources on L re-ask
+their base copy 16-33 times to frame 300, none on O): per source, to frame
+300, the copies level_stream_get set out to build and the ones it found built,
+by the call site that asked (seesite: 1 the level body's draw, 2 a see-through
+draw's copy, 3 the pretouch, 4 the frame end's ME-wanted, 5 a waiting copy's
+room, 0 other), whether LEVEL has its material (-1 off), its vertices and
+texture. A source is tracked from its first build; printed at 300, rows built
+3+ times */
+#define SEESITE_ROWS 96
+static struct
+{
+	unsigned int key, texture, first, last, built[6], hits[6];
+	int count, level;
+} seesite_rows[SEESITE_ROWS];
+static unsigned int seesite_count, seesite_over, seesite = 0;
+
+static void seesite_note(const void *vertices, const void *key, int count, int built)
+{
+	unsigned int f = ge_hot.stream_frame, k, site = seesite < 6 ? seesite : 0;
+
+	if (f > 300)
+		return;
+	for (k = 0; k < seesite_count && seesite_rows[k].key != (unsigned int)key; k++)
+		;
+	if (k == seesite_count)
+	{
+		if (!built)
+			return;
+		if (k == SEESITE_ROWS)
+		{
+			seesite_over++;
+			return;
+		}
+		memset(&seesite_rows[k], 0, sizeof(seesite_rows[k]));
+		seesite_rows[k].key = (unsigned int)key;
+		seesite_rows[k].count = count;
+		seesite_rows[k].first = f;
+#if defined(PSP_DRAWBOX)
+		seesite_rows[k].level = drawbox_level_find(vertices) != NULL;
+#else
+		(void)vertices;
+		seesite_rows[k].level = -1;
+#endif
+		seesite_count++;
+	}
+	if (built)
+	{
+		seesite_rows[k].built[site]++;
+		seesite_rows[k].last = f;
+		seesite_rows[k].texture = stream_asked_texture;
+	}
+	else
+		seesite_rows[k].hits[site]++;
+}
+#endif
+
 /* a draw's triangles with the replaced ones swapped for their pieces (in the
 display list's memory); the game's own list when none are in it. mark: the
 pieces are being drawn (the stencils on them may be drawn this frame) */
@@ -9884,6 +10039,10 @@ static const unsigned short *bake_substitute(struct level_stream *stream, const 
 		if (mark)
 		{
 			w->drawn_frame[r] = ge_hot.stream_frame;
+#if defined(PSP_SEEDUMP)
+			if (SEEDUMP_WORD[0])
+				SEEDUMP_WORD[8] = SEEDUMP_WORD[8] + 1;
+#endif
 			bake_count.pieces_drawn += w->affected[r].count;
 		}
 	}
@@ -10003,6 +10162,10 @@ static void level_copy_follow(struct level_stream *stream, const float *origin)
 	level_vertices_moved += (unsigned long)stream->count;
 }
 
+#if defined(PSP_DRAWBOX)
+static void drawboxcmp_normals(const void *key, const struct level_stream *stream);
+#endif
+
 static struct level_stream *level_stream_get(const void *vertices, const void *lightmap_vertices, int count)
 {
 	const void *key = stream_key(vertices);
@@ -10023,6 +10186,9 @@ static struct level_stream *level_stream_get(const void *vertices, const void *l
 	stream = &level_streams[slot];
 	if (stream->source && stream->base)
 	{
+#if defined(PSP_SEEDUMP)
+		seesite_note(vertices, key, count, 0);
+#endif
 		stream->last_frame = ge_hot.stream_frame;
 		return stream;
 	}
@@ -10051,6 +10217,9 @@ static struct level_stream *level_stream_get(const void *vertices, const void *l
 		return NULL;
 	}
 	/* new, or let go when over budget (level_streams_trim): built here */
+#if defined(PSP_SEEDUMP)
+	seesite_note(vertices, key, count, 1);
+#endif
 	if (psp_geo_external((unsigned int)vertices))
 	{
 		/* the pack's bytes: the material's own vertices (level_stride each)
@@ -10210,6 +10379,9 @@ static struct level_stream *level_stream_get(const void *vertices, const void *l
 		vm_level_note(stream->lightmap, count * sizeof(struct ge_vertex));
 	}
 	stream_bytes += stream_size(stream);
+#if defined(PSP_DRAWBOX)
+	drawboxcmp_normals(key, stream);
+#endif
 	return stream;
 }
 
@@ -10249,6 +10421,10 @@ static void __attribute__((cold)) stream_room_frame_end(void)
 			unsigned int free_total[2], largest[2];
 			int r;
 
+#if defined(PSP_SEEDUMP)
+			seelet_who = 3;
+			seelet_need = need;
+#endif
 			while (rooms_free() < need && level_stream_let_go_oldest())
 				arena_let_go++;
 			/* the pieces go where they fit, the arena first: unless one block
@@ -10287,6 +10463,9 @@ static void __attribute__((cold)) stream_room_frame_end(void)
 		stream_room_tries++;
 		stream_room_building = 1;
 		stream_asked_texture = stream_waiting[k].texture;
+#if defined(PSP_SEEDUMP)
+		seesite = 5;
+#endif
 		if (level_stream_get(vertices, lightmap_vertices, count))
 		{
 			stream_room_built++;
@@ -11310,15 +11489,50 @@ static void psp_ge_draw_level_body(const void *vertices, const void *lightmap_ve
 	float base_slope = 0.0f, detail_pass_slope = 0.0f;
 	struct cut_store pieces_store;
 
+#if defined(PSP_SEEDUMP)
+	/* seemarks (d1rdsee9: L marks 87/89 wall pieces at 61/62, O 105/118):
+	why a bake wall's draw leaves this body unmarked. [9] calls, [10] of them
+	stopped at the first test (frame shut, list full), [11] a bake wall's draw
+	with no copy, [12] of those waiting for room, [13] of those wanted from
+	the ME, [14] their triangles, [15] a copy without its bake (count changed) */
+	struct bake_wall *seemarks_wall = SEEDUMP_WORD[0] && vertices ? bake_wall_of((unsigned int)stream_key(vertices)) : NULL;
+	unsigned long seemarks_skips = stream_room_skips;
+	int seemarks_wanted = streams_wanted_count;
+
+	if (SEEDUMP_WORD[0])
+		SEEDUMP_WORD[9] = SEEDUMP_WORD[9] + 1;
+#endif
 	if (!frame_open || triangle_count <= 0 || !vertices || !indices || vertex_count <= 0 || list_full())
+	{
+#if defined(PSP_SEEDUMP)
+		if (SEEDUMP_WORD[0])
+			SEEDUMP_WORD[10] = SEEDUMP_WORD[10] + 1;
+#endif
 		return;
+	}
 	part_start();
 	cut_vertices_count = 0;
 	cut_vertices_prepared[0] = cut_vertices_prepared[1] = NULL;
 	cut_store_begin(&pieces_store, cut_corners, MAXIMUM_CUT_CORNERS, CUT_LEVEL);
 	far_cut_begin();
 	stream_asked_texture = base_key;
+#if defined(PSP_SEEDUMP)
+	seesite = 1;
+#endif
 	stream = level_stream_get(vertices, lightmap_vertices, vertex_count);
+#if defined(PSP_SEEDUMP)
+	if (seemarks_wall && !stream)
+	{
+		SEEDUMP_WORD[11] = SEEDUMP_WORD[11] + 1;
+		if (stream_room_skips != seemarks_skips)
+			SEEDUMP_WORD[12] = SEEDUMP_WORD[12] + 1;
+		if (streams_wanted_count != seemarks_wanted || PSP_ME_WORK())
+			SEEDUMP_WORD[13] = SEEDUMP_WORD[13] + 1;
+		SEEDUMP_WORD[14] = SEEDUMP_WORD[14] + (unsigned int)triangle_count;
+	}
+	if (seemarks_wall && stream && !stream->bake)
+		SEEDUMP_WORD[15] = SEEDUMP_WORD[15] + 1;
+#endif
 	if (!stream)
 		return;
 	level_frame(stream->origin);
@@ -11881,6 +12095,9 @@ static void level_pretouch(const void *vertices, const void *lightmap_vertices, 
 		return;
 	stream_asked_texture = key;
 	level_pretouches++;
+#if defined(PSP_SEEDUMP)
+	seesite = 3;
+#endif
 	if (!level_stream_get(vertices, lightmap_vertices, vertex_count))
 		level_pretouch_missed++;
 }
@@ -17208,6 +17425,25 @@ static void pass_words(void)
 	pass_change_small = psp_keep_number("changesmall", PASS_SMALL_PIXELS);
 }
 
+#if defined(PSP_SEEDUMP)
+/* d1-rd-see (d1rdsee23, foreman 09:1x): "mdumpg", why mdump stays silent.
+Counted on a screenshot frame only, zeroed when the frame moves, printed at
+each see-through flush of that frame (tdump's, which fires): model parts
+entered (psp_ge_draw_model; of them on the ME, in a replay), mdump's block
+reached, and of those the ones its guard turns away (ME work, sky, first
+person) */
+static struct { int frame, entry, entry_me, entry_replay, reached, me, sky, fp, logged; } mdumpg = { -1 };
+
+static void mdumpg_frame(void)
+{
+	if (mdumpg.frame != (int)ge_hot.stream_frame)
+	{
+		memset(&mdumpg, 0, sizeof mdumpg);
+		mdumpg.frame = (int)ge_hot.stream_frame;
+	}
+}
+#endif
+
 static void psp_ge_draw_model_body(void *vertices, int vertex_count, int uncompressed, const unsigned short *indices,
 	long index_count, int strip, unsigned int color, unsigned int base_key, float u_scale, float v_scale,
 	int alpha_tested, const struct pcv_header *asked, int have_asked)
@@ -17507,6 +17743,49 @@ static void psp_ge_draw_model_body(void *vertices, int vertex_count, int uncompr
 		((unsigned int)PSP_CLAMP_255((int)(shine[1] * reflection_words.specular_gain * 255.0f)) << 8) |
 		(unsigned int)PSP_CLAMP_255((int)(shine[0] * reflection_words.specular_gain * 255.0f)) : 0xFF000000u;
 	model_lighting(1);
+#if defined(PSP_SEEDUMP)
+	/* d1-rd-see (d1rdsee20, foreman 08:42): "mdump": each world model part of
+	the frame a screenshot is asked for (tdump's frame), with the state it
+	goes out under, off vs step 3, for b30's tree specks (opaque and alpha
+	tested, not in the see-through list). Main CPU only (gemeonoff) */
+	{
+		extern volatile int psp_screenshot_requested; /* defined below; the file-scope one is PSP_DEBUG_TOOLS only */
+		static int mdump = -1, mdump_frame = -1, mdump_index = 0;
+
+		if (mdump < 0)
+			mdump = psp_keep("mdump");
+		if (mdump && psp_screenshot_requested)
+		{
+			mdumpg_frame();
+			mdumpg.reached++;
+			mdumpg.me += PSP_ME_WORK() != 0;
+			mdumpg.sky += in_sky != 0;
+			mdumpg.fp += model_first_person != 0;
+		}
+		if (mdump && psp_screenshot_requested && !PSP_ME_WORK() && !in_sky && !model_first_person)
+		{
+			extern char const *psp_bitmap_tag_name(void const *bitmap); /* hud_draw.c (psp_fixups.py) */
+			char const *name = psp_bitmap_tag_name((void const *)base_key);
+
+			if (mdump_frame != (int)ge_hot.stream_frame)
+			{
+				mdump_frame = (int)ge_hot.stream_frame;
+				mdump_index = 0;
+				platform_log("mdump: frame %d eye %.3f %.3f %.3f fog %.1f %.1f %08x", mdump_frame,
+					ge_eye[0], ge_eye[1], ge_eye[2], fog_near, fog_far, fog_color);
+			}
+			if (mdump_index < 160)
+				platform_log("mdump: %d key %08x (%s) tx %d ba %d at %d 2s %d skin %d k14 %.4g v %d i %ld cut %d w %.3f %.3f %.3f col %08x uv %.3f %.3f amb %08x pts %d det %08x atest %u",
+					mdump_index, base_key, name ? name : "-", textured, base_alpha, alpha_tested, two_sided, skin != NULL,
+					part_k14, vertex_count, index_count, model_cut_count,
+					skin ? 0.0f : model.w.x, skin ? 0.0f : model.w.y, skin ? 0.0f : model.w.z, color,
+					model_u_scale * (u_scale != 0.0f ? u_scale : 1.0f), model_v_scale * (v_scale != 0.0f ? v_scale : 1.0f),
+					model_ambient, model_point_count, model_detail_key, sceGuGetStatus(GU_ALPHA_TEST));
+			mdump_index++;
+			mdumpg.logged++;
+		}
+	}
+#endif
 	if (camo_shimmer < 0)
 		camo_shimmer = psp_keep("camoshimmer");
 	if (model_camouflage > 0.0f && camo_shimmer > 0 && textured)
@@ -17744,6 +18023,19 @@ void psp_ge_draw_model(void *vertices, int vertex_count, int uncompressed, const
 		model_drawn_indices += (unsigned long)index_count;
 		model_drawn_vertices += (unsigned long)vertex_count;
 	}
+#if defined(PSP_SEEDUMP)
+	{
+		extern volatile int psp_screenshot_requested; /* defined below; the file-scope one is PSP_DEBUG_TOOLS only */
+
+		if (psp_screenshot_requested)
+		{
+			mdumpg_frame();
+			mdumpg.entry++;
+			mdumpg.entry_me += PSP_ME_WORK() != 0;
+			mdumpg.entry_replay += defer_replaying != 0;
+		}
+	}
+#endif
 	GE_BENCH_SKIP();
 	if (PRETOUCHING())
 	{
@@ -17955,6 +18247,15 @@ struct transparent_draw
 	0 for every other draw; and whether it sorts after every other draw */
 	unsigned short occluder;
 	unsigned char sorted_last;
+#if defined(PSP_DRAWBOX)
+	/* d1-rd-see: a level-1 draw on LEVEL: its material's compact vertices
+	(drawbox_pool), texture scale and model matrix words (CALLed); vertices
+	stays the frame scratch's floats until the flush draws compact (step 3) */
+	unsigned char drawbox_compact;
+	const void *drawbox_pool;
+	float drawbox_uv_scale[2];
+	const unsigned int *drawbox_matrix_words;
+#endif
 };
 
 /* build 116: a meter shader's blends, as the Xbox sets them
@@ -18586,6 +18887,9 @@ static int psp_ge_sprites_body(void const *vertices, int sprite_count, unsigned 
 	draw->one_sided = 0;
 	draw->occluder = 0;
 	draw->sorted_last = 0;
+#if defined(PSP_DRAWBOX)
+	draw->drawbox_compact = 0;
+#endif
 	draw->color = 0xFFFFFFFF; /* build 116: no fade unless the filler sets one */
 	draw->colored = 0;
 	draw->tint = 0xFFFFFFFF;
@@ -18769,6 +19073,9 @@ static int psp_ge_contrail_body(void const *vertices, int vertex_count, unsigned
 	draw->one_sided = 0;
 	draw->occluder = 0;
 	draw->sorted_last = 0;
+#if defined(PSP_DRAWBOX)
+	draw->drawbox_compact = 0;
+#endif
 	draw->color = 0xFFFFFFFF; /* build 116: no fade unless the filler sets one */
 	draw->colored = 0;
 	draw->tint = 0xFFFFFFFF;
@@ -18930,6 +19237,9 @@ void psp_ge_widget_sprite(float const *point, float radius, float scale_x, float
 	draw->one_sided = 0;
 	draw->occluder = 0;
 	draw->sorted_last = 0;
+#if defined(PSP_DRAWBOX)
+	draw->drawbox_compact = 0;
+#endif
 	draw->color = 0xFFFFFFFF; /* build 116: no fade unless the filler sets one */
 	draw->colored = 0;
 	draw->tint = 0xFFFFFFFF;
@@ -19347,6 +19657,9 @@ static void psp_ge_queue_transparent_body(void *vertices, int vertex_count, int 
 	draw->one_sided = 0;
 	draw->occluder = 0;
 	draw->sorted_last = 0;
+#if defined(PSP_DRAWBOX)
+	draw->drawbox_compact = 0;
+#endif
 	draw->color = 0xFFFFFFFF; /* build 116: no fade unless the filler sets one */
 	draw->colored = 0;
 	draw->tint = 0xFFFFFFFF;
@@ -19901,6 +20214,9 @@ static struct transparent_draw *transparent_slot(unsigned int key, float u_scale
 	draw->one_sided = 0;
 	draw->occluder = 0;
 	draw->sorted_last = 0;
+#if defined(PSP_DRAWBOX)
+	draw->drawbox_compact = 0;
+#endif
 	draw->color = 0xFFFFFFFF; /* build 116: no fade unless the filler sets one */
 	draw->colored = 0;
 	draw->tint = 0xFFFFFFFF;
@@ -20258,6 +20574,181 @@ static PSP_MAIN_SIDE int overlay_memo = -1;
 static PSP_MAIN_SIDE unsigned int overlay_refused_key = 0, overlay_refused_frame = 0;
 static PSP_MAIN_SIDE unsigned long overlay_no_room = 0, overlay_no_room_skipped = 0;
 
+#if defined(PSP_DRAWBOX)
+/* d1-rd-see: the see-through path's copy on LEVEL. The call's material is
+found by its vertices (drawbox_level_find, level_stream_find's key), and
+its vertices lowest..highest decoded (drawbox_level_decode) into room the
+caller gives, as a copy whose base[i] is vertex i and whose origin is
+LEVEL's held origin: the camera codes, nudges, cut corners, wall test and
+angle fade read base and origin as they read a copy's. source is the
+material, the wall answers' key (stable, where base moves a frame). NULL:
+not LEVEL's material, or an index past its pool */
+static unsigned long drawbox_see_missed = 0, drawbox_see_past = 0, drawbox_see_no_room = 0;
+
+static void drawbox_see_range(const unsigned short *indices, long triangle_count, unsigned int *lowest,
+	unsigned int *highest)
+{
+	long index;
+
+	*lowest = 0xFFFF;
+	*highest = 0;
+	for (index = 0; index < triangle_count * 3; index++)
+	{
+		if (indices[index] < *lowest) *lowest = indices[index];
+		if (indices[index] > *highest) *highest = indices[index];
+	}
+}
+
+static struct level_stream *drawbox_see_fill(struct drawbox_material const *material, unsigned int lowest,
+	unsigned int highest, struct ge_vertex *room, struct level_stream *copy, unsigned long *past)
+{
+	unsigned int i;
+
+	for (i = lowest; i <= highest; i++)
+	{
+		float v[5];
+
+		if (!drawbox_level_decode(material, (int)i, v))
+		{
+			(*past)++;
+			return NULL;
+		}
+		room[i - lowest].u = v[0];
+		room[i - lowest].v = v[1];
+		room[i - lowest].x = v[2];
+		room[i - lowest].y = v[3];
+		room[i - lowest].z = v[4];
+	}
+	memset(copy, 0, sizeof(*copy));
+	copy->source = material;
+	copy->base = room - lowest;
+	copy->count = (int)highest + 1;
+	drawbox_level_origin(copy->origin);
+	return copy;
+}
+
+/* the queue body's (the ME's under gemeon): copy and vertices in the
+frame's display list (list_take), which lives past the frame's end where
+walls_wanted (below) is drained, the list finished and not yet restarted */
+static struct level_stream *drawbox_see_stream(const void *vertices, const unsigned short *indices,
+	long triangle_count)
+{
+	struct drawbox_material const *material = drawbox_level_find(vertices);
+	unsigned int lowest, highest;
+	struct level_stream *copy;
+	struct ge_vertex *room;
+
+	if (!material)
+	{
+		drawbox_see_missed++;
+		return NULL;
+	}
+	drawbox_see_range(indices, triangle_count, &lowest, &highest);
+	if (highest < lowest)
+		return NULL;
+	copy = (struct level_stream *)list_take((int)(sizeof(struct level_stream) + 15) & ~15);
+	room = copy ? (struct ge_vertex *)list_take((int)((highest - lowest + 1) * sizeof(struct ge_vertex))) : NULL;
+	if (!room)
+	{
+		drawbox_see_no_room++;
+		return NULL;
+	}
+	return drawbox_see_fill(material, lowest, highest, room, copy, &drawbox_see_past);
+}
+
+/* a level-1 draw of such a copy: its material's compact vertices, texture
+scale and matrix words beside the scratch floats (the flush draws compact
+from step 3; until then the floats) */
+static void drawbox_see_draw(struct transparent_draw *draw, const struct level_stream *copy)
+{
+	draw->drawbox_compact = drawbox_level_draw_words((struct drawbox_material const *)copy->source,
+		&draw->drawbox_pool, draw->drawbox_uv_scale, &draw->drawbox_matrix_words) > 0;
+}
+
+/* d1-rd-see step 3: the flush's level-1 draw from LEVEL's pool. The
+material's matrix words (CALLed, as LEVEL's own lists do) place the lattice
+from LEVEL's held origin, and the view takes positions from ge_eye: right
+only while the two are the same point (the origin hold and d1-pass keep
+them so). Otherwise 0, and the flush draws the scratch floats from
+draw->matrix as before, counted (on d1-lookup's base, without the hold,
+every draw: LEVEL's held origin is 0 there). The texture scale is compact_begin's
+(the draw's times the material's); sceGumUpdateMatrix first sends what gum
+holds dirty, and the model is marked dirty again after, as pspgum sends a
+matrix only at a gum draw and the GE's model is now the material's */
+static unsigned long drawbox_flush_compact = 0, drawbox_flush_unheld = 0;
+#if defined(PSP_DRAWBOX_SEEFLOAT)
+#define DRAWBOX_SEEFLOAT 1
+#else
+#define DRAWBOX_SEEFLOAT 0
+#endif
+
+static int drawbox_see_flush_compact(struct transparent_draw *draw)
+{
+	float held[3];
+
+	drawbox_level_origin(held);
+	if (held[0] != ge_eye[0] || held[1] != ge_eye[1] || held[2] != ge_eye[2])
+	{
+		drawbox_flush_unheld++;
+		return 0;
+	}
+	sceGuTexScale(draw->u_scale * draw->drawbox_uv_scale[0], draw->v_scale * draw->drawbox_uv_scale[1]);
+	sceGumUpdateMatrix();
+	/* BASE and CALL, as pspgu's sceGuCallList (without its stall update),
+	as the bone sub-lists are called */
+	sceGuSendCommandi(0x10, ((unsigned int)draw->drawbox_matrix_words >> 8) & 0xF0000);
+	sceGuSendCommandi(0x0A, (unsigned int)draw->drawbox_matrix_words & 0xFFFFFF);
+	gu_draw(GU_TRIANGLES, GU_TEXTURE_16BIT | GU_VERTEX_16BIT | GU_INDEX_16BIT | GU_TRANSFORM_3D,
+		draw->index_count, draw->indices, draw->drawbox_pool);
+	sceGumMatrixMode(GU_MODEL);
+	sceGumLoadMatrix(&draw->matrix);
+	drawbox_flush_compact++;
+	return 1;
+}
+
+/* walls_wanted's drain reads such a copy on the main CPU: the ME wrote it
+(gemeon) through its own cache, written back with the list, so it's read
+through the uncached view and the main CPU's cache can't hand back an older
+frame's lines */
+static const struct level_stream *drawbox_see_uncached(const struct level_stream *copy, struct level_stream *out)
+{
+	/* an old copy (a list LEVEL couldn't give): the main CPU's own, read as is */
+	if (copy >= level_streams && copy < level_streams + LEVEL_STREAMS)
+		return copy;
+	*out = *(const struct level_stream *)((unsigned int)copy | 0x40000000u);
+	out->base = (struct ge_vertex *)((unsigned int)out->base | 0x40000000u);
+	return out;
+}
+
+/* overlay_answers_for's (the main CPU's, as the call is written down): the
+decode in a main-side buffer, as the answers are worked out at once and the
+copy isn't kept; a list wider than it gives 0 (the carrying out asks or
+wants, as before) */
+#define DRAWBOX_SEE_ANSWER_VERTICES 512
+static PSP_MAIN_SIDE struct ge_vertex drawbox_see_answer_room[DRAWBOX_SEE_ANSWER_VERTICES];
+/* (written by the main CPU while the ME works: PSP_MAIN_SIDE, psp_me.h) */
+static PSP_MAIN_SIDE unsigned long drawbox_see_answer_wide = 0, drawbox_see_answer_past = 0;
+
+static struct level_stream *drawbox_see_answer_stream(const void *vertices, const unsigned short *indices,
+	long triangle_count, struct level_stream *copy)
+{
+	struct drawbox_material const *material = drawbox_level_find(vertices);
+	unsigned int lowest, highest;
+
+	if (!material)
+		return NULL;
+	drawbox_see_range(indices, triangle_count, &lowest, &highest);
+	if (highest < lowest)
+		return NULL;
+	if (highest - lowest + 1 > DRAWBOX_SEE_ANSWER_VERTICES)
+	{
+		drawbox_see_answer_wide++;
+		return NULL;
+	}
+	return drawbox_see_fill(material, lowest, highest, drawbox_see_answer_room, copy, &drawbox_see_answer_past);
+}
+#endif
+
 /* build 112: triangles whose answer work marked as the Media Engine's needed
 and didn't have (gemesim): finding it takes heap for the answers and casts
 the engine's collision rays, which read the game's data while the main CPU
@@ -20313,17 +20804,35 @@ static int overlay_on_a_wall(const struct level_stream *copy, const unsigned sho
 		static PSP_MAIN_SIDE const struct ge_vertex *last_stream = NULL;
 		static PSP_MAIN_SIDE unsigned int last_frame_seen = 0, last_key = 0;
 		static PSP_MAIN_SIDE long last_count = -1;
+#if defined(PSP_DRAWBOX)
+		/* d1-rd-see: keyed by the material (copy->source), not the frame
+		scratch's base, which moves every frame */
+		const struct ge_vertex *identity = (const struct ge_vertex *)copy->source;
+#endif
 
-		if (indices != last_list || stream != last_stream || ge_hot.stream_frame != last_frame_seen ||
-			triangle_count != last_count)
+		if (indices != last_list ||
+#if defined(PSP_DRAWBOX)
+			identity != last_stream ||
+#else
+			stream != last_stream ||
+#endif
+			ge_hot.stream_frame != last_frame_seen || triangle_count != last_count)
 		{
+#if defined(PSP_DRAWBOX)
+			unsigned int h = 2166136261u ^ (unsigned int)identity;
+#else
 			unsigned int h = 2166136261u ^ (unsigned int)stream;
+#endif
 			long i;
 
 			for (i = 0; i < triangle_count * 3; i++)
 				h = (h ^ indices[i]) * 16777619u;
 			last_list = indices;
+#if defined(PSP_DRAWBOX)
+			last_stream = identity;
+#else
 			last_stream = stream;
+#endif
 			last_frame_seen = ge_hot.stream_frame;
 			last_count = triangle_count;
 			last_key = h | 1;
@@ -20474,7 +20983,17 @@ static int overlay_answers_for(const void *vertices, int vertex_count, const uns
 	/* an existing copy only: building one here would change the copies'
 	table and arena while the ME may be reading them (copies are built at
 	the frame's end) */
+#if defined(PSP_DRAWBOX)
+	/* d1-rd-see: LEVEL's material, decoded in a main-side buffer */
+	struct level_stream copy;
+	struct level_stream *stream = drawbox_see_answer_stream(vertices, indices, triangle_count, &copy);
+
+	/* a list LEVEL can't give: the old copy's answers, as off */
+	if (!stream)
+		stream = level_stream_find(vertices);
+#else
 	struct level_stream *stream = level_stream_find(vertices);
+#endif
 	long t;
 
 	if (!stream)
@@ -20501,9 +21020,16 @@ static void bake_queue_layers(unsigned int stencil_key, unsigned int key, float 
 		long t, kept_count = 0;
 		int cut_count = 0;
 		struct cut_store pieces_store;
+#if defined(PSP_SEEDUMP)
+		unsigned int seelayer_skipped = 0;
+#endif
 
 		if (l->stencil_key != stencil_key || !l->wall || !l->wall->drawn_frame)
 			continue;
+#if defined(PSP_SEEDUMP)
+		if (SEEDUMP_WORD[0])
+			SEEDUMP_WORD[5] = SEEDUMP_WORD[5] + 1;
+#endif
 		level_frame(l->placed ? l->origin : world_origin);
 		cut_store_begin(&pieces_store, cut_corners, MAXIMUM_CUT_CORNERS, CUT_OTHER);
 		kept = (unsigned short *)list_take((int)(l->tri_count * 3 * sizeof(unsigned short) + 3) & ~3);
@@ -20515,7 +21041,14 @@ static void bake_queue_layers(unsigned int stencil_key, unsigned int key, float 
 			int bits[3], corner;
 
 			if (tri[3] >= l->wall->affected_count || l->wall->drawn_frame[tri[3]] != ge_hot.stream_frame)
+			{
+#if defined(PSP_SEEDUMP)
+				if (SEEDUMP_WORD[0])
+					SEEDUMP_WORD[6] = SEEDUMP_WORD[6] + 1;
+				seelayer_skipped++;
+#endif
 				continue;
+			}
 			for (corner = 0; corner < 3; corner++)
 			{
 				float point[3];
@@ -20545,6 +21078,10 @@ static void bake_queue_layers(unsigned int stencil_key, unsigned int key, float 
 				cut_count += clip_triangle(corners, bits[0] | bits[1] | bits[2], &pieces_store);
 			}
 		}
+#if defined(PSP_SEEDUMP)
+		seelayer_note(k, (int)(l->wall - bake.walls), key, (unsigned int)l->tri_count, seelayer_skipped,
+			(unsigned int)kept_count, (unsigned int)cut_count);
+#endif
 		if (kept_count && (draw = transparent_slot(key, u_scale, v_scale, u_offset, v_offset, blend, centroid)) != NULL)
 		{
 			level_matrix(&draw->matrix, l->placed ? l->origin : world_origin);
@@ -20552,6 +21089,10 @@ static void bake_queue_layers(unsigned int stencil_key, unsigned int key, float 
 			draw->indices = kept;
 			draw->index_count = (int)kept_count * 3;
 			draw->level = 3;
+#if defined(PSP_SEEDUMP)
+			if (SEEDUMP_WORD[0])
+				SEEDUMP_WORD[7] = SEEDUMP_WORD[7] + 1;
+#endif
 			bake_count.layer_draws++;
 			bake_count.layer_triangles += kept_count;
 		}
@@ -20744,6 +21285,961 @@ static int level_transparent_angle(const struct level_stream *stream, const unsi
 	return 1;
 }
 
+#if defined(PSP_SEEDUMP)
+/* d1-rd-see's dump (PSP_SEEDUMP=1, build only, emulator: the foreman's
+05:26 ask): every see-through level call of frames 301 and 601, as queued:
+its texture key, blend, vertices, counts, the copy it took (L LEVEL's, O the
+old copy, - none: dropped or wanted), the copy's origin and its lowest
+vertex in the world, and the draws it made (level, indices, depth nudge,
+compact). Written where the call is carried out (the ME's under gemeon),
+logged by the main CPU at the frame's end (seedump_print). Off and on builds
+give rows to set side by side.
+d1rdsee4-emu wrote no row on any side: the ME's writes stayed in its own
+cache and its read of ge_hot.stream_frame wasn't the main CPU's. So the main
+CPU arms the frame in a word (seedump_arm, as the frame begins), and the arm,
+the counts and the rows go through the uncached view on lines of their own */
+#define SEEDUMP_ROWS 48
+#define SEEDUMP_DRAWS 4
+static int seedump_said = 0;
+struct seedump_row
+{
+	unsigned int frame, key, lowest, highest;
+	const void *vertices;
+	int vertex_count, draws;
+	long triangles;
+	short blend;
+	char path;
+	float u_scale, v_scale, origin[3], first[5];
+	/* the first draw's model matrix translation as queued (origin less the
+	eye) and the eye it was made against: d1rdsee7's 06:23 read asks whether
+	a path-L row's matrix carries its own origin */
+	float matrix_w[3], eye[3];
+	unsigned char level[SEEDUMP_DRAWS], compact[SEEDUMP_DRAWS];
+	int index_count[SEEDUMP_DRAWS];
+	short depth[SEEDUMP_DRAWS];
+};
+/* whole lines, so no neighbour's cached write-back lands on a row */
+static union
+{
+	struct seedump_row rows[SEEDUMP_ROWS];
+	unsigned char lines[(sizeof(struct seedump_row) * SEEDUMP_ROWS + 63) & ~63u];
+} seedump_table __attribute__((aligned(64)));
+#define SEEDUMP_ROW(n) ((volatile unsigned int *)(0x40000000u | (unsigned int)&seedump_table.rows[n]))
+#define SEEDUMP_ROW_WORDS (sizeof(struct seedump_row) / 4)
+/* d1rdsee6-emu printed every pointer, long and float field 0 while the
+int and char ones held: the row went word by word as plain unsigned ints,
+which under -O2's strict aliasing may not alias a pointer, long or float,
+so the copy read memset's zeros ahead of those stores. The word view says
+it may alias anything, and both ends go through seedump_put/get, which the
+first print proves on a known row (seedump: check) */
+typedef unsigned int seedump_word __attribute__((may_alias));
+
+static void seedump_put(unsigned int n, const struct seedump_row *r)
+{
+	unsigned int w;
+
+	for (w = 0; w < SEEDUMP_ROW_WORDS; w++)
+		SEEDUMP_ROW(n)[w] = ((const seedump_word *)r)[w];
+}
+static void seedump_get(unsigned int n, struct seedump_row *r)
+{
+	unsigned int w;
+
+	for (w = 0; w < SEEDUMP_ROW_WORDS; w++)
+		((seedump_word *)r)[w] = SEEDUMP_ROW(n)[w];
+}
+
+/* the main CPU's, as frame f begins: arm the dump for it when it is 301 or 601 */
+static void seedump_arm(unsigned int f)
+{
+	/* 62: c20 shot 29's stream frame, the beams' blue blocks (d1rdsee7-emu);
+	61 too, as the shot shows the frame before the one being built */
+	SEEDUMP_WORD[0] = f == 61 || f == 62 || f == 301 || f == 601 ? f : 0;
+}
+static const struct level_stream *seedump_stream = NULL;
+static int seedump_from_level = 0;
+
+static void seedump_note(const void *vertices, int vertex_count, const unsigned short *indices, long triangle_count,
+	unsigned int key, float u_scale, float v_scale, short blend, int first_draw)
+{
+	struct seedump_row row, *r = &row;
+	unsigned int frame = SEEDUMP_WORD[0], n = SEEDUMP_WORD[1];
+	long i;
+	int k, axis;
+
+	if (frame == 0)
+		return;
+	if (n >= SEEDUMP_ROWS)
+	{
+		SEEDUMP_WORD[2] = SEEDUMP_WORD[2] + 1;
+		return;
+	}
+	memset(r, 0, sizeof(*r));
+	r->frame = frame;
+	r->key = key;
+	r->vertices = vertices;
+	r->vertex_count = vertex_count;
+	r->triangles = triangle_count;
+	r->blend = blend;
+	r->u_scale = u_scale;
+	r->v_scale = v_scale;
+	r->lowest = 0xFFFF;
+	for (i = 0; indices && i < triangle_count * 3; i++)
+	{
+		if (indices[i] < r->lowest) r->lowest = indices[i];
+		if (indices[i] > r->highest) r->highest = indices[i];
+	}
+	r->path = !seedump_stream ? '-' : seedump_from_level ? 'L' : 'O';
+	if (seedump_stream && r->lowest <= r->highest)
+	{
+		const struct ge_vertex *b = &seedump_stream->base[r->lowest];
+
+		for (axis = 0; axis < 3; axis++)
+		{
+			r->origin[axis] = seedump_stream->origin[axis];
+			r->first[2 + axis] = (&b->x)[axis] + seedump_stream->origin[axis];
+		}
+		r->first[0] = b->u;
+		r->first[1] = b->v;
+	}
+	r->draws = transparent_count - first_draw;
+	for (k = 0; k < r->draws && k < SEEDUMP_DRAWS; k++)
+	{
+		const struct transparent_draw *d = &transparent[first_draw + k];
+
+		if (k == 0)
+		{
+			r->matrix_w[0] = d->matrix.w.x;
+			r->matrix_w[1] = d->matrix.w.y;
+			r->matrix_w[2] = d->matrix.w.z;
+			r->eye[0] = ge_eye[0];
+			r->eye[1] = ge_eye[1];
+			r->eye[2] = ge_eye[2];
+		}
+		r->level[k] = d->level;
+		r->index_count[k] = d->index_count;
+		r->depth[k] = d->depth_units;
+#if defined(PSP_DRAWBOX)
+		r->compact[k] = d->drawbox_compact;
+#endif
+	}
+	seedump_put(n, r);
+	SEEDUMP_WORD[1] = n + 1;
+}
+
+/* the main CPU's, at the frame's end once the ME's work is done */
+static void seedump_print(void)
+{
+	unsigned int frame = SEEDUMP_WORD[0], count = SEEDUMP_WORD[1], over = SEEDUMP_WORD[2];
+	int n, k;
+
+	if (!seedump_said)
+	{
+		struct seedump_row known, back;
+
+		/* proof the switch reached this unit, whatever the frames do */
+		platform_log("seedump: on in psp_ge.c, frames 61, 62, 301 and 601, %d rows of %u bytes", SEEDUMP_ROWS,
+			(unsigned int)sizeof(struct seedump_row));
+		/* and the copy's proof: a known row through row 0 and back (no frame
+		is armed this early, so the ME writes none); expect verts 0x8804000
+		tris 12345 scale 1.500 origin -2.25 */
+		memset(&known, 0, sizeof(known));
+		known.vertices = (const void *)0x08804000u;
+		known.triangles = 12345;
+		known.u_scale = 1.5f;
+		known.origin[2] = -2.25f;
+		seedump_put(0, &known);
+		seedump_get(0, &back);
+		platform_log("seedump: check verts %p tris %ld scale %.3f origin %.2f", back.vertices, back.triangles,
+			back.u_scale, back.origin[2]);
+		memset(&back, 0, sizeof(back));
+		seedump_put(0, &back);
+		seedump_said = 1;
+	}
+	if (count > SEEDUMP_ROWS)
+		count = SEEDUMP_ROWS;
+	for (n = 0; n < (int)count; n++)
+	{
+		struct seedump_row row;
+		const struct seedump_row *r = &row;
+		char draws[96];
+		int at = 0;
+
+		seedump_get(n, &row);
+		draws[0] = 0;
+		for (k = 0; k < r->draws && k < SEEDUMP_DRAWS && at < (int)sizeof(draws) - 24; k++)
+			at += snprintf(draws + at, sizeof(draws) - at, " L%d i%d d%d c%d", r->level[k], r->index_count[k],
+				r->depth[k], r->compact[k]);
+		platform_log("seedump: frame %u #%d key %08x blend %d verts %p n %d tris %ld idx %u-%u scale %.3f %.3f "
+			"path %c origin %.2f %.2f %.2f low uv %.4f %.4f at %.3f %.3f %.3f mw %.2f %.2f %.2f eye %.2f %.2f %.2f; "
+			"%d draws:%s",
+			r->frame, n, r->key, r->blend, r->vertices, r->vertex_count, r->triangles, r->lowest, r->highest,
+			r->u_scale, r->v_scale, r->path, r->origin[0], r->origin[1], r->origin[2], r->first[0], r->first[1],
+			r->first[2], r->first[3], r->first[4], r->matrix_w[0], r->matrix_w[1], r->matrix_w[2], r->eye[0],
+			r->eye[1], r->eye[2], r->draws, draws);
+	}
+	/* every armed frame says its count, 0 too */
+	if (frame)
+		platform_log("seedump: frame %u: %u rows, %u calls past the table", frame, count, over);
+	SEEDUMP_WORD[1] = 0;
+	SEEDUMP_WORD[2] = 0;
+}
+
+/* d1rdsee8's 06:35 read: L and O queue the same rows, so is the fault in
+what the GE reads? At the flush, after each level-1 draw of an armed frame
+is put in the list (the ME's under gemeon): its state, its first three and
+last three index words and the vertices the first and last of them name,
+each read twice, through the cached view (what the writer's cache holds)
+and the uncached one (memory, what the GE takes). The print at the frame's
+end reads the same vertices from memory a third time (overwritten after the
+flush?). Path L's vertices are the see copy's room in the display list
+(drawbox_see_stream), O's the old copy */
+#define SEEFLUSH_ROWS 40
+struct seeflush_row
+{
+	unsigned int frame, key, slot, order, color;
+	const void *vertices;
+	const unsigned short *indices;
+	int index_count;
+	short depth, blend;
+	unsigned char compact, tint_model, sky, first_person;
+	unsigned short depth_mode, index_cached[6], index_memory[6], pad;
+	float u_scale, v_scale, u_offset, v_offset;
+	float cached[2][5], memory[2][5];
+};
+static union
+{
+	struct seeflush_row rows[SEEFLUSH_ROWS];
+	unsigned char lines[(sizeof(struct seeflush_row) * SEEFLUSH_ROWS + 63) & ~63u];
+} seeflush_table __attribute__((aligned(64)));
+#define SEEFLUSH_ROW(n) ((volatile unsigned int *)(0x40000000u | (unsigned int)&seeflush_table.rows[n]))
+#define SEEFLUSH_ROW_WORDS (sizeof(struct seeflush_row) / 4)
+
+static void seeflush_vertex(const void *vertices, unsigned int index, unsigned int view, float *out)
+{
+	const seedump_word *v = (const seedump_word *)((((unsigned int)vertices & ~0x40000000u) | view) +
+		index * sizeof(struct ge_vertex));
+	int k;
+
+	for (k = 0; k < 5; k++)
+		((seedump_word *)out)[k] = ((volatile const seedump_word *)v)[k];
+}
+
+static void seeflush_note(const struct transparent_draw *draw, int order)
+{
+	struct seeflush_row row, *r = &row;
+	unsigned int frame = SEEDUMP_WORD[0], n = SEEDUMP_WORD[3], w;
+	const volatile unsigned short *cached, *memory;
+	int k;
+
+	if (frame == 0)
+		return;
+	if (n >= SEEFLUSH_ROWS)
+	{
+		SEEDUMP_WORD[4] = SEEDUMP_WORD[4] + 1;
+		return;
+	}
+	memset(r, 0, sizeof(*r));
+	r->frame = frame;
+	r->key = draw->key;
+	r->slot = (unsigned int)(draw - transparent);
+	r->order = (unsigned int)order;
+	r->color = draw->color;
+	r->vertices = draw->vertices;
+	r->indices = draw->indices;
+	r->index_count = draw->index_count;
+	r->depth = draw->depth_units;
+	r->blend = draw->blend;
+#if defined(PSP_DRAWBOX)
+	r->compact = draw->drawbox_compact;
+#endif
+	r->tint_model = draw->tint_model;
+	r->sky = draw->sky;
+	r->first_person = draw->first_person;
+	r->depth_mode = draw->depth_mode;
+	r->u_scale = draw->u_scale;
+	r->v_scale = draw->v_scale;
+	r->u_offset = draw->u_offset;
+	r->v_offset = draw->v_offset;
+	if (draw->indices && draw->vertices && draw->index_count >= 6)
+	{
+		cached = (const volatile unsigned short *)((unsigned int)draw->indices & ~0x40000000u);
+		memory = (const volatile unsigned short *)((unsigned int)draw->indices | 0x40000000u);
+		for (k = 0; k < 3; k++)
+		{
+			r->index_cached[k] = cached[k];
+			r->index_cached[3 + k] = cached[draw->index_count - 3 + k];
+			r->index_memory[k] = memory[k];
+			r->index_memory[3 + k] = memory[draw->index_count - 3 + k];
+		}
+		/* the vertices the cached first and last index name, both views */
+		seeflush_vertex(draw->vertices, r->index_cached[0], 0, r->cached[0]);
+		seeflush_vertex(draw->vertices, r->index_cached[5], 0, r->cached[1]);
+		seeflush_vertex(draw->vertices, r->index_cached[0], 0x40000000u, r->memory[0]);
+		seeflush_vertex(draw->vertices, r->index_cached[5], 0x40000000u, r->memory[1]);
+	}
+	for (w = 0; w < SEEFLUSH_ROW_WORDS; w++)
+		SEEFLUSH_ROW(n)[w] = ((const seedump_word *)r)[w];
+	SEEDUMP_WORD[3] = n + 1;
+}
+
+/* seege (d1rdsee10's read, foreman 07:00: shot 29's blue blocks are a wrong
+colour drawn on L only, while the beams' draws themselves are the same): the
+GE state in force at each level-1 draw of frames 61 and 62, as the GE would
+take it. The frame's list is walked from its start (seege_start, kept at each
+frame's sceGuStart) up to the writer's word just past the draw, following
+BASE, JUMP, CALL and RET, and each command's last argument is kept: texture,
+CLUT, texture function, enables, blend, the tests, stencil, masks, the frame
+buffer, viewport, scissor, depth range, material colour, and a hash of the
+world, view and projection matrices. List words are read through the writer's
+own view (its cache sees its stores), a CALL's target outside the list from
+memory, as the GE does. Rows to an uncached table (the flush may be the ME's
+under gemeon), printed at the frame's end */
+static const unsigned char seege_cmds[] = {
+	/* texture, CLUT, function (16) */
+	0x1E, 0xA0, 0xA8, 0xB8, 0xC0, 0xC2, 0xC3, 0xC6, 0xC7, 0xC9, 0xCA, 0xB0, 0xB1, 0xC4, 0xC5, 0x12,
+	/* fragment: enables, tests, blend, masks, frame buffer (27) */
+	0x17, 0x1D, 0x1F, 0x20, 0x21, 0x22, 0x23, 0x24, 0x27, 0x28, 0xD3, 0xDB, 0xDC, 0xDD, 0xDE, 0xDF,
+	0xE0, 0xE1, 0xE6, 0xE7, 0xE8, 0xE9, 0x9B, 0x9C, 0x9D, 0x9E, 0xD2,
+	/* view: viewport, offset, scissor, depth range, tex scale, colour, matrices (22) */
+	0x42, 0x43, 0x44, 0x45, 0x46, 0x47, 0x4C, 0x4D, 0xD4, 0xD5, 0xD6, 0xD7, 0x48, 0x49, 0x4A, 0x4B,
+	0x53, 0x55, 0x58, 0x3B, 0x3D, 0x3F
+};
+#define SEEGE_REGS ((int)sizeof(seege_cmds))
+#define SEEGE_TEX 16
+#define SEEGE_FRAG 27
+#define SEEGE_ROWS 16
+#define SEEGE_ROW_WORDS (6 + SEEGE_REGS)
+/* [0] the frame list's start, [1] rows, [2] past the table */
+static unsigned int seege_words[16] __attribute__((aligned(64)));
+static unsigned int seege_table[SEEGE_ROWS][SEEGE_ROW_WORDS] __attribute__((aligned(64)));
+#define SEEGE_WORD ((volatile unsigned int *)(0x40000000u | (unsigned int)seege_words))
+#define SEEGE_ROW(n) ((volatile unsigned int *)(0x40000000u | (unsigned int)seege_table[n]))
+
+static void seege_frame_start(void)
+{
+	SEEGE_WORD[0] = (unsigned int)gu_list->start;
+}
+
+static int seege_slot(unsigned int cmd)
+{
+	int k;
+
+	for (k = 0; k < SEEGE_REGS; k++)
+		if (seege_cmds[k] == cmd)
+			return k;
+	return -1;
+}
+
+/* row: frame, order, key, end (1 reached the writer, 2 END/FINISH, 3 cap,
+4 stack, 5 RET with none, 6 an address outside RAM/VRAM), words walked, calls followed; then the registers,
+0xFFFFFFFF never set */
+static void seege_note(const struct transparent_draw *draw, int order)
+{
+	unsigned int frame = SEEDUMP_WORD[0], n = SEEGE_WORD[1], regs[SEEGE_REGS], stack[8];
+	unsigned int view = (unsigned int)gu_list->current & 0x40000000u;
+	unsigned int stop = (unsigned int)gu_list->current & 0x0FFFFFFFu, base = 0, at, end = 3, walked = 0, calls = 0;
+	unsigned int list_low = (unsigned int)display_list & 0x0FFFFFFFu, list_high = list_low + (unsigned int)display_list_size;
+	int depth = 0, k;
+	signed char slot[256];
+
+	if (frame != 61 && frame != 62)
+		return;
+	if (n >= SEEGE_ROWS)
+	{
+		SEEGE_WORD[2] = SEEGE_WORD[2] + 1;
+		return;
+	}
+	for (k = 0; k < 256; k++)
+		slot[k] = (signed char)seege_slot((unsigned int)k);
+	for (k = 0; k < SEEGE_REGS; k++)
+		regs[k] = 0xFFFFFFFFu;
+	at = SEEGE_WORD[0] & 0x0FFFFFFFu;
+	while (walked < 600000u)
+	{
+		unsigned int word, cmd, arg, target, read_view;
+
+		if (at == stop)
+		{
+			end = 1;
+			break;
+		}
+		if (!((at >= 0x08000000u && at < 0x0C000000u) || (at >= 0x04000000u && at < 0x04200000u)))
+		{
+			end = 6; /* never read outside RAM and VRAM (a walk gone astray, or no start kept) */
+			break;
+		}
+		read_view = depth == 0 || (at >= list_low && at < list_high) ? view : 0x40000000u;
+		word = *(volatile const unsigned int *)(at | read_view);
+		walked++;
+		at += 4;
+		cmd = word >> 24;
+		arg = word & 0xFFFFFFu;
+		target = ((base & 0x0F0000u) << 8) | (arg & 0xFFFFFCu);
+		if (cmd == 0x10)
+			base = arg;
+		else if (cmd == 0x08)
+			at = target;
+		else if (cmd == 0x0A)
+		{
+			if (depth == 8)
+			{
+				end = 4;
+				break;
+			}
+			stack[depth++] = at;
+			calls++;
+			at = target;
+		}
+		else if (cmd == 0x0B)
+		{
+			if (depth == 0)
+			{
+				end = 5;
+				break;
+			}
+			at = stack[--depth];
+		}
+		else if (cmd == 0x0C || cmd == 0x0F)
+		{
+			end = 2;
+			break;
+		}
+		else if (cmd == 0x3A || cmd == 0x3C || cmd == 0x3E)
+			regs[slot[cmd + 1]] = arg; /* a matrix's number starts its hash */
+		else if (cmd == 0x3B || cmd == 0x3D || cmd == 0x3F)
+			regs[slot[cmd]] = regs[slot[cmd]] * 31u + arg;
+		else if (slot[cmd] >= 0)
+			regs[slot[cmd]] = arg;
+	}
+	SEEGE_ROW(n)[0] = frame;
+	SEEGE_ROW(n)[1] = (unsigned int)order;
+	SEEGE_ROW(n)[2] = draw->key;
+	SEEGE_ROW(n)[3] = end;
+	SEEGE_ROW(n)[4] = walked;
+	SEEGE_ROW(n)[5] = calls;
+	for (k = 0; k < SEEGE_REGS; k++)
+		SEEGE_ROW(n)[6 + k] = regs[k];
+	SEEGE_WORD[1] = n + 1;
+}
+
+/* three lines a row: texture, fragment, view; each register as cmd:arg */
+static void seege_print(void)
+{
+	unsigned int count = SEEGE_WORD[1], n, row[SEEGE_ROW_WORDS];
+	int k, part;
+
+	for (n = 0; n < count && n < SEEGE_ROWS; n++)
+	{
+		for (k = 0; k < SEEGE_ROW_WORDS; k++)
+			row[k] = SEEGE_ROW(n)[k];
+		for (part = 0; part < 3; part++)
+		{
+			char text[400];
+			int from = part == 0 ? 0 : part == 1 ? SEEGE_TEX : SEEGE_TEX + SEEGE_FRAG;
+			int to = part == 0 ? SEEGE_TEX : part == 1 ? SEEGE_TEX + SEEGE_FRAG : SEEGE_REGS, used = 0;
+
+			for (k = from; k < to && used < (int)sizeof(text) - 12; k++)
+				used += snprintf(text + used, sizeof(text) - (size_t)used, " %02x:%x", seege_cmds[k], row[6 + k]);
+			text[used] = 0;
+			platform_log("seege: frame %u #%u order %u key %08x end %u walked %u calls %u %s%s", row[0], n, row[1],
+				row[2], row[3], row[4], row[5], part == 0 ? "tex" : part == 1 ? "frag" : "view", text);
+		}
+	}
+	if (count || SEEGE_WORD[2])
+		platform_log("seege: %u rows, %u past the table", count, SEEGE_WORD[2]);
+	SEEGE_WORD[1] = 0;
+	SEEGE_WORD[2] = 0;
+}
+
+/* (2): each bake wall's copy the ME wanted, built at a frame's end, up to
+frame 300: frames wanted, first and last, builds made and failed, the last
+built (a copy built twice was let go between); printed once at frame 300 */
+#define SEECOPY_ROWS 24
+static struct
+{
+	const void *vertices;
+	int wall;
+	unsigned int wants, first, last, built, failed, last_built;
+} seecopy_rows[SEECOPY_ROWS];
+static unsigned int seecopy_count, seecopy_over;
+
+static void seecopy_note(const void *vertices, int built)
+{
+	unsigned int f = ge_hot.stream_frame, k;
+	struct bake_wall *w;
+
+	if (f > 300 || !vertices)
+		return;
+	w = bake_wall_of((unsigned int)stream_key(vertices));
+	if (!w)
+		return;
+	for (k = 0; k < seecopy_count && seecopy_rows[k].vertices != vertices; k++)
+		;
+	if (k == seecopy_count)
+	{
+		if (k == SEECOPY_ROWS)
+		{
+			seecopy_over++;
+			return;
+		}
+		seecopy_rows[k].vertices = vertices;
+		seecopy_rows[k].wall = (int)(w - bake.walls);
+		seecopy_rows[k].first = f;
+		seecopy_count++;
+	}
+	seecopy_rows[k].wants++;
+	seecopy_rows[k].last = f;
+	if (built)
+	{
+		seecopy_rows[k].built++;
+		seecopy_rows[k].last_built = f;
+	}
+	else
+		seecopy_rows[k].failed++;
+}
+
+static void seecopy_print(void)
+{
+	unsigned int k;
+
+	if (ge_hot.stream_frame != 300)
+		return;
+	for (k = 0; k < seecopy_count; k++)
+		platform_log("seecopy: #%u wall %d at %08x wanted %u frames %u-%u, built %u (last at %u), failed %u", k,
+			seecopy_rows[k].wall, (unsigned int)seecopy_rows[k].vertices, seecopy_rows[k].wants, seecopy_rows[k].first,
+			seecopy_rows[k].last, seecopy_rows[k].built, seecopy_rows[k].last_built, seecopy_rows[k].failed);
+	platform_log("seecopy: %u bake walls wanted from the ME to frame 300, %u past the table", seecopy_count, seecopy_over);
+}
+
+/* seelet (d1rdsee11's read, foreman 07:12: L lets bake copies go and rebuilds
+them, wall 60 24x vs 1x): each let-go of a bake wall's copy to frame 300, with
+who let it go (the call site sets seelet_who: 1 copy_alloc's room for a new
+piece, 2 the carve's copies dropped, 3 a waiting copy's room, 4 the frame end's
+trim over budget), the bytes the asker needed (copy_alloc, waiting room), the
+copy's last drawn frame and the copies' bytes before; printed at frame 300,
+walls 60 and 2 first. Let-goes of other copies counted by who */
+#define SEELET_ROWS 512
+static struct
+{
+	unsigned int frame, who, need, last_frame, bytes, asker_key, asker_field;
+	int wall, asker_wall;
+} seelet_rows[SEELET_ROWS];
+static unsigned int seelet_count, seelet_over, seelet_other[5];
+
+/* (d1rdsee12's read, foreman 07:25: who on L allocs 4576/4816 B nearly every
+frame): copy_alloc's asker, from the field it fills: a level copy's source key,
+the field's offset in struct level_stream, and its bake wall (-1 none); key 0
+with the field's address when the field isn't a level copy's. Tallied over
+every let-go by alloc (bake copies or not), per asker and field */
+#define SEEASK_ROWS 48
+static struct
+{
+	unsigned int key, field, need, count, first, last, victims_bake;
+	int wall;
+} seeask_rows[SEEASK_ROWS];
+static unsigned int seeask_count, seeask_over;
+
+static void seeask_of(unsigned int *key, unsigned int *field, int *wall)
+{
+	unsigned int at = (unsigned int)seelet_owner, low = (unsigned int)level_streams;
+	struct bake_wall *w;
+
+	*key = 0;
+	*field = at;
+	*wall = -1;
+	if (at < low || at >= low + sizeof(level_streams))
+		return;
+	*key = (unsigned int)level_streams[(at - low) / sizeof(struct level_stream)].source;
+	*field = (at - low) % sizeof(struct level_stream);
+	w = bake_wall_of(*key);
+	*wall = w ? (int)(w - bake.walls) : -1;
+}
+
+static const char *seeask_field_name(unsigned int key, unsigned int field)
+{
+	if (!key)
+		return "other";
+	return field == offsetof(struct level_stream, base) ? "base" :
+		field == offsetof(struct level_stream, lightmap) ? "lightmap" :
+		field == offsetof(struct level_stream, normals) ? "normals" :
+		field == offsetof(struct level_stream, radiosity) ? "radiosity" :
+		field == offsetof(struct level_stream, compact_base) ? "compact_base" :
+		field == offsetof(struct level_stream, compact_lightmap) ? "compact_lightmap" : "?";
+}
+
+static void seeask_note(int victim_bake)
+{
+	unsigned int key, field, k, f = ge_hot.stream_frame;
+	int wall;
+
+	seeask_of(&key, &field, &wall);
+	for (k = 0; k < seeask_count && (seeask_rows[k].key != key || seeask_rows[k].field != field); k++)
+		;
+	if (k == seeask_count)
+	{
+		if (k == SEEASK_ROWS)
+		{
+			seeask_over++;
+			return;
+		}
+		seeask_rows[k].key = key;
+		seeask_rows[k].field = field;
+		seeask_rows[k].wall = wall;
+		seeask_rows[k].first = f;
+		seeask_count++;
+	}
+	seeask_rows[k].need = seelet_need;
+	seeask_rows[k].count++;
+	seeask_rows[k].last = f;
+	seeask_rows[k].victims_bake += victim_bake ? 1u : 0u;
+}
+
+static void seelet_note(const struct level_stream *stream)
+{
+	unsigned int f = ge_hot.stream_frame, who = seelet_who < 5 ? seelet_who : 0;
+	struct bake_wall *w;
+
+	if (f > 300)
+		return;
+	w = bake_wall_of((unsigned int)stream->source);
+	if (who == 1)
+		seeask_note(w != NULL);
+	if (!w)
+	{
+		seelet_other[who]++;
+		return;
+	}
+	if (seelet_count == SEELET_ROWS)
+	{
+		seelet_over++;
+		return;
+	}
+	seelet_rows[seelet_count].frame = f;
+	seelet_rows[seelet_count].who = who;
+	seelet_rows[seelet_count].need = who == 1 || who == 3 ? seelet_need : 0;
+	seelet_rows[seelet_count].last_frame = stream->last_frame;
+	seelet_rows[seelet_count].bytes = (unsigned int)stream_bytes;
+	seelet_rows[seelet_count].wall = (int)(w - bake.walls);
+	seelet_rows[seelet_count].asker_key = 0;
+	seelet_rows[seelet_count].asker_field = 0;
+	seelet_rows[seelet_count].asker_wall = -1;
+	if (who == 1)
+		seeask_of(&seelet_rows[seelet_count].asker_key, &seelet_rows[seelet_count].asker_field,
+			&seelet_rows[seelet_count].asker_wall);
+	seelet_count++;
+}
+
+static void seelet_print(void)
+{
+	static const char *const names[5] = { "?", "alloc", "carve", "room", "trim" };
+	unsigned int k, pass;
+
+	if (ge_hot.stream_frame != 300)
+		return;
+	for (pass = 0; pass < 3; pass++)
+		for (k = 0; k < seelet_count; k++)
+		{
+			int wall = seelet_rows[k].wall;
+
+			if (pass == 0 ? wall != 60 : pass == 1 ? wall != 2 : wall == 60 || wall == 2)
+				continue;
+			platform_log("seelet: wall %d frame %u by %s need %u last drawn %u bytes %u asker %08x %s wall %d", wall,
+				seelet_rows[k].frame, names[seelet_rows[k].who], seelet_rows[k].need, seelet_rows[k].last_frame,
+				seelet_rows[k].bytes, seelet_rows[k].asker_key,
+				seelet_rows[k].who == 1 ? seeask_field_name(seelet_rows[k].asker_key, seelet_rows[k].asker_field) : "-",
+				seelet_rows[k].asker_wall);
+		}
+	for (k = 0; k < seeask_count; k++)
+		platform_log("seeask: asker %08x %s (%x) wall %d let %u copies go (%u bake) frames %u-%u, last need %u",
+			seeask_rows[k].key, seeask_field_name(seeask_rows[k].key, seeask_rows[k].field), seeask_rows[k].field,
+			seeask_rows[k].wall, seeask_rows[k].count, seeask_rows[k].victims_bake,
+			seeask_rows[k].first, seeask_rows[k].last, seeask_rows[k].need);
+	platform_log("seeask: %u askers, %u past the table", seeask_count, seeask_over);
+#if defined(PSP_DRAWBOX)
+	platform_log("seeask: %lu let-go loops stopped at a copy due this frame", spared_due);
+#endif
+	for (k = 0; k < seesite_count; k++)
+	{
+		const unsigned int *b = seesite_rows[k].built, *h = seesite_rows[k].hits;
+
+		if (b[0] + b[1] + b[2] + b[3] + b[4] + b[5] < 3)
+			continue;
+		platform_log("seesite: %08x tex %08x n %d level %d frames %u-%u built body %u see %u pre %u me %u room %u ? %u"
+			" hits body %u see %u pre %u me %u room %u ? %u", seesite_rows[k].key, seesite_rows[k].texture,
+			seesite_rows[k].count, seesite_rows[k].level, seesite_rows[k].first, seesite_rows[k].last,
+			b[1], b[2], b[3], b[4], b[5], b[0], h[1], h[2], h[3], h[4], h[5], h[0]);
+	}
+	platform_log("seesite: %u sources built to frame 300, %u past the table", seesite_count, seesite_over);
+	platform_log("seelet: %u bake copies let go to frame 300, %u past the table; other copies: alloc %u carve %u room %u trim %u ? %u",
+		seelet_count, seelet_over, seelet_other[1], seelet_other[2], seelet_other[3], seelet_other[4], seelet_other[0]);
+}
+
+/* seedraw (same read: the beams' GE state is the same L vs O, so the blue is
+another draw's): every primitive of frame 61's list, by a walk from the
+frame's start (as seege's) to FINISH or the writer, with the state in force:
+order in the list, the see-through draw that listed it (order, key, level; '-'
+outside the see-through flush), primitive type, count, vertex/index address,
+vertex type, texture enable/address/width/format, CLUT address/mode, texture
+function and env colour, blend enable/function/fixes, alpha test, material
+colours, fog, depth test/function/mask, stencil. The flush marks each draw's
+list range (begin before its state, end after its primitive) in an uncached
+table (the flush may be the ME's) */
+#define SEEDRAW_MARKS 256
+static unsigned int seedraw_words[4] __attribute__((aligned(64)));
+static unsigned int seedraw_marks[SEEDRAW_MARKS][4] __attribute__((aligned(64)));
+#define SEEDRAW_WORD ((volatile unsigned int *)(0x40000000u | (unsigned int)seedraw_words))
+#define SEEDRAW_MARK(n) ((volatile unsigned int *)(0x40000000u | (unsigned int)seedraw_marks[n]))
+
+/* mark: [0] begin, [1] end (0 not yet), [2] order | level << 16 | sprites << 24, [3] key */
+static void seedraw_begin(const struct transparent_draw *draw, int order)
+{
+	unsigned int n = SEEDRAW_WORD[0];
+
+	if (SEEDUMP_WORD[0] != 61)
+		return;
+	if (n >= SEEDRAW_MARKS)
+	{
+		SEEDRAW_WORD[1] = SEEDRAW_WORD[1] + 1;
+		return;
+	}
+	SEEDRAW_MARK(n)[0] = (unsigned int)gu_list->current & 0x0FFFFFFFu;
+	SEEDRAW_MARK(n)[1] = 0;
+	SEEDRAW_MARK(n)[2] = ((unsigned int)order & 0xFFFFu) | ((unsigned int)draw->level & 0xFFu) << 16 |
+		(draw->sprites ? 1u : 0u) << 24;
+	SEEDRAW_MARK(n)[3] = draw->key;
+	SEEDRAW_WORD[0] = n + 1;
+}
+
+static void seedraw_end(void)
+{
+	unsigned int n = SEEDRAW_WORD[0];
+
+	if (SEEDUMP_WORD[0] != 61 || n == 0 || n > SEEDRAW_MARKS)
+		return;
+	SEEDRAW_MARK(n - 1)[1] = (unsigned int)gu_list->current & 0x0FFFFFFFu;
+}
+
+/* seelayer (same read: L lacks O's two L3 draws of key 0987f854 at 61): each
+bake layer bake_queue_layers takes at frame 61 (its stencil matched, its wall
+drawn some frame): layer, wall, key, triangles, those skipped as their wall
+triangle wasn't drawn this frame, kept, cut. An uncached table (the queue may
+be replayed on the ME), printed at the frame's end; seedraw_words [2] rows, [3]
+past the table */
+#define SEELAYER_ROWS 96 /* d1rdsee13: 78 layers at 61, 14 past 64 */
+static unsigned int seelayer_table[SEELAYER_ROWS][7] __attribute__((aligned(64)));
+#define SEELAYER_ROW(n) ((volatile unsigned int *)(0x40000000u | (unsigned int)seelayer_table[n]))
+
+static void seelayer_note(int layer, int wall, unsigned int key, unsigned int tris, unsigned int skipped,
+	unsigned int kept, unsigned int cut)
+{
+	unsigned int n = SEEDRAW_WORD[2];
+
+	if (SEEDUMP_WORD[0] != 61)
+		return;
+	if (n >= SEELAYER_ROWS)
+	{
+		SEEDRAW_WORD[3] = SEEDRAW_WORD[3] + 1;
+		return;
+	}
+	SEELAYER_ROW(n)[0] = (unsigned int)layer;
+	SEELAYER_ROW(n)[1] = (unsigned int)wall;
+	SEELAYER_ROW(n)[2] = key;
+	SEELAYER_ROW(n)[3] = tris;
+	SEELAYER_ROW(n)[4] = skipped;
+	SEELAYER_ROW(n)[5] = kept;
+	SEELAYER_ROW(n)[6] = cut;
+	SEEDRAW_WORD[2] = n + 1;
+}
+
+static void seelayer_print(void)
+{
+	unsigned int n, count = SEEDRAW_WORD[2];
+
+	if (SEEDUMP_WORD[0] != 61)
+		return;
+	for (n = 0; n < count && n < SEELAYER_ROWS; n++)
+		platform_log("seelayer: 61 layer %u wall %d key %08x tris %u skipped (wall not drawn) %u kept %u cut %u",
+			SEELAYER_ROW(n)[0], (int)SEELAYER_ROW(n)[1], SEELAYER_ROW(n)[2], SEELAYER_ROW(n)[3], SEELAYER_ROW(n)[4],
+			SEELAYER_ROW(n)[5], SEELAYER_ROW(n)[6]);
+	platform_log("seelayer: frame 61 %u layers, %u past the table", count, SEEDRAW_WORD[3]);
+	SEEDRAW_WORD[2] = 0;
+	SEEDRAW_WORD[3] = 0;
+}
+
+/* the main CPU's, at frame 61's end (the list is finished) */
+static void seedraw_print(void)
+{
+	unsigned int frame = SEEDUMP_WORD[0], marks = SEEDRAW_WORD[0], st[256], stack[8], prims[SEEDRAW_MARKS];
+	unsigned int view = (unsigned int)gu_list->current & 0x40000000u, start = SEEGE_WORD[0] & 0x0FFFFFFFu;
+	unsigned int stop = (unsigned int)gu_list->current & 0x0FFFFFFFu, base = 0, at = start, end = 3, walked = 0, count = 0;
+	unsigned int list_low = (unsigned int)display_list & 0x0FFFFFFFu, list_high = list_low + (unsigned int)display_list_size;
+	unsigned int next = 0;
+	int depth = 0, owner = -1, k;
+
+	if (frame != 61)
+		return;
+	if (marks > SEEDRAW_MARKS)
+		marks = SEEDRAW_MARKS;
+	for (k = 0; k < 256; k++)
+		st[k] = 0xFFFFFFFFu;
+	for (k = 0; k < SEEDRAW_MARKS; k++)
+		prims[k] = 0;
+	while (walked < 600000u)
+	{
+		unsigned int word, cmd, arg, target, read_view;
+
+		if (at == stop)
+		{
+			end = 1;
+			break;
+		}
+		if (!((at >= 0x08000000u && at < 0x0C000000u) || (at >= 0x04000000u && at < 0x04200000u)))
+		{
+			end = 6;
+			break;
+		}
+		if (depth == 0)
+		{
+			/* the see-through draw whose range this word is in */
+			if (owner >= 0 && at == SEEDRAW_MARK(owner)[1])
+				owner = -1;
+			while (next < marks && at == SEEDRAW_MARK(next)[0])
+			{
+				owner = SEEDRAW_MARK(next)[1] != at ? (int)next : -1;
+				next++;
+			}
+		}
+		read_view = depth == 0 || (at >= list_low && at < list_high) ? view : 0x40000000u;
+		word = *(volatile const unsigned int *)(at | read_view);
+		walked++;
+		at += 4;
+		cmd = word >> 24;
+		arg = word & 0xFFFFFFu;
+		target = ((base & 0x0F0000u) << 8) | (arg & 0xFFFFFCu);
+		if (cmd == 0x10)
+			base = arg;
+		else if (cmd == 0x01 || cmd == 0x02)
+			st[cmd] = ((base & 0x0F0000u) << 8) | arg;
+		else if (cmd == 0x08)
+			at = target;
+		else if (cmd == 0x0A)
+		{
+			if (depth == 8)
+			{
+				end = 4;
+				break;
+			}
+			stack[depth++] = at;
+			at = target;
+		}
+		else if (cmd == 0x0B)
+		{
+			if (depth == 0)
+			{
+				end = 5;
+				break;
+			}
+			at = stack[--depth];
+		}
+		else if (cmd == 0x0C || cmd == 0x0F)
+		{
+			end = 2;
+			break;
+		}
+		else if (cmd == 0x04)
+		{
+			char who[40];
+
+			if (owner >= 0)
+			{
+				unsigned int tag = SEEDRAW_MARK(owner)[2];
+
+				snprintf(who, sizeof(who), "%u/%08x/L%u%s", tag & 0xFFFFu, SEEDRAW_MARK(owner)[3], (tag >> 16) & 0xFFu,
+					tag >> 24 ? "s" : "");
+				prims[owner]++;
+			}
+			else
+				snprintf(who, sizeof(who), "-");
+			if (count < 6000u)
+				platform_log("seedraw: 61 #%u at %x d %s p%u n%u v%x i%x vt%x tme%x tb%x tw%x ps%x cb%x cm%x tf%x te%x "
+					"abe%x bl%x fx%x/%x ate%x at%x c%x/%x/%x fog%x zt%x/%x zm%x ste%x st%x so%x", count,
+					(at - 4 - start) & 0x0FFFFFFFu, who, (arg >> 16) & 7u, arg & 0xFFFFu, st[0x01], st[0x02], st[0x12],
+					st[0x1E], st[0xA0] == 0xFFFFFFFFu ? 0xFFFFFFFFu : st[0xA0] | (st[0xA8] & 0x0F0000u) << 8,
+					st[0xA8] & 0xFFFFu, st[0xC3], st[0xB0] == 0xFFFFFFFFu ? 0xFFFFFFFFu : st[0xB0] | (st[0xB1] & 0x0F0000u) << 8,
+					st[0xC5], st[0xC9], st[0xCA], st[0x21], st[0xDF], st[0xE0], st[0xE1], st[0x22], st[0xDB], st[0x55],
+					st[0x56], st[0x58], st[0x1F], st[0x23], st[0xDE], st[0xE7], st[0x24], st[0xDC], st[0xDD]);
+			count++;
+		}
+		else
+			st[cmd] = arg;
+	}
+	for (k = 0; k < (int)marks; k++)
+		platform_log("seedraw: mark order %u key %08x L%u%s at %x-%x prims %u", SEEDRAW_MARK(k)[2] & 0xFFFFu,
+			SEEDRAW_MARK(k)[3], (SEEDRAW_MARK(k)[2] >> 16) & 0xFFu, SEEDRAW_MARK(k)[2] >> 24 ? " sprites" : "",
+			(SEEDRAW_MARK(k)[0] - start) & 0x0FFFFFFFu, (SEEDRAW_MARK(k)[1] - start) & 0x0FFFFFFFu, prims[k]);
+	platform_log("seedraw: frame 61 end %u walked %u prims %u (%u printed), marks %u, %u past the table", end, walked, count,
+		count < 6000u ? count : 6000u, SEEDRAW_WORD[0], SEEDRAW_WORD[1]);
+	SEEDRAW_WORD[0] = 0;
+	SEEDRAW_WORD[1] = 0;
+}
+
+/* the main CPU's, at the frame's end with seedump_print (before it clears
+the frame's counts) */
+static void seeflush_print(void)
+{
+	unsigned int frame = SEEDUMP_WORD[0], count = SEEDUMP_WORD[3], over = SEEDUMP_WORD[4], n, w;
+
+	if (count > SEEFLUSH_ROWS)
+		count = SEEFLUSH_ROWS;
+	for (n = 0; n < count; n++)
+	{
+		struct seeflush_row row;
+		const struct seeflush_row *r = &row;
+		float end[2][5];
+		int e;
+
+		for (w = 0; w < SEEFLUSH_ROW_WORDS; w++)
+			((seedump_word *)&row)[w] = SEEFLUSH_ROW(n)[w];
+		memset(end, 0, sizeof(end));
+		if (r->indices && r->vertices && r->index_count >= 6)
+		{
+			seeflush_vertex(r->vertices, r->index_cached[0], 0x40000000u, end[0]);
+			seeflush_vertex(r->vertices, r->index_cached[5], 0x40000000u, end[1]);
+		}
+		platform_log("seeflush: frame %u #%u order %u slot %u key %08x blend %d verts %p idx@ %p i%d d%d c%d tint %d "
+			"color %08x mode %04x sky %d fp %d scale %.4f %.4f offset %.4f %.4f",
+			r->frame, n, r->order, r->slot, r->key, r->blend, r->vertices, r->indices, r->index_count, r->depth,
+			r->compact, r->tint_model, r->color, r->depth_mode, r->sky, r->first_person, r->u_scale, r->v_scale,
+			r->u_offset, r->v_offset);
+		platform_log("seeflush: frame %u #%u idx cached %u %u %u .. %u %u %u memory %u %u %u .. %u %u %u", r->frame, n,
+			r->index_cached[0], r->index_cached[1], r->index_cached[2], r->index_cached[3], r->index_cached[4],
+			r->index_cached[5], r->index_memory[0], r->index_memory[1], r->index_memory[2], r->index_memory[3],
+			r->index_memory[4], r->index_memory[5]);
+		/* per vertex (first, last): uv and xyz in the cache, in memory at the
+		flush, in memory at the frame's end */
+		for (e = 0; e < 2; e++)
+		/* %g, so a garbage word stays a few characters (the log cuts at 512) */
+			platform_log("seeflush: frame %u #%u v%c %u cached %.6g %.6g %.6g %.6g %.6g memory %.6g %.6g %.6g %.6g %.6g "
+				"end %.6g %.6g %.6g %.6g %.6g", r->frame, n, e ? 'L' : 'F', r->index_cached[e ? 5 : 0],
+				r->cached[e][0], r->cached[e][1], r->cached[e][2], r->cached[e][3], r->cached[e][4],
+				r->memory[e][0], r->memory[e][1], r->memory[e][2], r->memory[e][3], r->memory[e][4],
+				end[e][0], end[e][1], end[e][2], end[e][3], end[e][4]);
+	}
+	if (frame)
+		platform_log("seeflush: frame %u: %u level-1 draws, %u past the table; bake layers asked %u, queued %u, "
+			"triangles unmarked %u, wall pieces marked %u", frame, count, over, SEEDUMP_WORD[5], SEEDUMP_WORD[7],
+			SEEDUMP_WORD[6], SEEDUMP_WORD[8]);
+	if (frame)
+		platform_log("seemarks: frame %u: level draws %u, stopped first %u; bake wall draws without a copy %u "
+			"(waiting for room %u, wanted from the ME %u, %u triangles); copies without their bake %u", frame,
+			SEEDUMP_WORD[9], SEEDUMP_WORD[10], SEEDUMP_WORD[11], SEEDUMP_WORD[12], SEEDUMP_WORD[13], SEEDUMP_WORD[14],
+			SEEDUMP_WORD[15]);
+	for (w = 3; w <= 15; w++)
+		SEEDUMP_WORD[w] = 0;
+}
+#endif
+
 static void psp_ge_queue_level_transparent_body(const void *vertices, int vertex_count, const unsigned short *indices,
 	long triangle_count, unsigned int key, float u_scale, float v_scale, float u_offset, float v_offset, short blend,
 	const float *centroid)
@@ -20759,6 +22255,9 @@ static void psp_ge_queue_level_transparent_body(const void *vertices, int vertex
 	struct cut_store pieces_store;
 
 	int exact = (seethrough_next_depth & SEETHROUGH_EXACT_DEPTH) != 0;
+#if defined(PSP_DRAWBOX)
+	int from_level;
+#endif
 
 	if (!frame_open || triangle_count <= 0 || !vertices || !indices || vertex_count <= 0 || list_full())
 		return;
@@ -20769,7 +22268,31 @@ static void psp_ge_queue_level_transparent_body(const void *vertices, int vertex
 	if (baked)
 		bake_queue_layers(baked->key, key, u_scale, v_scale, u_offset, v_offset, blend, centroid);
 	stream_asked_texture = key;
+#if defined(PSP_DRAWBOX)
+	/* d1-rd-see: LEVEL's material, its lowest..highest vertices decoded
+	into the frame's list (drawbox_see_stream), origin the held origin. A
+	list LEVEL can't give (not its material, not pooled: wider than the
+	lattice reaches, b30's sea; no list room) takes the old copy as off
+	does, never dropped (d1rdsee3-emu: step 2 drew no sea) */
+	stream = drawbox_see_stream(vertices, indices, triangle_count);
+	from_level = stream != NULL;
+#if defined(PSP_SEEDUMP)
+	seesite = 2;
+#endif
+	if (!stream)
+		stream = level_stream_get(vertices, NULL, vertex_count);
+#if defined(PSP_SEEDUMP)
+	seedump_from_level = from_level;
+#endif
+#else
+#if defined(PSP_SEEDUMP)
+	seesite = 2;
+#endif
 	stream = level_stream_get(vertices, NULL, vertex_count);
+#endif
+#if defined(PSP_SEEDUMP)
+	seedump_stream = stream;
+#endif
 	if (!stream)
 		return;
 	level_frame(stream->origin);
@@ -20887,6 +22410,10 @@ static void psp_ge_queue_level_transparent_body(const void *vertices, int vertex
 			draw->indices = kept;
 			draw->index_count = (int)kept_count * 3;
 			draw->level = 1;
+#if defined(PSP_DRAWBOX)
+			if (from_level)
+				drawbox_see_draw(draw, stream);
+#endif
 			draw->depth_units = (short)most;
 			level_transparent_draws++;
 		}
@@ -20918,6 +22445,10 @@ static void psp_ge_queue_level_transparent_body(const void *vertices, int vertex
 			draw->indices = gathered;
 			draw->index_count = (int)count * 3;
 			draw->level = 1;
+#if defined(PSP_DRAWBOX)
+			if (from_level)
+				drawbox_see_draw(draw, stream);
+#endif
 			draw->depth_units = bucket ? (short)bucket_units[bucket] : (short)-bucket_units[bucket];
 			level_transparent_draws++;
 		}
@@ -20959,14 +22490,31 @@ void psp_ge_queue_level_transparent(const void *vertices, int vertex_count, cons
 	const float *centroid)
 {
 	GE_PRETOUCH(key, TXPT_LEVEL_SEETHROUGH);
+#if defined(PSP_DRAWBOX)
+	/* d1-rd-see (d1rdsee14-emu, foreman 07:48): LEVEL's material is drawn
+	from LEVEL (drawbox_see_stream), so a copy pretouched here is never found:
+	on c20 11 such sources were built 16-73 times each to frame 300 with no
+	hit, filling the copies' room until copy_alloc let walls 57 and 66 go
+	before their draw at 61. The rare fallback (no list room) takes the old
+	copy unpretouched */
+	if (!drawbox_level_find(vertices))
+#endif
 	level_pretouch(vertices, NULL, vertex_count, key);
 	GE_DEFER(defer_queue_level_transparent(vertices, vertex_count, indices, triangle_count, key, u_scale, v_scale,
 		u_offset, v_offset, blend, centroid)); /* build 112: gedefer */
 	GE_BENCH_SKIP();
 	ge_kind(KIND_LEVEL_SEETHROUGH); /* build 103 */
 	unsigned int start = ge_clock();
+#if defined(PSP_SEEDUMP)
+	int seedump_first = transparent_count;
+
+	seedump_stream = NULL;
+#endif
 
 	psp_ge_queue_level_transparent_body(vertices, vertex_count, indices, triangle_count, key, u_scale, v_scale, u_offset, v_offset, blend, centroid);
+#if defined(PSP_SEEDUMP)
+	seedump_note(vertices, vertex_count, indices, triangle_count, key, u_scale, v_scale, blend, seedump_first);
+#endif
 	seethrough_next_tint = 0xFFFFFFFF; /* build 116: this call's tint is used */
 	seethrough_next_shader = 0;
 	seethrough_next_doubled = 0;
@@ -21061,6 +22609,21 @@ static void transparent_flush_body(void)
 		use_projection(0);
 		first_person_flushes++;
 	}
+#if defined(PSP_SEEDUMP)
+	{
+		static int mdumpg_on = -1;
+
+		if (mdumpg_on < 0)
+			mdumpg_on = psp_keep("mdump");
+		if (mdumpg_on && psp_screenshot_requested)
+		{
+			mdumpg_frame();
+			platform_log("mdumpg: frame %d entry %d (me %d replay %d) reached %d me %d sky %d fp %d logged %d see %d mework %d",
+				mdumpg.frame, mdumpg.entry, mdumpg.entry_me, mdumpg.entry_replay, mdumpg.reached, mdumpg.me,
+				mdumpg.sky, mdumpg.fp, mdumpg.logged, transparent_count, PSP_ME_WORK() != 0);
+		}
+	}
+#endif
 	/* far to near (the sky's parts count as farthest) */
 	for (index = 0; index < transparent_count; index++)
 	{
@@ -21086,6 +22649,9 @@ static void transparent_flush_body(void)
 		/* build 89: a slot whose filling never finished (see transparent_slot) */
 		if (!draw->vertices && !draw->cut_vertices)
 			continue;
+#if defined(PSP_SEEDUMP)
+		seedraw_begin(draw, index);
+#endif
 		/* build 63: "tdump": each see-through draw of the frame a screenshot
 		is asked for, with the state it goes out under */
 		if (tdump < 0)
@@ -21318,6 +22884,14 @@ static void transparent_flush_body(void)
 			sceGumDrawArray(draw->strip ? GU_TRIANGLE_STRIP : GU_TRIANGLES,
 				GU_TEXTURE_32BITF | GU_COLOR_8888 | GU_VERTEX_32BITF | GU_TRANSFORM_3D, draw->index_count, NULL,
 				draw->vertices);
+#if defined(PSP_DRAWBOX)
+		/* PSP_DRAWBOX_SEEFLOAT (d1-rd-see's bisect, build only): never the
+		pool, every draw in floats as at step 2; the function stays referenced */
+		else if (!DRAWBOX_SEEFLOAT && draw->level == 1 && draw->drawbox_compact && drawbox_see_flush_compact(draw))
+		{
+			/* d1-rd-see: drawn from LEVEL's pool */
+		}
+#endif
 		else if (draw->level == 1 || draw->level == 3)
 			sceGumDrawArray(GU_TRIANGLES, GU_TEXTURE_32BITF | GU_VERTEX_32BITF | GU_INDEX_16BIT | GU_TRANSFORM_3D,
 				draw->index_count, draw->indices, draw->vertices);
@@ -21338,6 +22912,14 @@ static void transparent_flush_body(void)
 				sceGumDrawArray(GU_TRIANGLES, GU_TEXTURE_32BITF | middle | GU_VERTEX_32BITF | GU_TRANSFORM_3D,
 					draw->cut_count, NULL, draw->cut_vertices);
 		}
+#if defined(PSP_SEEDUMP)
+		seedraw_end();
+		if (draw->level == 1 && !draw->sprites)
+		{
+			seeflush_note(draw, index);
+			seege_note(draw, index);
+		}
+#endif
 		if (draw->color != 0xFFFFFFFF && !draw->sprites && !draw->colored)
 			sceGuColor(0xFFFFFFFF);
 		if (draw->one_sided)
@@ -22418,6 +24000,10 @@ static void shadow_corner(const float *p, float *u, float *v, unsigned int *colo
 	*color = 0xFF000000 | (b << 16) | (g << 8) | r;
 }
 
+#if defined(PSP_DRAWBOX)
+static void drawboxcmp_find(const void *vertices, const struct level_stream *stream);
+#endif
+
 static struct level_stream *level_stream_find(const void *vertices)
 {
 	const void *key = stream_key(vertices);
@@ -22425,9 +24011,13 @@ static struct level_stream *level_stream_find(const void *vertices)
 
 	while (level_streams[slot].source && level_streams[slot].source != key && tries++ < LEVEL_STREAMS)
 		slot = (slot + 1) % LEVEL_STREAMS;
+#if defined(PSP_DRAWBOX)
+	drawboxcmp_find(vertices, level_streams[slot].source == key && level_streams[slot].base ? &level_streams[slot] : NULL);
+#endif
 	return level_streams[slot].source == key && level_streams[slot].base ? &level_streams[slot] : NULL;
 }
 
+#if !defined(PSP_DRAWBOX)
 /* build 68: a material's copies by their key (object lighting: a material's
 compressed vertex data address, which is the key when the data is in the
 pack). The copies hold what it asks: base and lightmap texture coordinates */
@@ -22483,6 +24073,262 @@ int psp_ge_level_vertex_lighting(unsigned int key, int vertex_index, unsigned in
 	*radiosity = stream->radiosity ? stream->radiosity[vertex_index] : 0;
 	return 1;
 }
+#else
+/* d1-access-a: under PSP_DRAWBOX both lookups answer from LEVEL
+(drawbox_level.c's drawbox_level_get_*), with no drain: a call where the old
+copy is missing (the off build's 0 above) gets LEVEL's value (lead 2026-12-07
+22:3x). "drawboxcmp": every call also reads the old copy, undrained, and one
+line a 300-frame window per accessor counts the calls, the mismatches where
+the copy is there (LEVEL's answer 0 or any word apart, bit for bit) and the
+calls with no copy */
+static int drawboxcmp_on = -1;
+static unsigned int drawboxcmp_window = 0;
+static unsigned long drawboxcmp_calls[2], drawboxcmp_mismatches[2], drawboxcmp_nocopy[2];
+
+static const struct level_stream *drawboxcmp_copy(unsigned int key, int vertex_index)
+{
+	unsigned int slot = (key >> 5) % LEVEL_STREAMS, tries = 0;
+	const struct level_stream *stream;
+
+	while (level_streams[slot].source && (unsigned int)level_streams[slot].source != key && tries++ < LEVEL_STREAMS)
+		slot = (slot + 1) % LEVEL_STREAMS;
+	stream = &level_streams[slot];
+	if ((unsigned int)stream->source != key || !stream->base || vertex_index < 0 || vertex_index >= stream->count)
+		return NULL;
+	return stream;
+}
+
+static void drawboxcmp_count(int accessor, int had_copy, int apart)
+{
+	static const char *const names[2] = {"texcoords", "lighting"};
+	int k;
+
+	drawboxcmp_calls[accessor]++;
+	if (!had_copy)
+		drawboxcmp_nocopy[accessor]++;
+	else if (apart)
+		drawboxcmp_mismatches[accessor]++;
+	if (ge_hot.stream_frame - drawboxcmp_window < 300)
+		return;
+	for (k = 0; k < 2; k++)
+		platform_log("drawboxcmp: %s frames %u-%u: %lu calls, %lu mismatches where the copy is, %lu no copy", names[k],
+			drawboxcmp_window, ge_hot.stream_frame, drawboxcmp_calls[k], drawboxcmp_mismatches[k], drawboxcmp_nocopy[k]);
+	memset(drawboxcmp_calls, 0, sizeof(drawboxcmp_calls));
+	memset(drawboxcmp_mismatches, 0, sizeof(drawboxcmp_mismatches));
+	memset(drawboxcmp_nocopy, 0, sizeof(drawboxcmp_nocopy));
+	drawboxcmp_window = ge_hot.stream_frame;
+}
+
+/* d1-lookup: "drawboxcmp" at each level_stream_find that has the old copy:
+LEVEL's lookup by the reader's pointer (drawbox_level_find), and once a window
+a stream (lookup_seen, by its slot) the decode of each of the copy's own
+vertices (original_count; the stencil bake's added ones are checked at the
+copy's build, drawboxcmp_normals) against the copy, its positions put back in the world (+ stream->origin;
+LEVEL's held origin is 0 until d1-origin). The uv error is also counted in
+lattice steps (uv_scale / 32768, uv_scale ~ the stream's largest |u| or |v|):
+the check's uv_scale / 2 is 16384 steps. One line a 300-frame window */
+static unsigned int lookup_seen[LEVEL_STREAMS], lookup_window = 0;
+static unsigned long lookup_finds, lookup_missing, lookup_vertices, lookup_undecoded;
+static float lookup_position_worst, lookup_uv_worst, lookup_uv_steps_worst;
+
+static void drawboxcmp_find(const void *vertices, const struct level_stream *stream)
+{
+	const struct drawbox_material *material;
+	unsigned int slot;
+
+	if (drawboxcmp_on < 0)
+		drawboxcmp_on = psp_keep("drawboxcmp") != 0;
+	if (!drawboxcmp_on)
+		return;
+	drawboxcmp_normals(NULL, NULL);
+	if (!stream)
+		return;
+	lookup_finds++;
+	material = drawbox_level_find(vertices);
+	if (!material)
+		lookup_missing++;
+	slot = (unsigned int)(stream - level_streams);
+	if (material && lookup_seen[slot] != lookup_window + 1)
+	{
+		float umax = 1e-6f, vmax = 1e-6f, out[5], held[3];
+		int i, axis;
+
+		/* d1-cmporigin: the decode is from LEVEL's held origin, which moves
+		with the eye since d1-origin (ed147901): put it back to compare in the world */
+		drawbox_level_origin(held);
+		lookup_seen[slot] = lookup_window + 1;
+		for (i = 0; i < stream->original_count; i++)
+		{
+			if (fabsf(stream->base[i].u) > umax) umax = fabsf(stream->base[i].u);
+			if (fabsf(stream->base[i].v) > vmax) vmax = fabsf(stream->base[i].v);
+		}
+		for (i = 0; i < stream->original_count; i++)
+		{
+			const float *p = &stream->base[i].x;
+			float du, dv;
+
+			lookup_vertices++;
+			if (!drawbox_level_decode(material, i, out))
+			{
+				lookup_undecoded++;
+				continue;
+			}
+			for (axis = 0; axis < 3; axis++)
+			{
+				float d = fabsf(out[2 + axis] + held[axis] - (p[axis] + stream->origin[axis]));
+
+				if (d > lookup_position_worst)
+					lookup_position_worst = d;
+			}
+			du = fabsf(out[0] - stream->base[i].u);
+			dv = fabsf(out[1] - stream->base[i].v);
+			if (du > lookup_uv_worst) lookup_uv_worst = du;
+			if (dv > lookup_uv_worst) lookup_uv_worst = dv;
+			if (du * 32768.0f / umax > lookup_uv_steps_worst) lookup_uv_steps_worst = du * 32768.0f / umax;
+			if (dv * 32768.0f / vmax > lookup_uv_steps_worst) lookup_uv_steps_worst = dv * 32768.0f / vmax;
+		}
+	}
+	if (ge_hot.stream_frame - lookup_window < 300)
+		return;
+	platform_log("drawboxcmp: lookup frames %u-%u: %lu finds, %lu not found; %lu vertices decoded against the copy, "
+		"%lu not pooled; worst position error %.6f, worst uv error %.6f (%.3f steps of uv_scale/32768)",
+		lookup_window, ge_hot.stream_frame, lookup_finds, lookup_missing, lookup_vertices, lookup_undecoded,
+		lookup_position_worst, lookup_uv_worst, lookup_uv_steps_worst);
+	lookup_finds = lookup_missing = lookup_vertices = lookup_undecoded = 0;
+	lookup_position_worst = lookup_uv_worst = lookup_uv_steps_worst = 0.0f;
+	lookup_window = ge_hot.stream_frame;
+}
+
+/* d1-normals: "drawboxcmp" at each copy's build (level_stream_get): every one
+of the copy's own vertices' normal word (original_count; the stencil bake's
+added ones below) against LEVEL's (drawbox_level_normal), bit for
+bit. Totals since boot, one line when they've grown, at most one a 300-frame
+window (drawboxcmp_find calls it with no stream each find, so a burst of
+builds at load is logged once the window passes): a one-map run's last line
+is the map's (vertices, mismatches, and the vertices of copies whose material
+LEVEL hasn't found or pooled) */
+static unsigned int normals_window = 0;
+static unsigned long normals_vertices, normals_mismatches, normals_unpooled, normals_logged;
+/* d1-bakepool: the same build's stencil bake vertices (original_count to
+count), each decoded from LEVEL against the copy: position (+ stream->origin,
+LEVEL's held origin 0), uv, normal word bit for bit. Copies and vertices
+counted once a copy's build; a copy built again counts again */
+static unsigned long bake_cmp_copies, bake_cmp_vertices, bake_cmp_unpooled, bake_cmp_normal_mismatches;
+static float bake_cmp_position_worst, bake_cmp_uv_worst;
+
+static void drawboxcmp_normals(const void *key, const struct level_stream *stream)
+{
+	const struct drawbox_material *material;
+	float held[3];
+	int i;
+
+	if (drawboxcmp_on < 0)
+		drawboxcmp_on = psp_keep("drawboxcmp") != 0;
+	if (!drawboxcmp_on)
+		return;
+	/* d1-cmporigin: the decode's positions are from the held origin (above) */
+	drawbox_level_origin(held);
+	material = stream && stream->normals ? drawbox_level_find(key) : NULL;
+	for (i = 0; stream && stream->normals && i < stream->original_count; i++)
+	{
+		float out[5];
+
+		if (!material || !drawbox_level_decode(material, i, out))
+		{
+			normals_unpooled++;
+			continue;
+		}
+		normals_vertices++;
+		if (drawbox_level_normal(material, i) != stream->normals[i])
+			normals_mismatches++;
+	}
+	if (stream && stream->normals && stream->count > stream->original_count)
+		bake_cmp_copies++;
+	for (i = stream && stream->normals ? stream->original_count : 0; stream && stream->normals && i < stream->count; i++)
+	{
+		const float *p = &stream->base[i].x;
+		float out[5], du, dv;
+		int axis;
+
+		if (!material || !drawbox_level_decode(material, i, out))
+		{
+			bake_cmp_unpooled++;
+			continue;
+		}
+		bake_cmp_vertices++;
+		for (axis = 0; axis < 3; axis++)
+		{
+			float d = fabsf(out[2 + axis] + held[axis] - (p[axis] + stream->origin[axis]));
+
+			if (d > bake_cmp_position_worst)
+				bake_cmp_position_worst = d;
+		}
+		du = fabsf(out[0] - stream->base[i].u);
+		dv = fabsf(out[1] - stream->base[i].v);
+		if (du > bake_cmp_uv_worst) bake_cmp_uv_worst = du;
+		if (dv > bake_cmp_uv_worst) bake_cmp_uv_worst = dv;
+		if (drawbox_level_normal(material, i) != stream->normals[i])
+			bake_cmp_normal_mismatches++;
+	}
+	if (normals_vertices + normals_unpooled + bake_cmp_vertices + bake_cmp_unpooled == normals_logged ||
+		(normals_logged && ge_hot.stream_frame - normals_window < 300))
+		return;
+	platform_log("drawboxcmp: normals by frame %u: %lu vertices, %lu mismatches, %lu not pooled", ge_hot.stream_frame,
+		normals_vertices, normals_mismatches, normals_unpooled);
+	platform_log("drawboxcmp: bake by frame %u: %lu copies with bake vertices, %lu bake vertices decoded, %lu not pooled; "
+		"worst position error %.6f, worst uv error %.6f, %lu normal mismatches", ge_hot.stream_frame, bake_cmp_copies,
+		bake_cmp_vertices, bake_cmp_unpooled, bake_cmp_position_worst, bake_cmp_uv_worst, bake_cmp_normal_mismatches);
+	normals_logged = normals_vertices + normals_unpooled + bake_cmp_vertices + bake_cmp_unpooled;
+	normals_window = ge_hot.stream_frame;
+}
+
+int psp_ge_level_vertex_texcoords(unsigned int key, int vertex_index, float *uv, float *lightmap_uv)
+{
+	int answer = drawbox_level_get_texcoords(key, vertex_index, uv, lightmap_uv);
+
+	if (drawboxcmp_on < 0)
+		drawboxcmp_on = psp_keep("drawboxcmp") != 0;
+	if (drawboxcmp_on)
+	{
+		const struct level_stream *stream = drawboxcmp_copy(key, vertex_index);
+		int apart = 0;
+
+		if (stream)
+		{
+			float copy[4];
+
+			copy[0] = stream->base[vertex_index].u;
+			copy[1] = stream->base[vertex_index].v;
+			copy[2] = stream->lightmap ? stream->lightmap[vertex_index].u : 0.0f;
+			copy[3] = stream->lightmap ? stream->lightmap[vertex_index].v : 0.0f;
+			apart = !answer || memcmp(&copy[0], uv, 8) != 0 || memcmp(&copy[2], lightmap_uv, 8) != 0;
+		}
+		drawboxcmp_count(0, stream != NULL, apart);
+	}
+	return answer;
+}
+
+int psp_ge_level_vertex_lighting(unsigned int key, int vertex_index, unsigned int *normal, unsigned int *radiosity)
+{
+	int answer = drawbox_level_get_vertex_lighting(key, vertex_index, normal, radiosity);
+
+	if (drawboxcmp_on < 0)
+		drawboxcmp_on = psp_keep("drawboxcmp") != 0;
+	if (drawboxcmp_on)
+	{
+		const struct level_stream *stream = drawboxcmp_copy(key, vertex_index);
+		int apart = 0;
+
+		if (stream && !stream->normals)
+			stream = NULL;
+		if (stream)
+			apart = !answer || stream->normals[vertex_index] != *normal ||
+				(stream->radiosity ? stream->radiosity[vertex_index] : 0u) != *radiosity;
+		drawboxcmp_count(1, stream != NULL, apart);
+	}
+	return answer;
+}
+#endif
 
 /* build 68: with a geometry pack open, the copies over their budget: the
 least recently drawn go, never one drawn this frame. Open addressing can't
@@ -22490,6 +24336,9 @@ drop a slot without breaking the chains through it, so a dropped slot keeps
 its key with no copies, and the next draw of it rebuilds in place */
 static void level_stream_let_go(struct level_stream *stream)
 {
+#if defined(PSP_SEEDUMP)
+	seelet_note(stream);
+#endif
 	stream_bytes -= stream_size(stream);
 	stream_free(stream->base);
 	stream_free(stream->lightmap);
@@ -22529,6 +24378,14 @@ static int level_stream_let_go_oldest(void)
 	}
 	if (oldest < 0)
 		return 0;
+#if defined(PSP_DRAWBOX)
+	/* the oldest drawn last frame: so is every other candidate */
+	if (let_go_spare_due && level_streams[oldest].last_frame + 1 == ge_hot.stream_frame)
+	{
+		spared_due++;
+		return 0;
+	}
+#endif
 	psp_ge_show3_reuse(SHOW3_LEVEL, level_streams[oldest].last_frame);
 	level_stream_let_go(&level_streams[oldest]);
 	return 1;
@@ -22540,6 +24397,9 @@ static void level_streams_trim(void)
 	unsigned long budget = (ARENA_ROOM->bytes ? ARENA_ROOM->bytes - (ARENA_BYTES - LEVEL_STREAM_BUDGET) : LEVEL_STREAM_BUDGET) +
 		(room_open(CARVE_ROOM) ? CARVE_ROOM->bytes : 0);
 
+#if defined(PSP_SEEDUMP)
+	seelet_who = 4;
+#endif
 	while (stream_bytes > budget && level_stream_let_go_oldest())
 		;
 }
@@ -22658,6 +24518,168 @@ static void shadow_memo_verify(const struct shadow_memo *m, const struct ge_vert
 	shadow_memo_checks++;
 }
 
+#if defined(PSP_DRAWBOX)
+/* d1-rd-shadow: the receiving wall from LEVEL, no copy. Its material by
+the vertices (drawbox_level_find); the stencil bake's swap on LEVEL's terms
+(the wall's added vertices pooled after the material's own, same index as
+the copy's: bake_substitute reads only the wall); then the swapped
+triangles' vertices lowest..highest decoded (drawbox_level_decode, through
+d1-rd-see's drawbox_see_fill) into the display list, base[i] vertex i and
+origin LEVEL's held one, so the memo, the corners and mode 0's float output
+read material + index as they read a copy. "drawboxcmp": the decoded
+vertices against the old copy's (positions in the world). One line a
+report window, printed by the main CPU's report with drawbox see's lines:
+the draw runs on the ME under mexec, where ge_log keeps only the format
+(c20-on in d1rdshadow2-emu 48132656895) */
+static unsigned long drawbox_shadow_calls, drawbox_shadow_found, drawbox_shadow_missed, drawbox_shadow_past,
+	drawbox_shadow_no_room, drawbox_shadow_baked, drawbox_shadow_compact, drawbox_shadow_unheld,
+	drawbox_shadow_corners, drawbox_shadow_nocopy;
+static float drawbox_shadow_position_worst, drawbox_shadow_uv_worst;
+static unsigned int drawbox_shadow_window;
+
+static void drawbox_shadow_line(void)
+{
+	if (!drawbox_shadow_calls)
+		return;
+	platform_log("drawbox shadow: frames %u-%u: %lu calls, %lu found on LEVEL, %lu not found, %lu past the pool, "
+		"%lu no room, %lu baked; mode 1 %lu compact, %lu unheld; cmp %lu vertices, %lu no copy, worst position %.6f uv %.6f",
+		drawbox_shadow_window, ge_hot.stream_frame, drawbox_shadow_calls, drawbox_shadow_found, drawbox_shadow_missed,
+		drawbox_shadow_past, drawbox_shadow_no_room, drawbox_shadow_baked, drawbox_shadow_compact, drawbox_shadow_unheld,
+		drawbox_shadow_corners, drawbox_shadow_nocopy, (double)drawbox_shadow_position_worst,
+		(double)drawbox_shadow_uv_worst);
+	drawbox_shadow_calls = drawbox_shadow_found = drawbox_shadow_missed = drawbox_shadow_past = 0;
+	drawbox_shadow_no_room = drawbox_shadow_baked = drawbox_shadow_compact = drawbox_shadow_unheld = 0;
+	drawbox_shadow_corners = drawbox_shadow_nocopy = 0;
+	drawbox_shadow_position_worst = drawbox_shadow_uv_worst = 0.0f;
+	drawbox_shadow_window = ge_hot.stream_frame;
+}
+
+static void drawbox_shadow_compare(const void *vertices, const struct level_stream *copy, unsigned int lowest,
+	unsigned int highest)
+{
+	const struct level_stream *old = level_stream_find(vertices);
+	unsigned int i;
+	int axis;
+
+	if (!old)
+	{
+		drawbox_shadow_nocopy++;
+		return;
+	}
+	for (i = lowest; i <= highest && (int)i < old->count; i++)
+	{
+		const struct ge_vertex *a = &copy->base[i], *b = &old->base[i];
+		float du = fabsf(a->u - b->u), dv = fabsf(a->v - b->v);
+
+		for (axis = 0; axis < 3; axis++)
+		{
+			float d = fabsf((&a->x)[axis] + copy->origin[axis] - ((&b->x)[axis] + old->origin[axis]));
+
+			if (d > drawbox_shadow_position_worst)
+				drawbox_shadow_position_worst = d;
+		}
+		if (du > drawbox_shadow_uv_worst) drawbox_shadow_uv_worst = du;
+		if (dv > drawbox_shadow_uv_worst) drawbox_shadow_uv_worst = dv;
+		drawbox_shadow_corners++;
+	}
+}
+
+static struct level_stream *drawbox_shadow_stream(const void *vertices, const unsigned short **indices,
+	long *triangle_count, int *vertex_count)
+{
+	struct drawbox_material const *material = drawbox_level_find(vertices);
+	struct level_stream swap, *copy;
+	struct ge_vertex *room;
+	const void *pool;
+	const unsigned int *matrix_words;
+	float uv_scale[2];
+	unsigned int lowest, highest;
+	int pooled;
+
+	drawbox_shadow_calls++;
+	if (!material)
+	{
+		drawbox_shadow_missed++;
+		return NULL;
+	}
+	drawbox_shadow_found++;
+	pooled = drawbox_level_draw_words(material, &pool, uv_scale, &matrix_words);
+	memset(&swap, 0, sizeof(swap));
+	swap.bake = bake_wall_of((unsigned int)stream_key(vertices));
+	if (swap.bake && swap.bake->original + swap.bake->added == (unsigned int)pooled)
+	{
+		const unsigned short *swapped = bake_substitute(&swap, *indices, triangle_count, 0);
+
+		if (swapped != *indices)
+		{
+			*indices = swapped;
+			*vertex_count = pooled;
+			drawbox_shadow_baked++;
+		}
+	}
+	drawbox_see_range(*indices, *triangle_count, &lowest, &highest);
+	if (highest < lowest)
+		return NULL;
+	copy = (struct level_stream *)list_take((int)(sizeof(struct level_stream) + 15) & ~15);
+	room = copy ? (struct ge_vertex *)list_take((int)((highest - lowest + 1) * sizeof(struct ge_vertex))) : NULL;
+	if (!room)
+	{
+		drawbox_shadow_no_room++;
+		return NULL;
+	}
+	copy = drawbox_see_fill(material, lowest, highest, room, copy, &drawbox_shadow_past);
+	if (drawboxcmp_on < 0)
+		drawboxcmp_on = psp_keep("drawboxcmp") != 0;
+	if (copy && drawboxcmp_on)
+		drawbox_shadow_compare(vertices, copy, lowest, highest);
+	return copy;
+}
+
+/* mode 1 from LEVEL's pool (GE_COMPACT_VTYPE: 16-bit texture, position and
+index), its material's matrix words CALLed as d1-rd-see's flush does. Under
+GU_POSITION the texture matrix takes the pool's s/32768, so it is
+pre-multiplied by the lattice's: p = s/32768 * COMPACT_STEP * 32768 +
+compact_origin - held origin. Only while the held origin is ge_eye (the
+words place from the one, the view from the other); else 0 and the floats */
+static int drawbox_shadow_compact_matrix(const struct level_stream *stream, ScePspFMatrix4 *m, const void **pool,
+	const unsigned int **matrix_words)
+{
+	float lattice[3], held[3], uv_scale[2], *f = (float *)m;
+	int i, c;
+
+	drawbox_level_origin(held);
+	if (held[0] != ge_eye[0] || held[1] != ge_eye[1] || held[2] != ge_eye[2])
+	{
+		drawbox_shadow_unheld++;
+		return 0;
+	}
+	if (drawbox_level_draw_words((struct drawbox_material const *)stream->source, pool, uv_scale, matrix_words) <= 0 ||
+		!drawbox_level_compact_origin((struct drawbox_material const *)stream->source, lattice))
+		return 0;
+	for (c = 0; c < 4; c++)
+		for (i = 0; i < 3; i++)
+		{
+			f[12 + c] += f[4 * i + c] * (lattice[i] - held[i]);
+			f[4 * i + c] *= COMPACT_STEP * 32768.0f;
+		}
+	drawbox_shadow_compact++;
+	return 1;
+}
+
+/* the draw: what gum holds dirty sent first (the texture matrix), BASE and
+CALL as the bone sub-lists are called, then the copy's model marked dirty
+again, as the GE's model is now the material's */
+static void drawbox_shadow_compact_draw(const void *pool, const unsigned int *matrix_words, int count,
+	const unsigned short *indices, const float *origin)
+{
+	sceGumUpdateMatrix();
+	sceGuSendCommandi(0x10, ((unsigned int)matrix_words >> 8) & 0xF0000);
+	sceGuSendCommandi(0x0A, (unsigned int)matrix_words & 0xFFFFFF);
+	gu_draw(GU_TRIANGLES, GU_TEXTURE_16BIT | GU_VERTEX_16BIT | GU_INDEX_16BIT | GU_TRANSFORM_3D, count, indices, pool);
+	level_model(origin);
+}
+#endif
+
 static void psp_ge_shadow_draw_body(const void *vertices, int vertex_count, const unsigned short *indices, long triangle_count)
 {
 	struct shadow_memo memo[SHADOW_MEMO];
@@ -22673,7 +24695,11 @@ static void psp_ge_shadow_draw_body(const void *vertices, int vertex_count, cons
 	if (!shadow.open || !frame_open || triangle_count <= 0 || !vertices || !indices || list_full())
 		return;
 	/* the level's own copy, made when the level was drawn this frame */
+#if defined(PSP_DRAWBOX)
+	stream = drawbox_shadow_stream(vertices, &indices, &triangle_count, &vertex_count);
+#else
 	stream = level_stream_find(vertices);
+#endif
 	if (!stream)
 		return;
 	/* the shadow's frame from the copy's origin, as its positions are
@@ -22884,6 +24910,11 @@ static void psp_ge_shadow_draw_body(const void *vertices, int vertex_count, cons
 			ScePspFMatrix4 m;
 			float k = 0.5f * shadow.inverse_radius;
 			long t, n = 0;
+#if defined(PSP_DRAWBOX)
+			const void *pool = NULL;
+			const unsigned int *matrix_words = NULL;
+			int compact;
+#endif
 
 			for (t = 0; t < triangle_count && n < kept_count; t++)
 			{
@@ -22908,11 +24939,19 @@ static void psp_ge_shadow_draw_body(const void *vertices, int vertex_count, cons
 			m.w.y = 0.5f - k * (shadow.left[0] * shadow.position[0] + shadow.left[1] * shadow.position[1] + shadow.left[2] * shadow.position[2]);
 			m.w.z = 1.0f;
 			m.w.w = 1.0f;
+#if defined(PSP_DRAWBOX)
+			compact = drawbox_shadow_compact_matrix(stream, &m, &pool, &matrix_words);
+#endif
 			sceGumMatrixMode(GU_TEXTURE);
 			sceGumLoadMatrix(&m);
 			sceGumMatrixMode(GU_MODEL);
 			sceGuTexMapMode(GU_TEXTURE_MATRIX, GU_POSITION, 0);
 			sceGuColor(0xFF000000 | shadow.darkness);
+#if defined(PSP_DRAWBOX)
+			if (compact)
+				drawbox_shadow_compact_draw(pool, matrix_words, (int)n * 3, copy, stream->origin);
+			else
+#endif
 			sceGumDrawArray(GU_TRIANGLES, GU_TEXTURE_32BITF | GU_VERTEX_32BITF | GU_INDEX_16BIT | GU_TRANSFORM_3D,
 				(int)n * 3, copy, stream->base);
 			sceGuTexMapMode(GU_TEXTURE_COORDS, 0, 0);
@@ -24011,6 +26050,167 @@ static void light_split_carry_root(float p[3][3], float uv[3][2], const unsigned
 	light_split_carry(c, normal, 0, out, kept_count, cut_count);
 }
 
+#if defined(PSP_DRAWBOX)
+/* d1-rd-light: the lit surface from LEVEL, no copy, as d1-rd-shadow's wall.
+Its material by the vertices (drawbox_level_find); the stencil bake's swap on
+LEVEL's terms (the wall's original + added equal to the material's pooled
+count; bake_substitute reads only the wall); then the swapped triangles'
+vertices lowest..highest decoded (drawbox_see_fill) and their normal words
+(drawbox_level_normal) into the display list, base[i] and normals[i] vertex i,
+origin LEVEL's held one. So the cone test, the split, the reach memo, the
+corners and mode 2's pieces read material + index as they read a copy.
+"drawboxcmp": each decoded vertex and normal word against the old copy's
+(positions in the world). One line a report window, printed by the main
+CPU's report, as the draw may be the ME's */
+static unsigned long drawbox_light_calls, drawbox_light_found, drawbox_light_missed, drawbox_light_past,
+	drawbox_light_no_room, drawbox_light_baked, drawbox_light_compact, drawbox_light_unheld,
+	drawbox_light_corners, drawbox_light_nocopy, drawbox_light_normal_mismatches;
+static float drawbox_light_position_worst, drawbox_light_uv_worst;
+static unsigned int drawbox_light_window;
+
+static void drawbox_light_line(void)
+{
+	if (!drawbox_light_calls)
+		return;
+	platform_log("drawbox light: frames %u-%u: %lu calls, %lu found on LEVEL, %lu not found, %lu past the pool, "
+		"%lu no room, %lu baked; mode 1 %lu compact, %lu unheld; cmp %lu vertices, %lu no copy, worst position %.6f "
+		"uv %.6f, %lu normal mismatches",
+		drawbox_light_window, ge_hot.stream_frame, drawbox_light_calls, drawbox_light_found, drawbox_light_missed,
+		drawbox_light_past, drawbox_light_no_room, drawbox_light_baked, drawbox_light_compact, drawbox_light_unheld,
+		drawbox_light_corners, drawbox_light_nocopy, (double)drawbox_light_position_worst,
+		(double)drawbox_light_uv_worst, drawbox_light_normal_mismatches);
+	drawbox_light_calls = drawbox_light_found = drawbox_light_missed = drawbox_light_past = 0;
+	drawbox_light_no_room = drawbox_light_baked = drawbox_light_compact = drawbox_light_unheld = 0;
+	drawbox_light_corners = drawbox_light_nocopy = drawbox_light_normal_mismatches = 0;
+	drawbox_light_position_worst = drawbox_light_uv_worst = 0.0f;
+	drawbox_light_window = ge_hot.stream_frame;
+}
+
+static void drawbox_light_compare(const void *vertices, const struct level_stream *copy, unsigned int lowest,
+	unsigned int highest)
+{
+	const struct level_stream *old = level_stream_find(vertices);
+	unsigned int i;
+	int axis;
+
+	if (!old)
+	{
+		drawbox_light_nocopy++;
+		return;
+	}
+	for (i = lowest; i <= highest && (int)i < old->count; i++)
+	{
+		const struct ge_vertex *a = &copy->base[i], *b = &old->base[i];
+		float du = fabsf(a->u - b->u), dv = fabsf(a->v - b->v);
+
+		for (axis = 0; axis < 3; axis++)
+		{
+			float d = fabsf((&a->x)[axis] + copy->origin[axis] - ((&b->x)[axis] + old->origin[axis]));
+
+			if (d > drawbox_light_position_worst)
+				drawbox_light_position_worst = d;
+		}
+		if (du > drawbox_light_uv_worst) drawbox_light_uv_worst = du;
+		if (dv > drawbox_light_uv_worst) drawbox_light_uv_worst = dv;
+		if (old->normals && copy->normals[i] != old->normals[i])
+			drawbox_light_normal_mismatches++;
+		drawbox_light_corners++;
+	}
+}
+
+static struct level_stream *drawbox_light_stream(const void *vertices, const unsigned short **indices,
+	long *triangle_count, int *vertex_count)
+{
+	struct drawbox_material const *material = drawbox_level_find(vertices);
+	struct level_stream swap, *copy;
+	struct ge_vertex *room;
+	unsigned int *normals, lowest, highest, i;
+	const void *pool;
+	const unsigned int *matrix_words;
+	float uv_scale[2];
+	int pooled;
+
+	drawbox_light_calls++;
+	if (!material)
+	{
+		drawbox_light_missed++;
+		return NULL;
+	}
+	drawbox_light_found++;
+	pooled = drawbox_level_draw_words(material, &pool, uv_scale, &matrix_words);
+	memset(&swap, 0, sizeof(swap));
+	swap.bake = bake_wall_of((unsigned int)stream_key(vertices));
+	if (swap.bake && swap.bake->original + swap.bake->added == (unsigned int)pooled)
+	{
+		const unsigned short *swapped = bake_substitute(&swap, *indices, triangle_count, 0);
+
+		if (swapped != *indices)
+		{
+			*indices = swapped;
+			*vertex_count = pooled;
+			drawbox_light_baked++;
+		}
+	}
+	drawbox_see_range(*indices, *triangle_count, &lowest, &highest);
+	if (highest < lowest)
+		return NULL;
+	copy = (struct level_stream *)list_take((int)(sizeof(struct level_stream) + 15) & ~15);
+	room = copy ? (struct ge_vertex *)list_take((int)((highest - lowest + 1) * sizeof(struct ge_vertex))) : NULL;
+	normals = room ? (unsigned int *)list_take((int)((highest - lowest + 1) * sizeof(unsigned int))) : NULL;
+	if (!normals)
+	{
+		drawbox_light_no_room++;
+		return NULL;
+	}
+	copy = drawbox_see_fill(material, lowest, highest, room, copy, &drawbox_light_past);
+	if (!copy)
+		return NULL;
+	for (i = lowest; i <= highest; i++)
+		normals[i - lowest] = drawbox_level_normal(material, (int)i);
+	copy->normals = normals - lowest;
+	if (drawboxcmp_on < 0)
+		drawboxcmp_on = psp_keep("drawboxcmp") != 0;
+	if (drawboxcmp_on)
+		drawbox_light_compare(vertices, copy, lowest, highest);
+	return copy;
+}
+
+/* mode 1 from LEVEL's pool, as drawbox_shadow_compact_matrix: only while the
+held origin is ge_eye. A projected cone's texture matrix takes the position
+(GU_POSITION), the pool's s/32768, so a copy of it is pre-multiplied by the
+lattice's (p = s/32768 * COMPACT_STEP * 32768 + compact_origin - held
+origin); the float pieces after keep the original. uv_scale for the base
+texture's coordinates, applied with sceGuTexScale as compact_begin does */
+static int drawbox_light_compact_matrix(const struct level_stream *stream, const ScePspFMatrix4 *cone,
+	ScePspFMatrix4 *m, const void **pool, const unsigned int **matrix_words, float uv_scale[2])
+{
+	float lattice[3], held[3], *f = (float *)m;
+	int i, c;
+
+	drawbox_level_origin(held);
+	if (held[0] != ge_eye[0] || held[1] != ge_eye[1] || held[2] != ge_eye[2])
+	{
+		drawbox_light_unheld++;
+		return 0;
+	}
+	if (drawbox_level_draw_words((struct drawbox_material const *)stream->source, pool, uv_scale, matrix_words) <= 0 ||
+		!drawbox_level_compact_origin((struct drawbox_material const *)stream->source, lattice))
+		return 0;
+	if (cone)
+	{
+		*m = *cone;
+		for (c = 0; c < 4; c++)
+			for (i = 0; i < 3; i++)
+			{
+				f[12 + c] += f[4 * i + c] * (lattice[i] - held[i]);
+				f[4 * i + c] *= COMPACT_STEP * 32768.0f;
+			}
+	}
+	drawbox_light_compact++;
+	return 1;
+}
+#endif
+
 static void psp_ge_light_draw_body(const void *vertices, int vertex_count, const unsigned short *indices, long triangle_count,
 	unsigned int base_key)
 {
@@ -24036,7 +26236,11 @@ static void psp_ge_light_draw_body(const void *vertices, int vertex_count, const
 		return;
 	}
 	cut_store_begin(&light_pieces, cut_corners, MAXIMUM_CUT_CORNERS, CUT_OTHER);
+#if defined(PSP_DRAWBOX)
+	stream = drawbox_light_stream(vertices, &indices, &triangle_count, &vertex_count);
+#else
 	stream = level_stream_find(vertices);
+#endif
 	if (!stream)
 		return;
 	/* the light from the copy's origin, as its positions are
@@ -24487,8 +26691,32 @@ static void psp_ge_light_draw_body(const void *vertices, int vertex_count, const
 		sceGuColor(light.gel ? light_color_gel(gel_sum[0] / (float)(whole_count * 3),
 			gel_sum[1] / (float)(whole_count * 3), gel_sum[2] / (float)(whole_count * 3)) :
 			light_color(reach_sum / (float)(whole_count * 3)));
+#if defined(PSP_DRAWBOX)
+		{
+			ScePspFMatrix4 compact_cone;
+			const void *pool = NULL;
+			const unsigned int *matrix_words = NULL;
+			float uv_scale[2];
+
+			if (drawbox_light_compact_matrix(stream, cone_tex ? &cone_projection : NULL, &compact_cone, &pool,
+				&matrix_words, uv_scale))
+			{
+				if (cone_tex)
+					sceGuSetMatrix(GU_TEXTURE, &compact_cone);
+				sceGuTexScale(uv_scale[0], uv_scale[1]);
+				drawbox_shadow_compact_draw(pool, matrix_words, (int)whole_count * 3, whole, stream->origin);
+				sceGuTexScale(1.0f, 1.0f);
+				if (cone_tex)
+					sceGuSetMatrix(GU_TEXTURE, &cone_projection);
+			}
+			else
+				sceGumDrawArray(GU_TRIANGLES, GU_TEXTURE_32BITF | GU_VERTEX_32BITF | GU_INDEX_16BIT | GU_TRANSFORM_3D,
+					(int)whole_count * 3, whole, stream->base);
+		}
+#else
 		sceGumDrawArray(GU_TRIANGLES, GU_TEXTURE_32BITF | GU_VERTEX_32BITF | GU_INDEX_16BIT | GU_TRANSFORM_3D,
 			(int)whole_count * 3, whole, stream->base);
+#endif
 		sceGuColor(0xFFFFFFFF);
 		light_index_triangles += whole_count;
 	}
@@ -26723,6 +28951,10 @@ static void screenshot(void)
 		sceIoDclose(folder);
 	}
 	snprintf(path, sizeof(path), PSP_DATA_ROOT "/shots/shot%03d_t%d.bmp", number, (int)seconds);
+#if defined(PSP_SEEDUMP)
+	/* which stream frame a shot shows, to set it beside the dump's 301 and 601 */
+	platform_log("seedump: shot%03d stream_frame %u frames %lu", number, (unsigned int)ge_hot.stream_frame, frames);
+#endif
 	{
 		const char *psp_preset_label(void);
 		const char *preset = psp_preset_label();
@@ -27198,14 +29430,39 @@ static void frame_end_show(void)
 			for (k = 0; k < streams_wanted_count; k++)
 			{
 				stream_asked_texture = streams_wanted[k].texture;
+#if defined(PSP_SEEDUMP)
+				seesite = 4;
+				seecopy_note(streams_wanted[k].vertices,
+					level_stream_get(streams_wanted[k].vertices, streams_wanted[k].lightmap_vertices, streams_wanted[k].count) != NULL);
+#else
 				level_stream_get(streams_wanted[k].vertices, streams_wanted[k].lightmap_vertices, streams_wanted[k].count);
+#endif
 			}
 			streams_wanted_count = 0;
 			/* the see-through level triangles it wanted asked */
 			for (k = 0; k < walls_wanted_count; k++)
+#if defined(PSP_DRAWBOX)
+			{
+				/* d1-rd-see: the ME's frame-scratch copy, read uncached */
+				struct level_stream copy;
+
+				overlay_on_a_wall(drawbox_see_uncached(walls_wanted[k].stream, &copy), walls_wanted[k].indices,
+					walls_wanted[k].triangle_count, walls_wanted[k].triangle);
+			}
+#else
 				overlay_on_a_wall(walls_wanted[k].stream, walls_wanted[k].indices, walls_wanted[k].triangle_count,
 					walls_wanted[k].triangle);
+#endif
 			walls_wanted_count = 0;
+#if defined(PSP_SEEDUMP)
+			seedump_print();
+			seeflush_print();
+			seelayer_print();
+			seedraw_print(); /* before seege_print: it reads seege's frame start */
+			seege_print();
+			seecopy_print();
+			seelet_print();
+#endif
 			/* and the model buffers it wanted converted */
 			for (k = 0; k < converts_wanted_count; k++)
 			{
@@ -27225,6 +29482,9 @@ static void frame_end_show(void)
 		if (stream_room > 0)
 			stream_room_frame_end(); /* after the move: a copy built now takes level_origin */
 		ge_hot.stream_frame++;
+#if defined(PSP_SEEDUMP)
+		seedump_arm(ge_hot.stream_frame); /* before the frame's calls are recorded, so before the ME replays them */
+#endif
 		frame_end_us[2] += sceKernelGetSystemTimeLow() - mark;
 		win_after_us += sceKernelGetSystemTimeLow() - mark;
 	}
@@ -27606,6 +29866,22 @@ static void frame_end_show(void)
 				if (walls_wanted_total || walls_wanted_dropped)
 					platform_log("GE: gemesim: %lu see-through level triangles wanted asked by the Media Engine's work and asked at the frame's end, %lu more than the list held",
 						walls_wanted_total, walls_wanted_dropped);
+#if defined(PSP_DRAWBOX)
+				/* d1-rd-see: see-through level lists LEVEL didn't hold (the check wants 0 missed) */
+				if (drawbox_see_missed || drawbox_see_past || drawbox_see_no_room || drawbox_see_answer_wide ||
+					drawbox_see_answer_past)
+					platform_log("drawbox see: %lu see-through lists not LEVEL's material, %lu past its pool, %lu without list room; answers: %lu lists wider than %d vertices, %lu past the pool",
+						drawbox_see_missed, drawbox_see_past, drawbox_see_no_room, drawbox_see_answer_wide,
+						DRAWBOX_SEE_ANSWER_VERTICES, drawbox_see_answer_past);
+				drawbox_see_missed = drawbox_see_past = drawbox_see_no_room = 0;
+				drawbox_see_answer_wide = drawbox_see_answer_past = 0;
+				if (drawbox_flush_compact || drawbox_flush_unheld)
+					platform_log("drawbox see: %lu see-through level draws drawn from LEVEL's pool, %lu in floats (held origin not ge_eye)",
+						drawbox_flush_compact, drawbox_flush_unheld);
+				drawbox_flush_compact = drawbox_flush_unheld = 0;
+				drawbox_shadow_line(); /* d1-rd-shadow: here, as the draw may be the ME's */
+				drawbox_light_line(); /* d1-rd-light: likewise */
+#endif
 				if (level_pretouches)
 					platform_log("GE: levelpretouch: %lu level copies built as their draws were written down, %lu without room",
 						level_pretouches, level_pretouch_missed);
