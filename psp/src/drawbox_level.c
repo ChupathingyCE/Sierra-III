@@ -982,7 +982,7 @@ static void pass_model_restore(void)
  * uv_scale; positions in lattice steps, a constant factor off the world's by
  * COMPACT_STEP), the chunks' triangles in chunk order. A lead, not the old
  * path's number: its triangles are a stream's kept ones in the draw's order */
-static void materials_uv_density(void)
+static void materials_uv_density(int filled)
 {
 	float *uv_area, *world_area;
 	unsigned short *seen;
@@ -990,7 +990,7 @@ static void materials_uv_density(void)
 
 	for (k = 0; k < level.material_count; k++)
 		level.materials[k].uv_per_unit = 0.0f; /* the block is malloc's */
-	if (level.material_count <= 0)
+	if (level.material_count <= 0 || !filled)
 		return;
 	uv_area =(float *)calloc((size_t)level.material_count, sizeof(float));
 	world_area = (float *)calloc((size_t)level.material_count, sizeof(float));
@@ -1000,13 +1000,18 @@ static void materials_uv_density(void)
 		for (c = 0; c < level.chunk_count; c++)
 		{
 			struct drawbox_chunk const *chunk = &level.chunks[c];
-			struct drawbox_material const *material = &level.materials[chunk->material];
-			unsigned short const *index = (unsigned short const *)(level.block + chunk->index_at);
+			struct drawbox_material const *material;
+			unsigned short const *index;
 			short const *pool;
 			unsigned int t;
 
-			if (material->base_at == DRAWBOX_NONE || chunk->index_count < 3)
+			/* chunk_boxes' guards: a chunk's material in range, and pooled */
+			if (chunk->material >= level.material_count || chunk->index_count < 3)
 				continue;
+			material = &level.materials[chunk->material];
+			if (material->base_at == DRAWBOX_NONE)
+				continue;
+			index = (unsigned short const *)(level.block + chunk->index_at);
 			pool = (short const *)(level.block + material->base_at);
 			for (t = 0; t + 2 < chunk->index_count && seen[chunk->material] < 512; t += 3, seen[chunk->material]++)
 			{
@@ -2169,7 +2174,7 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 	else
 		memset(level.clusters, 0, level.cluster_count * sizeof(struct drawbox_cluster));
 	chunk_boxes(sorted);
-	materials_uv_density();
+	materials_uv_density(sorted);
 	if (steps)
 		platform_log("bakesteps: chunks filled, %u indices", walk.indices);
 	DRAWBOX_FREE(material_of);
