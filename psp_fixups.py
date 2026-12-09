@@ -57869,6 +57869,7 @@ s4in1..s4in4 (psp_s4_mode 1..4) do more of the lean body's rest in the loop, in 
 remainder to S4: 1 pose + function values and colours, 2 + lights, 3 + children, 4 + post-processing (tail empty).
 s4walk (psp_s4_probe) logs, on or off at game ticks 872-875, each M-loop biped's datum hash and its children's after its update and after the tail, and each object made */
 static int psp_s4_mode = 0, psp_s4_probe = 0;
+int psp_s4_draws = 0; /* random_math.c's seed_random calls psp_s4_draw while it is set (s4walk) */
 int psp_s4_where = -1; /* object_new's s4new line: the loop's k, 1000 in S4, -1 elsewhere */
 """),
 ("""		if (!psp_ep_defer(object_index, object))
@@ -57964,6 +57965,7 @@ static void psp_s4_arm(short k, struct object_header_datum *header)
 		psp_s4_on = psp_keep("bipedstage4pose") != 0;
 		psp_s4_mode = psp_keep("s4in4") ? 4 : psp_keep("s4in3") ? 3 : psp_keep("s4in2") ? 2 : psp_keep("s4in1") ? 1 : 0;
 		psp_s4_probe = psp_keep("s4walk") != 0;
+		psp_s4_draws = psp_s4_probe;
 	}
 	psp_s4_seen += psp_s4_on > 0;
 	psp_s4_curk = k;
@@ -58144,10 +58146,28 @@ void psp_s4_new_log(long object_index)
 	}
 }
 
+/* s4walk round 8: every draw from the global seed at tick 874 ("s4draw": seed before, after, a pc in the drawing function, where, k, phase) */
+static int psp_s4_ndraw;
+
+__attribute__((noinline)) void psp_s4_draw(unsigned long before, unsigned long after)
+{
+	long t = (long)game_time_get();
+
+	if (t == 874 && psp_s4_ndraw < 600)
+	{
+		psp_s4_ndraw++;
+		platform_psp_log("s4draw: t %ld n %d %08lx %08lx ra %08lx where %d k %d ph %d", t, psp_s4_ndraw, before, after,
+			(unsigned long)__builtin_return_address(0), (int)psp_s4_where, (int)psp_s4_curk, (int)psp_bipedstage_phase);
+	}
+}
+
 static __attribute__((noinline)) void psp_s4_end_log(void)
 {
 	short k;
 	int i;
+
+	if (psp_s4_tick() >= 0)
+		platform_psp_log("s4seed: end t %ld seed %08lx draws %d", (long)game_time_get(), *get_global_random_seed_address(), psp_s4_ndraw);
 
 	for (i = 0; i < psp_s4_pjn; i++)
 		psp_s4_dump("s4end", psp_s4_pj[i]);
@@ -58239,6 +58259,28 @@ boolean projectile_update(
 	if (object_index==NONE && definition_index!=NONE)
 	{
 		char string[512];
+"""),
+],
+"source/math/random_math.c#s4draw": [
+("""unsigned short seed_random(
+	unsigned long *seed)
+{
+	*seed = *seed*RANDOM_A+RANDOM_C;
+	return *seed>>16;
+}
+""",
+ """unsigned short seed_random(
+	unsigned long *seed)
+{
+	extern int psp_s4_draws; /* (FIXES_S4POSE) s4walk round 8: a draw from the global seed is logged at tick 874 */
+	extern void psp_s4_draw(unsigned long before, unsigned long after);
+	unsigned long before = *seed;
+
+	*seed = *seed*RANDOM_A+RANDOM_C;
+	if (psp_s4_draws && seed == &random_math_globals.global_random_seed)
+		psp_s4_draw(before, *seed);
+	return *seed>>16;
+}
 """),
 ],
 "source/items/weapons.c#s4fire": [
