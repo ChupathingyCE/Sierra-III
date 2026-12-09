@@ -57974,6 +57974,14 @@ static void psp_s4_arm(short k, struct object_header_datum *header)
 		header->datum->object.parent_object_index == NONE ? psp_bipedstage_index[k] : NONE;
 }
 
+/* s4walk round 9: the global seed at a stage edge of tick 874 ("s4seed: tag i t seed") */
+extern unsigned long get_random_seed(void);
+static __attribute__((noinline)) void psp_s4_seed(const char *tag, int i)
+{
+	if (psp_s4_probe > 0 && game_time_get() == 874)
+		platform_psp_log("s4seed: %s %d t 874 seed %08lx where %d ph %d", tag, i, get_random_seed(), (int)psp_s4_where, (int)psp_bipedstage_phase);
+}
+
 /* s4pose, stage S4: the node matrices of every recorded biped, the lean body's block */
 static __attribute__((noinline)) void psp_s4_pose(void)
 {
@@ -58010,6 +58018,7 @@ static __attribute__((noinline)) void psp_s4_tail(void)
 
 	for (i = 0; i < psp_s4_count; i++)
 	{
+		psp_s4_seed("tail", i);
 		if (psp_bipedstage_live(psp_s4_slot[i], &header))
 		{
 			long object_index = psp_bipedstage_index[psp_s4_slot[i]];
@@ -58085,7 +58094,8 @@ static __attribute__((noinline)) void psp_s4_walk_log(const char *tag, short k, 
 
 	if (psp_s4_probe <= 0 || t < 872 || t > 875 || !psp_bipedstage_live(k, &header))
 		return;
-	platform_psp_log("%s: t %ld k %d idx %08lx h %08lx", tag, t, (int)k, (unsigned long)object_index, psp_s4_hash(object_index));
+	platform_psp_log("%s: t %ld k %d idx %08lx h %08lx seed %08lx", tag, t, (int)k, (unsigned long)object_index, psp_s4_hash(object_index),
+		get_random_seed());
 	for (child = header->datum->object.first_child_object_index; child != NONE && n++ < 8;
 		child = object_get(child)->object.next_object_index)
 		platform_psp_log("%s: c %08lx h %08lx", tag, (unsigned long)child, psp_s4_hash(child));
@@ -58167,7 +58177,7 @@ static __attribute__((noinline)) void psp_s4_end_log(void)
 	int i;
 
 	if (psp_s4_tick() >= 0)
-		platform_psp_log("s4seed: end t %ld seed %08lx draws %d", (long)game_time_get(), *get_global_random_seed_address(), psp_s4_ndraw);
+		platform_psp_log("s4seed: end t %ld seed %08lx draws %d", (long)game_time_get(), get_random_seed(), psp_s4_ndraw);
 
 	for (i = 0; i < psp_s4_pjn; i++)
 		psp_s4_dump("s4end", psp_s4_pj[i]);
@@ -58195,8 +58205,11 @@ static void psp_bipedstage_run(void)
 	psp_s4_where = 1000;
 	if (psp_s4_count)
 	{
+		psp_s4_seed("in", -1);
 		psp_s4_pose(); /* (FIXES_S4POSE) */
+		psp_s4_seed("pose", -1);
 		psp_s4_tail();
+		psp_s4_seed("out", -1);
 		psp_s4_count = 0;
 	}
 	psp_s4_where = -1;
@@ -58281,6 +58294,24 @@ boolean projectile_update(
 		psp_s4_draw(before, *seed);
 	return *seed>>16;
 }
+"""),
+],
+"source/math/random_math.c#s4draw2": [
+("""real real_seed_random(
+	unsigned long *seed)
+{
+	*seed = *seed*RANDOM_A+RANDOM_C;
+""",
+ """real real_seed_random(
+	unsigned long *seed)
+{
+	extern int psp_s4_draws; /* (FIXES_S4POSE) s4walk round 9: this draw has its own step of the generator */
+	extern void psp_s4_draw(unsigned long before, unsigned long after);
+	unsigned long before = *seed;
+
+	*seed = *seed*RANDOM_A+RANDOM_C;
+	if (psp_s4_draws && seed == &random_math_globals.global_random_seed)
+		psp_s4_draw(before, *seed);
 """),
 ],
 "source/items/weapons.c#s4fire": [
