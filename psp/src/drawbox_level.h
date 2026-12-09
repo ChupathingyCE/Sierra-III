@@ -17,9 +17,9 @@
  * positions (and the lightmap's, which may be NULL) to the lattice and writes
  * the 16-bit vertices; out and out_lightmap hold count * DRAWBOX_COMPACT_BYTES */
 int psp_ge_compact_fit(const float low[3], const float high[3], const float *base_uvxyz, int count,
-	float compact_origin[3], float uv_scale[2]);
+	float compact_origin[3], float uv_scale[2], float step);
 void psp_ge_compact_encode(float *base_uvxyz, float *lightmap_uvxyz, int count, const float origin[3],
-	const float compact_origin[3], const float uv_scale[2], short *out, short *out_lightmap);
+	const float compact_origin[3], const float uv_scale[2], float step, short *out, short *out_lightmap);
 
 /* LEVEL, one block a BSP (drawbox_level.c): baked as the BSP is made current
  * (psp_fixups.py, FIXES_DRAWBOX), freed by the next bake or drawbox_level_free */
@@ -49,7 +49,7 @@ int psp_ge_box_crosses(const float low[3], const float high[3]);
  * and the pieces' float vertices (u, v, x, y, z) for the base pool and the
  * lightmap pool (NULL: none); 0 when the list has no room */
 int psp_ge_level_chunk_cut(const unsigned short *indices, unsigned int index_count, const void *base_pool,
-	const void *lightmap_pool, const float compact_origin[3], unsigned short **kept_out, unsigned int *kept_count,
+	const void *lightmap_pool, const float compact_origin[3], float step, unsigned short **kept_out, unsigned int *kept_count,
 	void *corners_out[2], unsigned int *corner_count);
 /* psp_ge.c: display list memory for the frame (list_take), NULL when full */
 void *psp_ge_list_take(int bytes);
@@ -94,7 +94,7 @@ unsigned long drawbox_level_hop_count(void);
 unsigned int drawbox_level_normal(struct drawbox_material const *material, int index);
 /* d1-rd-shadow: a pooled material's lattice origin, in the world (its pool's
  * vertex word s is at origin + s / 256 in the world); 0 when not pooled */
-int drawbox_level_compact_origin(struct drawbox_material const *material, float origin[3]);
+int drawbox_level_compact_origin(struct drawbox_material const *material, float origin[3], float *step);
 #define DRAWBOX_NORMAL_BYTES 2
 /* psp_ge.c's Halo normal word (11:11:10) to floats and back, exported for
  * PSP_DRAWBOX=1 (d1-heapB) */

@@ -7638,14 +7638,14 @@ blocks without a second copy of the encode. compact_build expands them with
 the very tokens it had before the split (stream->...), so a build without
 PSP_DRAWBOX compiles to the same code. They use the caller's locals low,
 high, umax, vmax, i and axis; REFUSE runs when the material is too wide */
-#define COMPACT_FIT(LOW, HIGH, BASE, COUNT, CORIGIN, UVSCALE, REFUSE) \
+#define COMPACT_FIT(LOW, HIGH, BASE, COUNT, CORIGIN, UVSCALE, STEP, REFUSE) \
 	for (axis = 0; axis < 3; axis++) \
 	{ \
 		low[axis] = LOW[axis]; \
 		high[axis] = HIGH[axis]; \
-		CORIGIN[axis] = floorf((low[axis] + high[axis]) * 0.5f / COMPACT_STEP + 0.5f) * COMPACT_STEP; \
-		if (high[axis] - CORIGIN[axis] > 32760.0f * COMPACT_STEP || \
-			CORIGIN[axis] - low[axis] > 32760.0f * COMPACT_STEP) \
+		CORIGIN[axis] = floorf((low[axis] + high[axis]) * 0.5f / STEP + 0.5f) * STEP; \
+		if (high[axis] - CORIGIN[axis] > 32760.0f * STEP || \
+			CORIGIN[axis] - low[axis] > 32760.0f * STEP) \
 		{ \
 			REFUSE \
 		} \
@@ -7659,7 +7659,7 @@ high, umax, vmax, i and axis; REFUSE runs when the material is too wide */
 	UVSCALE[1] = vmax * (32768.0f / 32767.0f);
 /* snaps the float copies (BASE, LIGHTMAP's positions) to the lattice and
 writes the 16-bit copies CBASE, CLIGHTMAP (NULL with no lightmap) */
-#define COMPACT_ENCODE(BASE, LIGHTMAP, COUNT, ORIGIN, CORIGIN, UVSCALE, CBASE, CLIGHTMAP) \
+#define COMPACT_ENCODE(BASE, LIGHTMAP, COUNT, ORIGIN, CORIGIN, UVSCALE, STEP, CBASE, CLIGHTMAP) \
 	for (i = 0; i < COUNT; i++) \
 	{ \
 		struct ge_vertex *b = &BASE[i]; \
@@ -7669,9 +7669,9 @@ writes the 16-bit copies CBASE, CLIGHTMAP (NULL with no lightmap) */
  \
 		for (axis = 0; axis < 3; axis++) \
 		{ \
-			q[axis] = (short)floorf((p[axis] + ORIGIN[axis] - CORIGIN[axis]) / COMPACT_STEP + 0.5f); \
+			q[axis] = (short)floorf((p[axis] + ORIGIN[axis] - CORIGIN[axis]) / STEP + 0.5f); \
 			/* the float copy on the lattice point itself (exact in floats) */ \
-			p[axis] = CORIGIN[axis] + (float)q[axis] * COMPACT_STEP - ORIGIN[axis]; \
+			p[axis] = CORIGIN[axis] + (float)q[axis] * STEP - ORIGIN[axis]; \
 		} \
 		c->x = q[0]; c->y = q[1]; c->z = q[2]; \
 		c->u = (short)floorf(b->u / UVSCALE[0] * 32768.0f + 0.5f); \
@@ -7700,7 +7700,7 @@ static int compact_build(struct level_stream *stream)
 	int i, axis;
 
 	COMPACT_FIT(stream->low, stream->high, stream->base, stream->count, stream->compact_origin, stream->compact_uv_scale,
-		compact_refused++; return 0;)
+		COMPACT_STEP, compact_refused++; return 0;)
 	/* build 111: in the copies' arena (16-byte aligned, as memalign gave) */
 	stream->compact_base = copy_alloc(stream->count * sizeof(struct compact_vertex), (void **)&stream->compact_base);
 	stream->compact_lightmap = stream->lightmap ?
@@ -7714,7 +7714,7 @@ static int compact_build(struct level_stream *stream)
 		return 0;
 	}
 	COMPACT_ENCODE(stream->base, stream->lightmap, stream->count, stream->origin, stream->compact_origin,
-		stream->compact_uv_scale, stream->compact_base, stream->compact_lightmap)
+		stream->compact_uv_scale, COMPACT_STEP, stream->compact_base, stream->compact_lightmap)
 	compact_streams++;
 	return 1;
 }
@@ -7726,26 +7726,26 @@ _Static_assert(sizeof(struct compact_vertex) == DRAWBOX_COMPACT_BYTES, "drawbox_
 
 /* LEVEL's side of the split: compact_build's fit, its counters left alone */
 int psp_ge_compact_fit(const float in_low[3], const float in_high[3], const float *base_uvxyz, int count,
-	float compact_origin[3], float uv_scale[2])
+	float compact_origin[3], float uv_scale[2], float step)
 {
 	float low[3], high[3], umax = 1e-6f, vmax = 1e-6f;
 	int i, axis;
 	const struct ge_vertex *base = (const struct ge_vertex *)base_uvxyz;
 
-	COMPACT_FIT(in_low, in_high, base, count, compact_origin, uv_scale, return 0;)
+	COMPACT_FIT(in_low, in_high, base, count, compact_origin, uv_scale, step, return 0;)
 	return 1;
 }
 
 /* and its encode, into blocks LEVEL allocated (count * DRAWBOX_COMPACT_BYTES
 each, 16-byte aligned) */
 void psp_ge_compact_encode(float *base_uvxyz, float *lightmap_uvxyz, int count, const float origin[3],
-	const float compact_origin[3], const float uv_scale[2], short *out, short *out_lightmap)
+	const float compact_origin[3], const float uv_scale[2], float step, short *out, short *out_lightmap)
 {
 	int i, axis;
 	struct ge_vertex *base = (struct ge_vertex *)base_uvxyz, *lightmap = (struct ge_vertex *)lightmap_uvxyz;
 	struct compact_vertex *cbase = (struct compact_vertex *)out, *clightmap = (struct compact_vertex *)out_lightmap;
 
-	COMPACT_ENCODE(base, lightmap, count, origin, compact_origin, uv_scale, cbase, clightmap)
+	COMPACT_ENCODE(base, lightmap, count, origin, compact_origin, uv_scale, step, cbase, clightmap)
 }
 #endif
 static struct level_stream level_streams[LEVEL_STREAMS];
@@ -12286,7 +12286,7 @@ reads the 16-bit ones, so drawn through the material's own matrix and texture
 scales a corner the cut keeps lands on its kept neighbours' very point.
 Returns 0 when the list has no room (the caller CALLs the baked list whole) */
 int psp_ge_level_chunk_cut(const unsigned short *indices, unsigned int index_count, const void *base_pool,
-	const void *lightmap_pool, const float compact_origin[3], unsigned short **kept_out, unsigned int *kept_count,
+	const void *lightmap_pool, const float compact_origin[3], float step, unsigned short **kept_out, unsigned int *kept_count,
 	void *corners_out[2], unsigned int *corner_count)
 {
 	const struct compact_vertex *base = (const struct compact_vertex *)base_pool;
@@ -12317,8 +12317,8 @@ int psp_ge_level_chunk_cut(const unsigned short *indices, unsigned int index_cou
 		for (corner = 0; corner < 3; corner++)
 		{
 			const struct compact_vertex *v = &base[triangle[corner]];
-			float world[3] = { compact_origin[0] + (float)v->x * COMPACT_STEP,
-				compact_origin[1] + (float)v->y * COMPACT_STEP, compact_origin[2] + (float)v->z * COMPACT_STEP };
+			float world[3] = { compact_origin[0] + (float)v->x * step,
+				compact_origin[1] + (float)v->y * step, compact_origin[2] + (float)v->z * step };
 
 			to_camera(world, corners[corner]);
 			bits[corner] = outside(corners[corner]) | far_cut_code(corners[corner][2]);
@@ -24771,7 +24771,7 @@ words place from the one, the view from the other); else 0 and the floats */
 static int drawbox_shadow_compact_matrix(const struct level_stream *stream, ScePspFMatrix4 *m, const void **pool,
 	const unsigned int **matrix_words)
 {
-	float lattice[3], held[3], uv_scale[2], *f = (float *)m;
+	float lattice[3], held[3], uv_scale[2], step, *f = (float *)m;
 	int i, c;
 
 	drawbox_level_origin(held);
@@ -24781,13 +24781,13 @@ static int drawbox_shadow_compact_matrix(const struct level_stream *stream, SceP
 		return 0;
 	}
 	if (drawbox_level_draw_words((struct drawbox_material const *)stream->source, pool, uv_scale, matrix_words) <= 0 ||
-		!drawbox_level_compact_origin((struct drawbox_material const *)stream->source, lattice))
+		!drawbox_level_compact_origin((struct drawbox_material const *)stream->source, lattice, &step))
 		return 0;
 	for (c = 0; c < 4; c++)
 		for (i = 0; i < 3; i++)
 		{
 			f[12 + c] += f[4 * i + c] * (lattice[i] - held[i]);
-			f[4 * i + c] *= COMPACT_STEP * 32768.0f;
+			f[4 * i + c] *= step * 32768.0f; /* d1-wide: the material's own step */
 		}
 	drawbox_shadow_compact++;
 	return 1;
@@ -26311,7 +26311,7 @@ texture's coordinates, applied with sceGuTexScale as compact_begin does */
 static int drawbox_light_compact_matrix(const struct level_stream *stream, const ScePspFMatrix4 *cone,
 	ScePspFMatrix4 *m, const void **pool, const unsigned int **matrix_words, float uv_scale[2])
 {
-	float lattice[3], held[3], *f = (float *)m;
+	float lattice[3], held[3], step, *f = (float *)m;
 	int i, c;
 
 	drawbox_level_origin(held);
@@ -26321,7 +26321,7 @@ static int drawbox_light_compact_matrix(const struct level_stream *stream, const
 		return 0;
 	}
 	if (drawbox_level_draw_words((struct drawbox_material const *)stream->source, pool, uv_scale, matrix_words) <= 0 ||
-		!drawbox_level_compact_origin((struct drawbox_material const *)stream->source, lattice))
+		!drawbox_level_compact_origin((struct drawbox_material const *)stream->source, lattice, &step))
 		return 0;
 	if (cone)
 	{
@@ -26330,7 +26330,7 @@ static int drawbox_light_compact_matrix(const struct level_stream *stream, const
 			for (i = 0; i < 3; i++)
 			{
 				f[12 + c] += f[4 * i + c] * (lattice[i] - held[i]);
-				f[4 * i + c] *= COMPACT_STEP * 32768.0f;
+				f[4 * i + c] *= step * 32768.0f; /* d1-wide: the material's own step */
 			}
 	}
 	drawbox_light_compact++;

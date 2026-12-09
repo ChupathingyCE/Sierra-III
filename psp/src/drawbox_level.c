@@ -48,8 +48,8 @@ int drawbox_level_draw_words(struct drawbox_material const *material, const void
 { (void)material; (void)pool; (void)uv_scale; (void)matrix_words; return 0; }
 void drawbox_level_origin(float origin[3]) { origin[0] = origin[1] = origin[2] = 0.0f; }
 unsigned int drawbox_level_normal(struct drawbox_material const *material, int index) { (void)material; (void)index; return 0; }
-int drawbox_level_compact_origin(struct drawbox_material const *material, float origin[3])
-{ (void)material; (void)origin; return 0; }
+int drawbox_level_compact_origin(struct drawbox_material const *material, float origin[3], float *step)
+{ (void)material; (void)origin; (void)step; return 0; }
 #else
 
 #include "cseries.h"
@@ -179,6 +179,7 @@ unsigned int psp_relief_key(unsigned int key);
 struct drawbox_material
 {
 	float compact_origin[3];
+	float step; /* d1-wide: its lattice's step, COMPACT_STEP * 2^n, 0 when not pooled */
 	float uv_scale[2];
 	long count;
 	unsigned int base_at, lightmap_at;
@@ -427,7 +428,9 @@ void drawbox_level_matrices(float const origin[3])
 	{
 		unsigned int *w = level.matrices + DRAWBOX_MATRIX_WORDS * k;
 		struct drawbox_material const *material = &level.materials[k];
-		float m[12] = {COMPACT_SCALE, 0.0f, 0.0f, 0.0f, COMPACT_SCALE, 0.0f, 0.0f, 0.0f, COMPACT_SCALE,
+		/* d1-wide: the material's own step (COMPACT_SCALE at the base step) */
+		float scale = material->step * 32768.0f;
+		float m[12] = {scale, 0.0f, 0.0f, 0.0f, scale, 0.0f, 0.0f, 0.0f, scale,
 			material->compact_origin[0] - origin[0], material->compact_origin[1] - origin[1],
 			material->compact_origin[2] - origin[2]};
 		int i;
@@ -1100,8 +1103,8 @@ static void materials_uv_density(int filled)
 
 				for (axis = 0; axis < 3; axis++)
 				{
-					e1[axis] = (float)(b[2 + axis] - a[2 + axis]) * COMPACT_STEP;
-					e2[axis] = (float)(d[2 + axis] - a[2 + axis]) * COMPACT_STEP;
+					e1[axis] = (float)(b[2 + axis] - a[2 + axis]) * material->step;
+					e2[axis] = (float)(d[2 + axis] - a[2 + axis]) * material->step;
 				}
 				n[0] = e1[1] * e2[2] - e1[2] * e2[1];
 				n[1] = e1[2] * e2[0] - e1[0] * e2[2];
@@ -1148,8 +1151,8 @@ static int chunk_crosses(struct drawbox_chunk const *chunk, struct drawbox_mater
 		return 0;
 	for (axis = 0; axis < 3; axis++)
 	{
-		low[axis] = material->compact_origin[axis] + (float)box[axis] * DRAWBOX_COMPACT_STEP;
-		high[axis] = material->compact_origin[axis] + (float)box[3 + axis] * DRAWBOX_COMPACT_STEP;
+		low[axis] = material->compact_origin[axis] + (float)box[axis] * material->step;
+		high[axis] = material->compact_origin[axis] + (float)box[3 + axis] * material->step;
 	}
 	return psp_ge_box_crosses(low, high);
 }
@@ -1182,7 +1185,7 @@ static unsigned int scratch_list(struct drawbox_chunk const *chunk, struct drawb
 	scratch_cut.kept = NULL;
 	if (!psp_ge_level_chunk_cut((unsigned short const *)(level.block + chunk->index_at), chunk->index_count,
 			level.block + material->base_at, material->lightmap_at != DRAWBOX_NONE ? level.block + material->lightmap_at : NULL,
-			material->compact_origin, &kept, &kept_count, corners, &corner_count))
+			material->compact_origin, material->step, &kept, &kept_count, corners, &corner_count))
 		return baked;
 	/* each pass: BASE and IADDR, PRIMs no more than the baked ones (kept is a
 	 * subset), and the pieces' VTYPE, BASE and VADDR, PRIMs, VTYPE */
@@ -1301,8 +1304,8 @@ static int chunk_detail_near(struct drawbox_chunk const *chunk, struct drawbox_m
 		return 0;
 	for (axis = 0; axis < 3; axis++)
 	{
-		low[axis] = material->compact_origin[axis] + (float)box[axis] * DRAWBOX_COMPACT_STEP;
-		high[axis] = material->compact_origin[axis] + (float)box[3 + axis] * DRAWBOX_COMPACT_STEP;
+		low[axis] = material->compact_origin[axis] + (float)box[axis] * material->step;
+		high[axis] = material->compact_origin[axis] + (float)box[3 + axis] * material->step;
 	}
 	return psp_ge_box_detail_near(low, high, far_d);
 }
@@ -2108,7 +2111,7 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 		float *base, *lightmap_uv;
 		char const *raw = pack_bytes;
 		unsigned int uv_at = (stride - 8) / 4, raw_bytes = (unsigned int)count * (stride + (lit ? 8u : 0u));
-		int got;
+		int got, fitted;
 
 		/* d1-bakepool: as level_stream_get, the wall's bake vertices after
 		 * the material's own (indices count..all-1, the pieces' indices) */
@@ -2205,12 +2208,22 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 		if (steps)
 			platform_log("bakesteps: pool %ld bounds %d %d %d to %d %d %d", k, (int)low[0], (int)low[1], (int)low[2],
 				(int)high[0], (int)high[1], (int)high[2]);
-		if (!psp_ge_compact_fit(low, high, base, (int)all, pool->compact_origin, pool->uv_scale))
+		/* d1-wide: a refusal at the base step retries at twice, four times ...
+		 * up to 64 times the base, the material's own step kept; too wide past
+		 * that stays unpooled as before */
+		pool->step = DRAWBOX_COMPACT_STEP;
+		while (!(fitted = psp_ge_compact_fit(low, high, base, (int)all, pool->compact_origin, pool->uv_scale, pool->step)) &&
+			pool->step < DRAWBOX_COMPACT_STEP * 64.0f)
+			pool->step *= 2.0f;
+		if (!fitted)
 		{
+			pool->step = 0.0f;
 			wide++;
 			bake_unpooled += added;
 			continue;
 		}
+		if (pool->step > DRAWBOX_COMPACT_STEP)
+			platform_log("bakesteps: pool %ld lattice step x%d", k, (int)(pool->step / DRAWBOX_COMPACT_STEP));
 		pool->count = all;
 		pool->base_at = at;
 		at += DRAWBOX_ALIGN(all * DRAWBOX_COMPACT_BYTES);
@@ -2222,7 +2235,7 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 		/* world positions, origin 0: the held origin (spec section 4) is the
 		 * material matrix table's (drawbox_level_matrices) */
 		psp_ge_compact_encode(base, lit ? lightmap_uv : NULL, (int)all, origin, pool->compact_origin, pool->uv_scale,
-			(short *)(level.block + pool->base_at), lit ? (short *)(level.block + pool->lightmap_at) : NULL);
+			pool->step, (short *)(level.block + pool->base_at), lit ? (short *)(level.block + pool->lightmap_at) : NULL);
 		if (steps)
 			platform_log("bakesteps: pool %ld encoded", k);
 		vertex_bytes += DRAWBOX_ALIGN(count * DRAWBOX_COMPACT_BYTES) * (lit ? 2 : 1);
@@ -2526,7 +2539,7 @@ int drawbox_level_decode(struct drawbox_material const *material, int index, flo
 	out[0] = (float)c[0] * (1.0f / 32768.0f) * material->uv_scale[0];
 	out[1] = (float)c[1] * (1.0f / 32768.0f) * material->uv_scale[1];
 	for (axis = 0; axis < 3; axis++)
-		out[2 + axis] = material->compact_origin[axis] + (float)c[2 + axis] * COMPACT_STEP - level.origin[axis];
+		out[2 + axis] = material->compact_origin[axis] + (float)c[2 + axis] * material->step - level.origin[axis];
 	return 1;
 }
 
@@ -2562,10 +2575,11 @@ unsigned int drawbox_level_normal(struct drawbox_material const *material, int i
 /* d1-rd-shadow: a pooled material's lattice origin (compact_origin, in the
  * world): its pool's position s/32768 is compact_origin + s * COMPACT_STEP,
  * minus LEVEL's held origin after its matrix words. 0 when not pooled */
-int drawbox_level_compact_origin(struct drawbox_material const *material, float origin[3])
+int drawbox_level_compact_origin(struct drawbox_material const *material, float origin[3], float *step)
 {
 	if (!material || material->base_at == DRAWBOX_NONE)
 		return 0;
+	*step = material->step; /* d1-wide */
 	origin[0] = material->compact_origin[0];
 	origin[1] = material->compact_origin[1];
 	origin[2] = material->compact_origin[2];
