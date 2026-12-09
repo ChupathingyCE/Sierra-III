@@ -992,11 +992,16 @@ static void materials_uv_density(int filled)
 		level.materials[k].uv_per_unit = 0.0f; /* the block is malloc's */
 	if (level.material_count <= 0 || !filled)
 		return;
-	uv_area =(float *)calloc((size_t)level.material_count, sizeof(float));
-	world_area = (float *)calloc((size_t)level.material_count, sizeof(float));
-	seen = (unsigned short *)calloc((size_t)level.material_count, sizeof(unsigned short));
-	if (uv_area && world_area && seen)
+	/* one block, so one free: d1detail-emu3 (48343331152) took the unguarded
+	 * free(NULL) of a failed calloc at bake+0x1d28; the heap is short (A48) */
+	uv_area = (float *)calloc((size_t)level.material_count, 2 * sizeof(float) + sizeof(unsigned short));
+	if (!uv_area)
+		platform_log("d1detail: uv density: no heap for %ld materials, uv_per_unit stays 0 (detail off)",
+			level.material_count);
+	else
 	{
+		world_area = uv_area + level.material_count;
+		seen = (unsigned short *)(world_area + level.material_count);
 		for (c = 0; c < level.chunk_count; c++)
 		{
 			struct drawbox_chunk const *chunk = &level.chunks[c];
@@ -1041,9 +1046,7 @@ static void materials_uv_density(int filled)
 			material->uv_per_unit = world_area[k] > 0.0f ? sqrtf(uv_area[k] * fabsf(su * sv) / world_area[k]) : 0.0f;
 		}
 	}
-	free(uv_area);
-	free(world_area);
-	free(seen);
+	DRAWBOX_FREE(uv_area);
 }
 
 /* d1-pass fault 1 (foreman 2026-12-07 23:39): the bind slots and lightmap
