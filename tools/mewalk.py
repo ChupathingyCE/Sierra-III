@@ -16,6 +16,10 @@ usage: python3 mewalk.py halo.dis [root ...] [--summary] [--each]
              handle another way (an assert that stops the job and lets the
              main CPU report it, a debug print left out). Each is listed with
              the call chain that reached it
+  --largest=N  with --summary: the N largest reached functions, bytes and one chain
+  --cold=f,g   with --summary: split the reached code into what sits only under
+             these names (logging, asserts, heap survey, file reads) and the
+             rest (hot), with the hot part's ten largest
   --calls=   functions whose call lines (jal, j, bal, jalr) are printed as
              they are in the disassembly: to see why a walk stops early
   --list=    name prefixes, comma-separated: every reached function whose
@@ -58,6 +62,13 @@ list_prefixes = []
 for f in flags:
     if f.startswith('--list='):
         list_prefixes += [c for c in f[len('--list='):].split(',') if c]
+largest = 0
+cold = set()
+for f in flags:
+    if f.startswith('--largest='):
+        largest = int(f[len('--largest='):])
+    if f.startswith('--cold='):
+        cold |= {c for c in f[len('--cold='):].split(',') if c}
 for f in flags:
     if f.startswith('--calls='):
         show_calls += [c for c in f[len('--calls='):].split(',') if c]
@@ -176,6 +187,25 @@ def report(walk_roots):
     print("reached: %d functions, %d KB of code" % (len(ours), sum(size_of(f) for f in ours) // 1024))
     if stops:
         print("stops: %s" % ' '.join(sorted(stops)))
+    if largest:
+        print("\nlargest %d reached functions (bytes, one chain)" % largest)
+        for f in sorted(ours, key=lambda x: (-size_of(x), x))[:largest]:
+            print("  %-40s %6d B   %s" % (f[:40], size_of(f), chain(parent, f)))
+    if cold:
+        # the cold paths (logging, asserts, heap survey, file reads): what the walk reaches only through them
+        saved = set(stops)
+        stops.update(cold)
+        hot_parent, hot_order, _, _ = walk(walk_roots)
+        stops.clear()
+        stops.update(saved)
+        hot = {f for f in hot_order if section_of[f] != STUB_SECTION}
+        only = [f for f in ours if f not in hot]
+        print("\ncold split (stops at %s):" % ' '.join(sorted(cold)))
+        print("  rest (hot): %d functions, %d B (%.1f KB)" % (len(hot), sum(size_of(f) for f in hot), sum(size_of(f) for f in hot) / 1024.0))
+        print("  only under the cold names: %d functions, %d B (%.1f KB)" % (len(only), sum(size_of(f) for f in only), sum(size_of(f) for f in only) / 1024.0))
+        print("  hot, ten largest:")
+        for f in sorted(hot, key=lambda x: (-size_of(x), x))[:10]:
+            print("    %-40s %6d B   %s" % (f[:40], size_of(f), chain(hot_parent, f)))
     if missing:
         print("not in the disassembly: %s" % ' '.join(sorted(missing)))
     if stopped:
