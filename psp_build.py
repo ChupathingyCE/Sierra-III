@@ -252,6 +252,10 @@ HEAPWATCH = os.environ.get("PSP_HEAPWATCH", "") == "1"
 # Off, a halt still logs its reason and stops
 VBWATCH = os.environ.get("PSP_VBWATCH", "") == "1"
 HALTSCREEN = os.environ.get("PSP_HALTSCREEN", "") == "1"
+# up-heap10 (up-b3-rounds.md:109): PSP_GUARDW=1, up-b3's guardw (psp_memory.c,
+# keep word guardw: the placed blocks' guard slots and their code). Off, the
+# keep word logs 'guardw: not built' once
+GUARDW = os.environ.get("PSP_GUARDW", "") == "1"
 # PSP_FRAMEPIC=1: the frame picture (docs/frame_picture.md; psp_framepic.c,
 # keep word framepic). The engine's own perf phases (halo_perf_log.h) are
 # compiled in as the box marks: each is a flag's test in the tick and the
@@ -977,6 +981,8 @@ def compile_one(item):
     # (upheap5-on 48151630406 linked no vb_table with the define put there)
     if VBWATCH and src.endswith("psp_memory.c"):
         extra = extra + ["-DPSP_VBWATCH=1"]
+    if GUARDW and src.endswith("psp_memory.c"):
+        extra = extra + ["-DPSP_GUARDW=1"]
     cmd = PSP + flags + extra + defines + ["-include", os.path.join(HERE, "psp_post.h"), "-c", src, "-o", out]
     if src.endswith(("psp_sdl.c", "psp_libc.c", "psp_ge.c", "psp_tex.c", "psp_vfpu.c", "psp_vfpu_quat.c", "psp_vfputrig.c", "psp_menu.c", "psp_geo.c", "psp_anim.c",
                      "psp_debug.c", "psp_me.c", "psp_trace.c", "psp_crash.c", "psp_watch.c", "psp_net.c", "psp_net_adhoc.c",

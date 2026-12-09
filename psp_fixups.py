@@ -13225,6 +13225,22 @@ FIXES_CHUPA["source/main/console.c#pspheap"] = [
 	MAXIMUM_NUMBER_OF_PREVIOUS_COMMANDS = 8,
 """),
 ]
+# up-heap10 (b) (up-b3-rounds.md:110): the main menu's queued error text,
+# 512 wchar_t on the desktop, is 256 on the PSP (256 wchar_t less .bss). Not 128:
+# the PSP build's longest text is cache_files.c's "You don't have the map
+# %.63s. If you have it, copy %.63s.map into maps." at 187, and main.c's
+# own "Couldn't load the map ..." is 134; the longer ones (maps_ packs, 292)
+# are HALO_MAP_LIST's, which the PSP build drops. ustrncpy cuts at the size
+FIXES_CHUPA["source/interface/ui_widget.c#queuedtext"] = [
+("""	static wchar_t queued_text[512];
+""", """#ifdef HALO_PSP
+	/* (psp_fixups.py, FIXES_CHUPA #queuedtext: the PSP build's longest is 187) */
+	static wchar_t queued_text[256];
+#else
+	static wchar_t queued_text[512];
+#endif
+"""),
+]
 # up-heap5 (the lead 2026-12-08 13:0x, heap cut (3)): the halt screen's
 # statics (its facts 3,160 B, the log's end 8,192, its text 4,096: 15,448 B of
 # .bss) only in a PSP_HALTSCREEN=1 build. Off, a halt logs its reason, place
