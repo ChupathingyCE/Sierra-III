@@ -58188,6 +58188,137 @@ boolean debug_objects_bounding_spheres""",
 }
 
 boolean debug_objects_bounding_spheres"""),
+# walkpart (keep word; the lab's task s3r-walk): the walk's parts. A clock read
+# before each object's sleep test and one after the else chain charge it to
+# asleep, deferred or updated, by header type; begin is psp_nms_begin to
+# psp_fvp_begin; loop rest is the loop less the parts. Off: a static test a site.
+("""#define PSP_TPO_END() ((void)0)
+#endif
+""",
+ """#define PSP_TPO_END() ((void)0)
+#endif
+
+#ifdef HALO_PSP
+/* walkpart (keep word; psp_fixups.py FIXES_TICKPART): see the pairs below */
+static int psp_wp_on = -1;
+static unsigned int psp_wp_m0, psp_wp_mb, psp_wp_t0, psp_wp_cls, psp_wp_ticks, psp_wp_hdr, psp_wp_act;
+static unsigned int psp_wp_beg, psp_wp_rest, psp_wp_tickparts;
+static unsigned int psp_wp_us[3][16], psp_wp_n[3][16];
+#define PSP_WP_BEGIN() ((psp_wp_on < 0 ? (void)(psp_wp_on = psp_keep("walkpart") != 0) : (void)0), (psp_wp_on > 0 ? (void)(psp_wp_m0 = sceKernelGetSystemTimeLow()) : (void)0))
+#define PSP_WP_BMARK() (psp_wp_on > 0 ? (void)(psp_wp_mb = sceKernelGetSystemTimeLow()) : (void)0)
+#define PSP_WP_A() (psp_wp_on > 0 ? (void)(psp_wp_cls = 2, psp_wp_t0 = sceKernelGetSystemTimeLow()) : (void)0)
+#define PSP_WP_CLS(k) (psp_wp_on > 0 ? (void)(psp_wp_cls = (k)) : (void)0)
+#define PSP_WP_B(ty) (psp_wp_on > 0 ? psp_wp_charge(sceKernelGetSystemTimeLow(), (ty)) : (void)0)
+#define PSP_WP_END(cnt) (psp_wp_on > 0 ? psp_wp_end(sceKernelGetSystemTimeLow(), (cnt)) : (void)0)
+static __attribute__((noinline)) void psp_wp_charge(unsigned int now, unsigned int type)
+{
+\tunsigned int c = psp_wp_cls, ty = type & 15, d = now - psp_wp_t0;
+
+\tpsp_wp_us[c][ty] += d;
+\tpsp_wp_n[c][ty]++;
+\tpsp_wp_tickparts += d;
+\tpsp_wp_act++;
+}
+#define PSP_WP_MS(x) ((((x) + t / 2) / t) / 1000), ((((x) + t / 2) / t) % 1000)
+#define PSP_WP_N(x) (((x) * 10 + t / 2) / t) / 10, (((x) * 10 + t / 2) / t) % 10
+static __attribute__((noinline)) void psp_wp_report(unsigned int t)
+{
+\tstatic const char *const name[3] = {"asleep", "deferred", "updated"};
+\tchar line[480];
+\tunsigned int c, k, us[3], n[3], at;
+
+\tfor (c = 0; c < 3; c++)
+\t{
+\t\tus[c] = 0;
+\t\tn[c] = 0;
+\t\tfor (k = 0; k < 16; k++)
+\t\t{
+\t\t\tus[c] += psp_wp_us[c][k];
+\t\t\tn[c] += psp_wp_n[c][k];
+\t\t}
+\t}
+\tplatform_psp_log("walkpart: ticks %u; ms a tick: begin %u.%03u; asleep %u.%03u (%u.%u); deferred %u.%03u (%u.%u); "
+\t\t"loop rest %u.%03u; headers %u, active %u", t, PSP_WP_MS(psp_wp_beg), PSP_WP_MS(us[0]), PSP_WP_N(n[0]),
+\t\tPSP_WP_MS(us[1]), PSP_WP_N(n[1]), PSP_WP_MS(psp_wp_rest), (psp_wp_hdr + t / 2) / t, (psp_wp_act + t / 2) / t);
+\tfor (c = 0; c < 3; c++)
+\t{
+\t\tif (!n[c])
+\t\t\tcontinue;
+\t\tat = snprintf(line, sizeof(line), "walkpart %s: type ms (n) a tick:", name[c]);
+\t\tfor (k = 0; k < 16 && at < 400; k++)
+\t\t\tif (psp_wp_n[c][k])
+\t\t\t\tat += snprintf(line + at, sizeof(line) - at, " %u %u.%03u (%u.%u);", k, PSP_WP_MS(psp_wp_us[c][k]), PSP_WP_N(psp_wp_n[c][k]));
+\t\tplatform_psp_log("%s", line);
+\t}
+}
+static __attribute__((noinline)) void psp_wp_end(unsigned int now, unsigned int count)
+{
+\tunsigned int t;
+
+\tpsp_wp_beg += psp_wp_mb - psp_wp_m0;
+\tpsp_wp_rest += (now - psp_wp_mb) - psp_wp_tickparts;
+\tpsp_wp_tickparts = 0;
+\tpsp_wp_hdr += count;
+\tt = ++psp_wp_ticks;
+\tif (t < 300)
+\t\treturn;
+\tpsp_wp_report(t);
+\tmemset(psp_wp_us, 0, sizeof(psp_wp_us));
+\tmemset(psp_wp_n, 0, sizeof(psp_wp_n));
+\tpsp_wp_beg = psp_wp_rest = psp_wp_hdr = psp_wp_act = psp_wp_ticks = 0;
+}
+#else
+#define PSP_WP_BEGIN() ((void)0)
+#define PSP_WP_BMARK() ((void)0)
+#define PSP_WP_A() ((void)0)
+#define PSP_WP_CLS(k) ((void)0)
+#define PSP_WP_B(ty) ((void)0)
+#define PSP_WP_END(cnt) ((void)0)
+#endif
+"""),
+("""\tpsp_nms_open = psp_nms_begin(); /* psp_fixups.py (FIXES_NMSKIP) */
+""",
+ """\tPSP_WP_BEGIN();
+\tpsp_nms_open = psp_nms_begin(); /* psp_fixups.py (FIXES_NMSKIP) */
+"""),
+("""\tpsp_fvp_begin(); /* psp_fixups.py (FIXES_FISSION) */
+#endif
+""",
+ """\tpsp_fvp_begin(); /* psp_fixups.py (FIXES_FISSION) */
+\tPSP_WP_BMARK();
+#endif
+"""),
+("""\t\t\t\t\t/* psp_fixups.py (FIXES_134 #nmreaders) */
+""",
+ """\t\t\t\t\tPSP_WP_A();
+\t\t\t\t\t/* psp_fixups.py (FIXES_134 #nmreaders) */
+"""),
+("""\t\t\t\t\t\tpsp_object_count(object_header->type);
+\t\t\t\t\telse if (psp_bipedstage_defer""",
+ """\t\t\t\t\t\tPSP_WP_CLS(0), psp_object_count(object_header->type);
+\t\t\t\t\telse if (psp_bipedstage_defer"""),
+("""\t\t\t\t\t\t;
+\t\t\t\t\telse if (psp_object_scale)""",
+ """\t\t\t\t\t\tPSP_WP_CLS(1);
+\t\t\t\t\telse if (psp_object_scale)"""),
+("""\t\t\t\t\t}
+#else
+\t\t\t\t\tobject_update(object_index);
+#endif""",
+ """\t\t\t\t\t}
+\t\t\t\t\tPSP_WP_B(object_header->type);
+#else
+\t\t\t\t\tobject_update(object_index);
+#endif"""),
+("""\t\t++i;
+\t}
+#ifdef HALO_PSP
+\t/* before the objects made in the walk""",
+ """\t\t++i;
+\t}
+#ifdef HALO_PSP
+\tPSP_WP_END(object_header_data->count);
+\t/* before the objects made in the walk"""),
 ],
 }
 
