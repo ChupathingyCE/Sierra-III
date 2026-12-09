@@ -58089,18 +58089,69 @@ static __attribute__((noinline)) void psp_s4_walk_log(const char *tag, short k, 
 		platform_psp_log("%s: c %08lx h %08lx", tag, (unsigned long)child, psp_s4_hash(child));
 }
 
-void psp_s4_new_log(long object_index)
+/* s4walk round 6: a projectile made in the window: its datum hex (48 bytes a line) when made ("s4new: d") and after the tail ("s4end: d") */
+static long psp_s4_pj[8];
+static int psp_s4_pjn;
+
+static __attribute__((noinline)) void psp_s4_dump(const char *tag, long object_index)
+{
+	struct object_header_datum *header = object_header_get(object_index);
+	unsigned char const *bytes = (unsigned char const *)header->datum;
+	long size = header->data_size < 512 ? header->data_size : 512;
+	long off, b;
+
+	for (off = 0; off < size; off += 48)
+	{
+		char hex[2 * 48 + 1];
+		long n = size - off < 48 ? size - off : 48;
+
+		for (b = 0; b < n; b++)
+		{
+			hex[2 * b] = "0123456789abcdef"[bytes[off + b] >> 4];
+			hex[2 * b + 1] = "0123456789abcdef"[bytes[off + b] & 15];
+		}
+		hex[2 * n] = 0;
+		platform_psp_log("%s: t %ld d %08lx o %ld %s", tag, (long)game_time_get(), (unsigned long)object_index, off, hex);
+	}
+}
+
+long psp_s4_tick(void) /* the game tick when s4walk is on and it is in the window, else -1 */
 {
 	long t = (long)game_time_get();
 
-	if (psp_s4_probe > 0 && t >= 872 && t <= 875 && object_index != NONE)
-		platform_psp_log("s4new: t %ld idx %08lx type %d where %d", t, (unsigned long)object_index,
-			(int)object_header_get(object_index)->type, (int)psp_s4_where);
+	return psp_s4_probe > 0 && t >= 872 && t <= 875 ? t : -1;
+}
+
+void psp_s4_new_log(long object_index)
+{
+	long t = psp_s4_tick();
+
+	if (t >= 0 && object_index != NONE)
+	{
+		struct object_datum *object = object_get(object_index);
+		long parent = object->object.parent_object_index;
+
+		platform_psp_log("s4new: t %ld idx %08lx type %d where %d ph %d cur %08lx par %08lx own %08lx parown %08lx", t,
+			(unsigned long)object_index, (int)object_header_get(object_index)->type, (int)psp_s4_where,
+			(int)psp_bipedstage_phase, (unsigned long)psp_s4_cur, (unsigned long)parent,
+			(unsigned long)object->object.owner_object_index,
+			(unsigned long)(parent != NONE ? object_get(parent)->object.owner_object_index : NONE));
+		if (object_header_get(object_index)->type == _object_type_projectile && psp_s4_pjn < 8)
+		{
+			psp_s4_pj[psp_s4_pjn++] = object_index;
+			psp_s4_dump("s4new", object_index);
+		}
+	}
 }
 
 static __attribute__((noinline)) void psp_s4_end_log(void)
 {
 	short k;
+	int i;
+
+	for (i = 0; i < psp_s4_pjn; i++)
+		psp_s4_dump("s4end", psp_s4_pj[i]);
+	psp_s4_pjn = 0;
 
 	for (k = 0; k < psp_bipedstage_count; k++)
 		psp_s4_walk_log("s4end", k, psp_bipedstage_index[k]);
@@ -58134,6 +58185,47 @@ static void psp_bipedstage_run(void)
 	/* BIPEDMOVE 1c: a kept record whose solve didn't resume it written back */
 	box_ws_move_settle();
 """),
+],
+"source/items/projectiles.c#s4hit": [
+("""boolean projectile_update(
+	long projectile_index)
+{
+	struct projectile_datum *projectile;
+""",
+ """/* (FIXES_S4POSE) s4walk's s4hit line: the projectile's move test and its result, in the window */
+long psp_s4_tick(void);
+static boolean psp_s4_hit(long projectile_index, real_point3d const *to, boolean hit, struct collision_result const *c)
+{
+	long t = psp_s4_tick();
+
+	if (t >= 0)
+	{
+		void platform_psp_log(const char *format, ...);
+		struct projectile_datum *projectile = projectile_get(projectile_index);
+		unsigned long from[3], dest[3], pt[3], ct;
+
+		__builtin_memcpy(from, &projectile->object.position, sizeof(from));
+		__builtin_memcpy(dest, to, sizeof(dest));
+		__builtin_memcpy(pt, &c->point, sizeof(pt));
+		__builtin_memcpy(&ct, &c->t, sizeof(ct));
+		platform_psp_log("s4hit: t %ld idx %08lx hit %d from %08lx %08lx %08lx to %08lx %08lx %08lx ct %08lx obj %08lx type %d pt %08lx %08lx %08lx",
+			t, (unsigned long)projectile_index, (int)hit, from[0], from[1], from[2], dest[0], dest[1], dest[2],
+			hit ? ct : 0ul, hit ? (unsigned long)c->object_index : 0ul, hit ? (int)c->type : -1, hit ? pt[0] : 0ul, hit ? pt[1] : 0ul, hit ? pt[2] : 0ul);
+	}
+	return hit;
+}
+
+boolean projectile_update(
+	long projectile_index)
+{
+	struct projectile_datum *projectile;
+"""),
+("""			projectile_collision_test_line(projectile_index, &new_position, &collision))
+		{
+			time_remaining = 1.0f - collision.t;""",
+ """			psp_s4_hit(projectile_index, &new_position, projectile_collision_test_line(projectile_index, &new_position, &collision), &collision))
+		{
+			time_remaining = 1.0f - collision.t;"""),
 ],
 "source/objects/objects.c#s4new": [
 ("""	if (object_index==NONE && definition_index!=NONE)
