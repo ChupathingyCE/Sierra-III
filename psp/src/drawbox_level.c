@@ -2472,6 +2472,42 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 		level.materials[k].drawn = level.materials[k].drawn == 3;
 		drawn += (long)level.materials[k].drawn;
 	}
+	/* d1-wide round 8 (a30's streak, c20's panels): "d1matold0", "d1matold1"
+	 * and "d1matold2" leave the first, middle or last third of the materials to
+	 * the old draw, "d1matoldall" every one, so a side where a fault goes names
+	 * its materials; "d1matlog" a line a material. Bake only */
+	{
+		int old0 = psp_keep("d1matold0"), old1 = psp_keep("d1matold1"), old2 = psp_keep("d1matold2");
+		int old_all = psp_keep("d1matoldall");
+		long left = 0;
+
+		for (k = 0; k < level.material_count; k++)
+		{
+			long third = k * 3 / level.material_count;
+
+			if (level.materials[k].drawn &&
+				(old_all || (third == 0 && old0) || (third == 1 && old1) || (third == 2 && old2)))
+			{
+				level.materials[k].drawn = 0;
+				left++;
+			}
+		}
+		if (old0 || old1 || old2 || old_all)
+			platform_log("d1matold: %ld materials left to the old draw of %ld drawn", left, drawn);
+		drawn -= left;
+	}
+	if (psp_keep("d1matlog"))
+		FOR_EACH_MATERIAL(bsp, k, material)
+		{
+			struct drawbox_material const *pool = &level.materials[k];
+			struct shader *shader = material->shader.index == NONE ? NULL : shader_definition_get(material->shader.index);
+
+			platform_log("d1matlog: material %ld: shader type %d, pass %d, drawn %d, pooled %d, step x%d, base %d, lightmap %d, detail %d %d, alpha %d, vertices %ld",
+				k, shader ? (int)shader->base.type : -1, material_pass(material), (int)pool->drawn,
+				pool->base_at != DRAWBOX_NONE, (int)(pool->step / DRAWBOX_COMPACT_STEP), pool->base_key != 0,
+				pool->lightmap_at != DRAWBOX_NONE, pool->detail_slot_at[0] != DRAWBOX_NONE,
+				pool->detail_slot_at[1] != DRAWBOX_NONE, (int)pool->alpha_tested, (long)material->vertices.count);
+		}
 	k = 0;
 	for (lightmap_index = 0; level.runs && lightmap_index < bsp->lightmaps.count; lightmap_index++)
 	{
