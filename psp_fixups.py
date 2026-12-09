@@ -57875,6 +57875,13 @@ int psp_s4_pending = 0; /* round 10: tails wait (a biped's pose recorded): rando
 /* round 12: keep word s4il makes the flush run each biped's pose and tail in turn (the engine's order: a later biped's pose is not yet made when an earlier one fires), by a range over the recorded list */
 static int psp_s4_il = 0;
 static short psp_s4_lo = 0, psp_s4_hi = -1;
+/* round 13: keep word s4tickN sets the s4walk/s4aim window (N to N+3, default 1180); keep word s4pill: each staged biped's autoaim pill is
+snapshot at its record (psp_s4_arm, before its pose), and biped_get_autoaim_pill returns it, while a tail runs, for a biped recorded at a later slot than
+the tail now running (the engine's order: that biped was not yet updated) */
+static long psp_s4_t0 = 1180;
+static int psp_s4_pillon = 0, psp_s4_pillbusy = 0;
+static short psp_s4_run = -1;
+static struct { real_point3d base; real_vector3d height; real width; } psp_s4_pill[PSP_S4_MAXIMUM];
 """),
 ("""		if (!psp_ep_defer(object_index, object))
 		{
@@ -57972,12 +57979,46 @@ static void psp_s4_arm(short k, struct object_header_datum *header)
 		psp_s4_probe = psp_keep("s4walk") != 0;
 		psp_s4_draws = psp_s4_probe;
 		psp_s4_il = psp_keep("s4il") != 0;
+		psp_s4_pillon = psp_keep("s4pill") != 0;
+		{
+			extern int psp_keep_number(const char *prefix, int fallback); /* psp_platform.c */
+
+			psp_s4_t0 = psp_keep_number("s4tick", 1180);
+		}
 	}
 	psp_s4_seen += psp_s4_on > 0;
 	psp_s4_curk = k;
 	psp_s4_where = k;
 	psp_s4_cur = psp_s4_on > 0 && psp_bipedstage_phase != 0 && psp_s4_count < PSP_S4_MAXIMUM &&
 		header->datum->object.parent_object_index == NONE ? psp_bipedstage_index[k] : NONE;
+	if (psp_s4_pillon && psp_s4_cur != NONE)
+	{
+		extern void biped_get_autoaim_pill(long biped_index, real_point3d *base, real_vector3d *height, real *width);
+
+		psp_s4_pillbusy = 1;
+		biped_get_autoaim_pill(psp_s4_cur, &psp_s4_pill[psp_s4_count].base, &psp_s4_pill[psp_s4_count].height, &psp_s4_pill[psp_s4_count].width);
+		psp_s4_pillbusy = 0;
+	}
+}
+
+/* round 13: biped_get_autoaim_pill's hook (bipeds.c): while a tail runs, a biped recorded at a later slot returns its snapshot */
+int psp_s4_pill_get(long biped_index, real_point3d *base, real_vector3d *height, real *width)
+{
+	short j;
+
+	if (!psp_s4_pillon || psp_s4_pillbusy || psp_s4_run < 0)
+		return 0;
+	for (j = psp_s4_run + 1; j < psp_s4_count; j++)
+	{
+		if (psp_bipedstage_index[psp_s4_slot[j]] == biped_index)
+		{
+			*base = psp_s4_pill[j].base;
+			*height = psp_s4_pill[j].height;
+			*width = psp_s4_pill[j].width;
+			return 1;
+		}
+	}
+	return 0;
 }
 
 /* s4walk round 9: the global seed at a stage edge of tick 874 ("s4seed: tag i t seed") */
@@ -57986,7 +58027,7 @@ static __attribute__((noinline)) void psp_s4_seed(const char *tag, int i)
 {
 	long t = (long)game_time_get();
 
-	if (psp_s4_probe > 0 && t >= 1180 && t <= 1183)
+	if (psp_s4_probe > 0 && t >= psp_s4_t0 && t < psp_s4_t0 + 4)
 		platform_psp_log("s4seed: %s %d t %ld seed %08lx where %d ph %d", tag, i, t, get_random_seed(), (int)psp_s4_where, (int)psp_bipedstage_phase);
 }
 
@@ -58027,6 +58068,7 @@ static __attribute__((noinline)) void psp_s4_tail(void)
 	for (i = psp_s4_lo; i < (psp_s4_hi < 0 ? psp_s4_count : psp_s4_hi); i++)
 	{
 		psp_s4_seed("tail", i);
+		psp_s4_run = i;
 		if (psp_bipedstage_live(psp_s4_slot[i], &header))
 		{
 			long object_index = psp_bipedstage_index[psp_s4_slot[i]];
@@ -58076,6 +58118,7 @@ static __attribute__((noinline)) void psp_s4_tail(void)
 			}
 		}
 	}
+	psp_s4_run = -1;
 }
 
 /* s4walk (keep word, on or off; game ticks 872-875): a biped's datum hash and its children's, right after its
@@ -58140,7 +58183,7 @@ static __attribute__((noinline)) void psp_s4_walk_log(const char *tag, short k, 
 	long child;
 	int n = 0;
 
-	if (psp_s4_probe <= 0 || t < 1180 || t > 1183 || !psp_bipedstage_live(k, &header))
+	if (psp_s4_probe <= 0 || t < psp_s4_t0 || t >= psp_s4_t0 + 4 || !psp_bipedstage_live(k, &header))
 		return;
 	platform_psp_log("%s: t %ld k %d idx %08lx h %08lx seed %08lx", tag, t, (int)k, (unsigned long)object_index, psp_s4_hash(object_index),
 		get_random_seed());
@@ -58179,7 +58222,7 @@ long psp_s4_tick(void) /* the game tick when s4walk is on and it is in the windo
 {
 	long t = (long)game_time_get();
 
-	return psp_s4_probe > 0 && t >= 1180 && t <= 1183 ? t : -1; /* round 11: the window moved from 872-875 to the first parting at 1182 */
+	return psp_s4_probe > 0 && t >= psp_s4_t0 && t < psp_s4_t0 + 4 ? t : -1; /* round 11: the window moved from 872-875 to the first parting at 1182 */
 }
 
 void psp_s4_new_log(long object_index)
@@ -58492,6 +58535,29 @@ static void trigger_create_projectiles(
 				}
 			}
 			vector_from_points3d(position, &collision.point, &collision_direction);
+"""),
+],
+"source/units/bipeds.c#s4pill": [
+("""void biped_get_autoaim_pill(
+	long biped_index,
+	real_point3d *base,
+	real_vector3d *height,
+	real *width)
+{
+	struct biped_datum *biped = biped_get(biped_index);
+""",
+ """int psp_s4_pill_get(long biped_index, real_point3d *base, real_vector3d *height, real *width); /* (FIXES_S4POSE) round 13: objects.c */
+
+void biped_get_autoaim_pill(
+	long biped_index,
+	real_point3d *base,
+	real_vector3d *height,
+	real *width)
+{
+	struct biped_datum *biped = biped_get(biped_index);
+
+	if (psp_s4_pill_get(biped_index, base, height, width))
+		return;
 """),
 ],
 }
