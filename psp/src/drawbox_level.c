@@ -1789,6 +1789,13 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 	/* fault 6: "walkleaf" walks the leaves' references as before, for an A/B
 	 * side; else the subclusters' lists, the old draw's */
 	int walk_leaves = psp_keep("walkleaf");
+	/* d1detail-emu5 (round 5; emu4's segv moved to bake+0x1ce4 with every free
+	 * guarded): one hypothesis a keep word. d1uvoff: no uv density walk;
+	 * d1slotoff: no detail slots taken in the pool loop; d1nofreea / d1nofreeb:
+	 * leak the frees after the pool loop / after the chunks (a side that runs
+	 * names the free's group); d1freelog: a line before each of the four */
+	int d1uvoff = psp_keep("d1uvoff"), d1slotoff = psp_keep("d1slotoff");
+	int d1nofreea = psp_keep("d1nofreea"), d1nofreeb = psp_keep("d1nofreeb"), d1freelog = psp_keep("d1freelog");
 
 	if (steps)
 		platform_log("bakesteps: enter bsp %d at %08x, level %08x allocated %08x", (int)bsp_index,
@@ -2029,8 +2036,10 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 		material_state(bsp, lightmap, material, address && lit, pool);
 		pool->base_slot_at = slot_at(pool->base_key, 0);
 		pool->lightmap_slot_at = slot_at(pool->lightmap_key, DRAWBOX_SLOT_LIGHTMAP);
-		pool->detail_slot_at[0] = detail_slot_at(pool->detail_key[0], pool->detail_scale[0][0], pool->detail_scale[0][1]);
-		pool->detail_slot_at[1] = detail_slot_at(pool->detail_key[1], pool->detail_scale[1][0], pool->detail_scale[1][1]);
+		pool->detail_slot_at[0] = d1slotoff ? DRAWBOX_NONE :
+			detail_slot_at(pool->detail_key[0], pool->detail_scale[0][0], pool->detail_scale[0][1]);
+		pool->detail_slot_at[1] = d1slotoff ? DRAWBOX_NONE :
+			detail_slot_at(pool->detail_key[1], pool->detail_scale[1][0], pool->detail_scale[1][1]);
 		/* d1-pass fault 3: a step line a pool call (c20's crash after pool 281's
 		 * line), with the keys (b30's untextured cliff: a base key 0 has no texture) */
 		if (steps)
@@ -2146,8 +2155,15 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 		}
 		pooled++;
 	}
-	DRAWBOX_FREE(pack_bytes);
-	DRAWBOX_FREE(scratch);
+	if (d1freelog)
+		platform_log("d1detail: free a: pack_bytes %08x, scratch %08x", (unsigned int)pack_bytes, (unsigned int)scratch);
+	if (!d1nofreea)
+	{
+		DRAWBOX_FREE(pack_bytes);
+		DRAWBOX_FREE(scratch);
+	}
+	if (d1freelog)
+		platform_log("d1detail: free a done");
 	/* d1-lookup: every material with pack vertices (pooled or not; the decode
 	 * refuses one not pooled), sorted by its address once, for
 	 * drawbox_level_find's binary search (insertion sort: at most a few
@@ -2177,11 +2193,21 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 	else
 		memset(level.clusters, 0, level.cluster_count * sizeof(struct drawbox_cluster));
 	chunk_boxes(sorted);
-	materials_uv_density(sorted);
+	if (d1freelog)
+		platform_log("d1detail: uv density in");
+	if (!d1uvoff)
+		materials_uv_density(sorted);
 	if (steps)
 		platform_log("bakesteps: chunks filled, %u indices", walk.indices);
-	DRAWBOX_FREE(material_of);
-	DRAWBOX_FREE(bits);
+	if (d1freelog)
+		platform_log("d1detail: free b: material_of %08x, bits %08x", (unsigned int)material_of, (unsigned int)bits);
+	if (!d1nofreeb)
+	{
+		DRAWBOX_FREE(material_of);
+		DRAWBOX_FREE(bits);
+	}
+	if (d1freelog)
+		platform_log("d1detail: free b done");
 	/* from the origin psp_ge.c holds now (0 before its first hop); each hop
 	 * after rewrites the table (drawbox_level_origin_hop) */
 	drawbox_level_matrices(drawbox_level_held);
