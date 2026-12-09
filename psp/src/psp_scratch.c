@@ -135,6 +135,180 @@ static unsigned int scratch_lines_mark(unsigned char *seen, unsigned int base, u
 	return added;
 }
 
+/* keep.txt "bakekb" (s2-bakekb, briefs/s2_spec.md 2b): the KB a level-walk
+bake would take, counted at load, log only. Every leaf's bsp2d references'
+whole trees walked to their surface leaves; per leaf the distinct surfaces,
+their edge rings' distinct edges and those edges' start vertices. One line a
+bsp: leaves, sum and max per leaf, surfaces held by more than one leaf, and
+the bake's bytes (surface 20 = plane 16 + index 4, edge 24, vertex 16, leaf
+header 8) beside the bsp's own blocks' bytes. Block layout as the census's. */
+struct bakekb_leaf
+{
+	unsigned short flags;
+	short reference_count;
+	long first_reference;
+};
+
+struct bakekb_reference
+{
+	long plane_designator;
+	long root_index;
+};
+
+struct bakekb_bsp2d_node
+{
+	float plane[3];
+	long children[2];
+};
+
+struct bakekb_surface
+{
+	long plane_designator;
+	long first_edge;
+	unsigned char flags, breakable;
+	short material;
+};
+
+struct bakekb_edge
+{
+	long vertices[2];
+	long edges[2];
+	long surfaces[2];
+};
+
+static int bakekb_on = -1;
+
+void psp_bakekb(const void *collision_bsp)
+{
+	const struct scratch_block *b = (const struct scratch_block *)collision_bsp;
+	const struct bakekb_leaf *leaves;
+	const struct bakekb_reference *references;
+	const struct bakekb_bsp2d_node *nodes2d;
+	const struct bakekb_surface *surfaces;
+	const struct bakekb_edge *edges;
+	long leaf_count, reference_count, node_count, surface_count, edge_count, vertex_count;
+	long *surface_stamp = NULL, *edge_stamp = NULL, *vertex_stamp = NULL, *stack = NULL;
+	unsigned char *surface_seen = NULL;
+	long leaf, used = 0;
+	unsigned long sum_s = 0, sum_e = 0, sum_v = 0, max_s = 0, max_e = 0, max_v = 0, distinct = 0, over = 0;
+
+	if (bakekb_on < 0)
+		bakekb_on = psp_keep("bakekb");
+	if (!bakekb_on || !b)
+		return;
+	leaf_count = b[2].count;
+	reference_count = b[3].count;
+	node_count = b[4].count;
+	surface_count = b[5].count;
+	edge_count = b[6].count;
+	vertex_count = b[7].count;
+	leaves = (const struct bakekb_leaf *)b[2].address;
+	references = (const struct bakekb_reference *)b[3].address;
+	nodes2d = (const struct bakekb_bsp2d_node *)b[4].address;
+	surfaces = (const struct bakekb_surface *)b[5].address;
+	edges = (const struct bakekb_edge *)b[6].address;
+	if (leaf_count <= 0 || surface_count <= 0 || edge_count <= 0 || vertex_count <= 0 || !leaves || !surfaces || !edges)
+		return;
+	surface_stamp = calloc(surface_count, sizeof(long));
+	edge_stamp = calloc(edge_count, sizeof(long));
+	vertex_stamp = calloc(vertex_count, sizeof(long));
+	surface_seen = calloc((surface_count + 7) / 8, 1);
+	stack = malloc((node_count + 2) * sizeof(long));
+	if (!surface_stamp || !edge_stamp || !vertex_stamp || !surface_seen || !stack)
+		goto done;
+	for (leaf = 0; leaf < leaf_count; leaf++)
+	{
+		unsigned long s = 0, e = 0, v = 0;
+		long r;
+
+		for (r = 0; r < leaves[leaf].reference_count; r++)
+		{
+			long index = leaves[leaf].first_reference + r, sp = 0, guard = node_count + 1;
+
+			if (index < 0 || index >= reference_count)
+				continue;
+			stack[sp++] = references[index].root_index;
+			while (sp > 0 && guard-- > 0)
+			{
+				int child = (int)stack[--sp];
+				long surface, edge, steps = 0;
+
+				if (child >= 0)
+				{
+					if (child >= 0 && child < node_count && sp + 2 <= node_count + 2)
+					{
+						stack[sp++] = nodes2d[child].children[0];
+						stack[sp++] = nodes2d[child].children[1];
+					}
+					continue;
+				}
+				surface = child & 0x7FFFFFFF;
+				if (surface >= surface_count || surface_stamp[surface] == leaf + 1)
+					continue;
+				surface_stamp[surface] = leaf + 1;
+				s++;
+				if (!(surface_seen[surface >> 3] & (1u << (surface & 7))))
+				{
+					surface_seen[surface >> 3] |= (unsigned char)(1u << (surface & 7));
+					distinct++;
+				}
+				edge = surfaces[surface].first_edge;
+				do
+				{
+					long reverse, vertex;
+
+					if (edge < 0 || edge >= edge_count)
+						break;
+					if (edge_stamp[edge] != leaf + 1)
+					{
+						edge_stamp[edge] = leaf + 1;
+						e++;
+					}
+					reverse = edges[edge].surfaces[1] == surface;
+					vertex = edges[edge].vertices[reverse];
+					if (vertex >= 0 && vertex < vertex_count && vertex_stamp[vertex] != leaf + 1)
+					{
+						vertex_stamp[vertex] = leaf + 1;
+						v++;
+					}
+					edge = edges[edge].edges[reverse];
+				}
+				while (edge != surfaces[surface].first_edge && ++steps < 64);
+			}
+		}
+		if (s)
+			used++;
+		sum_s += s;
+		sum_e += e;
+		sum_v += v;
+		if (s > max_s)
+			max_s = s;
+		if (e > max_e)
+			max_e = e;
+		if (v > max_v)
+			max_v = v;
+	}
+	over = sum_s - distinct;
+	platform_log("bakekb: bsp %08x leaves %ld used %ld surf sum %lu max %lu edge sum %lu max %lu vert sum %lu max %lu "
+		"surfdup %lu distinct %lu bakeB %lu (hdr %lu surf %lu edge %lu vert %lu)",
+		(unsigned int)collision_bsp, leaf_count, used, sum_s, max_s, sum_e, max_e, sum_v, max_v, over, distinct,
+		(unsigned long)leaf_count * 8 + sum_s * 20 + sum_e * 24 + sum_v * 16, (unsigned long)leaf_count * 8,
+		sum_s * 20, sum_e * 24, sum_v * 16);
+	platform_log("bakekb own: bsp %08x ownB %lu (b3n %lu b3p %lu lf %lu ref %lu b2n %lu surf %lu edge %lu vert %lu)",
+		(unsigned int)collision_bsp,
+		(unsigned long)b[0].count * 12 + b[1].count * 16 + leaf_count * 8 + reference_count * 8 + node_count * 20 +
+			surface_count * 12 + edge_count * 24 + vertex_count * 16,
+		(unsigned long)b[0].count * 12, (unsigned long)b[1].count * 16, (unsigned long)leaf_count * 8,
+		(unsigned long)reference_count * 8, (unsigned long)node_count * 20, (unsigned long)surface_count * 12,
+		(unsigned long)edge_count * 24, (unsigned long)vertex_count * 16);
+done:
+	free(surface_stamp);
+	free(edge_stamp);
+	free(vertex_stamp);
+	free(surface_seen);
+	free(stack);
+}
+
 void psp_scratch_census_bsp(const void *collision_bsp)
 {
 	static const char *const names[8] = {"bsp3d nodes", "bsp3d planes", "leaves", "bsp2d references", "bsp2d nodes",
