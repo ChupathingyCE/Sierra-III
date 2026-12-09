@@ -12140,10 +12140,19 @@ missing copy settles the frame in flight, so frames whose copies are all
 built pay one lookup a draw (geopretouch142 built on every draw and cost
 0.8-2.2 ms) */
 static int pretouch_me_busy(void);
+#if defined(PSP_DRAWBOX)
+/* d1-wide part 4, "drawbox old:": psp_ge_draw_level's calls by what the
+pretouch did, and the see-through fallback's level_stream_get calls by why */
+static unsigned long dbo_calls, dbo_built;
+static unsigned long dbo_fb_missed, dbo_fb_no_room, dbo_fb_other;
+#endif
 static void level_pretouch(const void *vertices, const void *lightmap_vertices, int vertex_count, unsigned int key)
 {
 	static int level_pretouch_on = -1;
 
+#if defined(PSP_DRAWBOX)
+	dbo_calls++;
+#endif
 	if (!PRETOUCHING() || !vertices || vertex_count <= 0)
 		return;
 	if (level_pretouch_on < 0)
@@ -12163,6 +12172,10 @@ static void level_pretouch(const void *vertices, const void *lightmap_vertices, 
 #endif
 	if (!level_stream_get(vertices, lightmap_vertices, vertex_count))
 		level_pretouch_missed++;
+#if defined(PSP_DRAWBOX)
+	else
+		dbo_built++;
+#endif
 }
 
 void psp_ge_draw_level(const void *vertices, const void *lightmap_vertices, int vertex_count,
@@ -22366,7 +22379,20 @@ static void psp_ge_queue_level_transparent_body(const void *vertices, int vertex
 	list LEVEL can't give (not its material, not pooled: wider than the
 	lattice reaches, b30's sea; no list room) takes the old copy as off
 	does, never dropped (d1rdsee3-emu: step 2 drew no sea) */
-	stream = drawbox_see_stream(vertices, indices, triangle_count);
+	{
+		unsigned long dbo_m = drawbox_see_missed, dbo_r = drawbox_see_no_room;
+
+		stream = drawbox_see_stream(vertices, indices, triangle_count);
+		if (!stream)
+		{
+			if (drawbox_see_missed != dbo_m)
+				dbo_fb_missed++;
+			else if (drawbox_see_no_room != dbo_r)
+				dbo_fb_no_room++;
+			else
+				dbo_fb_other++;
+		}
+	}
 	from_level = stream != NULL;
 #if defined(PSP_SEEDUMP)
 	seesite = 2;
@@ -30011,6 +30037,12 @@ static void frame_end_show(void)
 						DRAWBOX_SEE_ANSWER_VERTICES, drawbox_see_answer_past);
 				drawbox_see_missed = drawbox_see_past = drawbox_see_no_room = 0;
 				drawbox_see_answer_wide = drawbox_see_answer_past = 0;
+				/* d1-wide part 4: the old path's use in the window */
+				if (dbo_calls || dbo_fb_missed || dbo_fb_no_room || dbo_fb_other)
+					platform_log("drawbox old: %lu level draws asked: %lu copies built, %lu no room, %lu left (copy found, pretouch off or ME busy); see-through fallback to level_stream_get: %lu not LEVEL's, %lu no list room, %lu other",
+						dbo_calls, dbo_built, level_pretouch_missed, dbo_calls - dbo_built - level_pretouch_missed,
+						dbo_fb_missed, dbo_fb_no_room, dbo_fb_other);
+				dbo_calls = dbo_built = dbo_fb_missed = dbo_fb_no_room = dbo_fb_other = 0;
 				if (drawbox_flush_compact || drawbox_flush_unheld)
 					platform_log("drawbox see: %lu see-through level draws drawn from LEVEL's pool, %lu in floats (held origin not ge_eye)",
 						drawbox_flush_compact, drawbox_flush_unheld);
