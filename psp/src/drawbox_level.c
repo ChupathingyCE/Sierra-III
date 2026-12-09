@@ -2475,24 +2475,31 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 	/* d1-wide round 8 (a30's streak, c20's panels): "d1matold0", "d1matold1"
 	 * and "d1matold2" leave the first, middle or last third of the materials to
 	 * the old draw, "d1matoldall" every one, so a side where a fault goes names
-	 * its materials; "d1matlog" a line a material. Bake only */
+	 * its materials; "d1matlog" a line a material. Round 9: "d1matr0" to
+	 * "d1matr5" leave nine materials each, 0-8 to 45-53 (a30's streak is in
+	 * 0-53). Bake only */
 	{
+		static char const *const nine[6] = {"d1matr0", "d1matr1", "d1matr2", "d1matr3", "d1matr4", "d1matr5"};
 		int old0 = psp_keep("d1matold0"), old1 = psp_keep("d1matold1"), old2 = psp_keep("d1matold2");
 		int old_all = psp_keep("d1matoldall");
+		int old_nine[6], any_nine = 0;
 		long left = 0;
 
+		for (k = 0; k < 6; k++)
+			any_nine |= old_nine[k] = psp_keep(nine[k]);
 		for (k = 0; k < level.material_count; k++)
 		{
 			long third = k * 3 / level.material_count;
 
 			if (level.materials[k].drawn &&
-				(old_all || (third == 0 && old0) || (third == 1 && old1) || (third == 2 && old2)))
+				(old_all || (third == 0 && old0) || (third == 1 && old1) || (third == 2 && old2) ||
+					(k < 54 && old_nine[k / 9])))
 			{
 				level.materials[k].drawn = 0;
 				left++;
 			}
 		}
-		if (old0 || old1 || old2 || old_all)
+		if (old0 || old1 || old2 || old_all || any_nine)
 			platform_log("d1matold: %ld materials left to the old draw of %ld drawn", left, drawn);
 		drawn -= left;
 	}
