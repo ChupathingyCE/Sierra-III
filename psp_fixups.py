@@ -57867,8 +57867,9 @@ static unsigned char psp_s4_skipped[PSP_S4_MAXIMUM];
 /* s4 ladder (task s2-proto-a round 3: play differs at tick 874 though the matrices agree after the tail). Keep words
 s4in1..s4in4 (psp_s4_mode 1..4) do more of the lean body's rest in the loop, in the engine's order, leaving the
 remainder to S4: 1 pose + function values and colours, 2 + lights, 3 + children, 4 + post-processing (tail empty).
-s4probe logs each M-loop biped's node-matrix hash after the loop at game ticks 870-878, on or off */
+s4walk (psp_s4_probe) logs, on or off at game ticks 872-875, each M-loop biped's datum hash and its children's after its update and after the tail, and each object made */
 static int psp_s4_mode = 0, psp_s4_probe = 0;
+int psp_s4_where = -1; /* object_new's s4new line: the loop's k, 1000 in S4, -1 elsewhere */
 """),
 ("""		if (!psp_ep_defer(object_index, object))
 		{
@@ -57962,10 +57963,11 @@ static void psp_s4_arm(short k, struct object_header_datum *header)
 	{
 		psp_s4_on = psp_keep("bipedstage4pose") != 0;
 		psp_s4_mode = psp_keep("s4in4") ? 4 : psp_keep("s4in3") ? 3 : psp_keep("s4in2") ? 2 : psp_keep("s4in1") ? 1 : 0;
-		psp_s4_probe = psp_keep("s4probe") != 0;
+		psp_s4_probe = psp_keep("s4walk") != 0;
 	}
 	psp_s4_seen += psp_s4_on > 0;
 	psp_s4_curk = k;
+	psp_s4_where = k;
 	psp_s4_cur = psp_s4_on > 0 && psp_bipedstage_phase != 0 && psp_s4_count < PSP_S4_MAXIMUM &&
 		header->datum->object.parent_object_index == NONE ? psp_bipedstage_index[k] : NONE;
 }
@@ -58057,32 +58059,51 @@ static __attribute__((noinline)) void psp_s4_tail(void)
 	}
 }
 
-/* s4probe: each M-loop biped's node-matrix hash after the loop, game ticks 870-878 */
-static __attribute__((noinline)) void psp_s4_probe_log(void)
+/* s4walk (keep word, on or off; game ticks 872-875): a biped's datum hash and its children's, right after its
+update in the M loop ("s4walk") and again after the tail ("s4end"); s4new: an object made, with where (k in the loop,
+1000 in S4, -1 elsewhere) */
+static unsigned long psp_s4_hash(long object_index)
+{
+	struct object_header_datum *header = object_header_get(object_index);
+	unsigned char const *bytes = (unsigned char const *)header->datum;
+	unsigned long hash = 2166136261ul;
+	long b;
+
+	for (b = 0; b < header->data_size; b++)
+		hash = (hash ^ bytes[b]) * 16777619ul;
+	return hash;
+}
+
+static __attribute__((noinline)) void psp_s4_walk_log(const char *tag, short k, long object_index)
 {
 	struct object_header_datum *header;
 	long t = (long)game_time_get();
+	long child;
+	int n = 0;
+
+	if (psp_s4_probe <= 0 || t < 872 || t > 875 || !psp_bipedstage_live(k, &header))
+		return;
+	platform_psp_log("%s: t %ld k %d idx %08lx h %08lx", tag, t, (int)k, (unsigned long)object_index, psp_s4_hash(object_index));
+	for (child = header->datum->object.first_child_object_index; child != NONE && n++ < 8;
+		child = object_get(child)->object.next_object_index)
+		platform_psp_log("%s: c %08lx h %08lx", tag, (unsigned long)child, psp_s4_hash(child));
+}
+
+void psp_s4_new_log(long object_index)
+{
+	long t = (long)game_time_get();
+
+	if (psp_s4_probe > 0 && t >= 872 && t <= 875 && object_index != NONE)
+		platform_psp_log("s4new: t %ld idx %08lx type %d where %d", t, (unsigned long)object_index,
+			(int)object_header_get(object_index)->type, (int)psp_s4_where);
+}
+
+static __attribute__((noinline)) void psp_s4_end_log(void)
+{
 	short k;
 
-	if (t < 870 || t > 878)
-		return;
 	for (k = 0; k < psp_bipedstage_count; k++)
-	{
-		if (psp_bipedstage_live(k, &header))
-		{
-			long object_index = psp_bipedstage_index[k];
-			struct object_datum *object = header->datum;
-			long size = MIN((long)object->object.node_matrices.size, (long)(MAXIMUM_NODES_PER_MODEL * sizeof(real_matrix4x3)));
-			unsigned char const *bytes = (unsigned char const *)object_header_block_get(object_index, &object->object.node_matrices);
-			unsigned long hash = 2166136261ul;
-			long b;
-
-			for (b = 0; b < size; b++)
-				hash = (hash ^ bytes[b]) * 16777619ul;
-			platform_psp_log("s4probe: t %ld k %d idx %08lx dead %d nodes %ld mx %08lx", t, (int)k, (unsigned long)object_index,
-				TEST_FLAG(object->object.damage_flags, _object_dead_bit) != 0, size / (long)sizeof(real_matrix4x3), hash);
-		}
-	}
+		psp_s4_walk_log("s4end", k, psp_bipedstage_index[k]);
 }
 
 static void psp_bipedstage_run(void)
@@ -58092,23 +58113,40 @@ static void psp_bipedstage_run(void)
 			psp_object_update(psp_bipedstage_index[k], psp_bipedstage_absolute[k], header);
 """,
  """			else
-			psp_s4_arm(k, header), psp_object_update(psp_bipedstage_index[k], psp_bipedstage_absolute[k], header), psp_s4_cur = NONE;
+			psp_s4_arm(k, header), psp_object_update(psp_bipedstage_index[k], psp_bipedstage_absolute[k], header), psp_s4_cur = NONE,
+				psp_s4_walk_log("s4walk", k, psp_bipedstage_index[k]), psp_s4_where = -1;
 """),
 ("""	/* BIPEDMOVE 1c: a kept record whose solve didn't resume it written back */
 	box_ws_move_settle();
 """,
  """	if (psp_s4_on > 0)
 		psp_s4_window();
+	psp_s4_where = 1000;
 	if (psp_s4_count)
 	{
 		psp_s4_pose(); /* (FIXES_S4POSE) */
 		psp_s4_tail();
 		psp_s4_count = 0;
 	}
+	psp_s4_where = -1;
 	if (psp_s4_probe > 0)
-		psp_s4_probe_log();
+		psp_s4_end_log();
 	/* BIPEDMOVE 1c: a kept record whose solve didn't resume it written back */
 	box_ws_move_settle();
+"""),
+],
+"source/objects/objects.c#s4new": [
+("""	if (object_index==NONE && definition_index!=NONE)
+	{
+		char string[512];
+""",
+ """	{
+		extern void psp_s4_new_log(long object_index); /* (FIXES_S4POSE) s4walk's s4new line */
+		psp_s4_new_log(object_index);
+	}
+	if (object_index==NONE && definition_index!=NONE)
+	{
+		char string[512];
 """),
 ]}
 
