@@ -764,11 +764,36 @@ def port_definitions(names):
     return found
 
 
+
+# PSP_HEAPREC=1 (A48 recovery, lab task up-heaprec-a): these units also build
+# cold (-Os, no profile, out of the LTO link through lto_unit()). They are lab
+# page findings/heaprec-pick_2026-12-08.md's candidates: none of their
+# functions is in the main-CPU top 40 of the d1pme PSP runs, and >=90% of
+# their .text ran in none of b30_leg2, c20_leg2, b40_leg1 (emulator coverage,
+# heaprec-cov). Off: the list is not read
+HEAPREC = os.environ.get("PSP_HEAPREC", "") == "1"
+HEAPREC_UNITS = (
+    "source/rasterizer/xbox/rasterizer_xbox_transparent_geometry.c", "source/objects/widgets/flags.c",
+    "source/structures/structure_lens_flares.c", "source/rasterizer/xbox/rasterizer_xbox_water.c",
+    "source/rasterizer/xbox/rasterizer_xbox_active_camouflage.c", "source/units/unit_scripting_commands.c",
+    "source/memory/stack_memory_pool.c", "source/camera/dead_camera.c", "source/rasterizer/rasterizer_debug.c",
+    "source/rasterizer/xbox/rasterizer_xbox_plasma_energy.c", "source/rasterizer/xbox/rasterizer_xbox_screen_effect.c",
+    "source/rasterizer/xbox/rasterizer_xbox_shadows.c",
+    "source/rasterizer/xbox/shader_transparent_chicago_preprocessor.c", "source/camera/editor_flying_camera.c",
+    "source/ai/ai_profile.c", "source/rasterizer/xbox/rasterizer_xbox_errors.c", "source/structures/leaf_map.c",
+    "source/ai/actor_type_crew.c", "source/ai/actor_type_engineer.c", "source/ai/ai_debug.c",
+    "source/bitmaps/s3tc/s3tc.c", "source/camera/flying_camera.c",
+    "source/rasterizer/xbox/shader_transparent_generic_preprocessor.c", "source/camera/orbiting_camera.c",
+    "source/memory/array.c", "source/rasterizer/xbox/rasterizer_xbox_debug.c", "source/cseries/profile.c",
+    "source/ai/actor_types.c", "source/render/render_debug.c", "source/render/render_sky.c",
+    "source/structures/structure_detail_objects.c")
+
 def cold_code(rel):
     if os.environ.get("PSP_NO_COLD") or GAME_OPT != "-O2":
         return False
     r = rel.replace("\\", "/")
-    return (r.startswith(COLD_PREFIXES) and not r.startswith(COLD_KEEP_HOT)) or r in COLD_PORT_UNITS
+    return ((r.startswith(COLD_PREFIXES) and not r.startswith(COLD_KEEP_HOT)) or r in COLD_PORT_UNITS
+            or (HEAPREC and r in HEAPREC_UNITS))
 
 # PSP_NOINLINE=psp_ge,collision_bsp (recon only): the units whose path
 # contains one of these words are compiled with no inlining, so the cache
