@@ -11200,6 +11200,17 @@ int psp_ge_detail_frame(struct psp_ge_detail_frame_state *out)
 	return 1;
 }
 
+/* texture_levels_by_distance's frame inputs for LEVEL's base pass: pixels per
+unit (0: no slope, "mipauto" or a constant level), the mode and the bias */
+float psp_ge_base_level(int *mode, float *bias)
+{
+	if (mip_slope < 0)
+		mip_slope = !psp_keep("mipauto");
+	*mode = tex_level_mode;
+	*bias = tex_bias;
+	return mip_slope && tex_level_mode != GU_TEXTURE_CONST ? pixels_per_unit() : 0.0f;
+}
+
 /* a detail map's slope for a material drawn at uv_per_unit (texture_levels_by_distance's
 arithmetic, none of its pspgu calls); 0 when it isn't used */
 float psp_ge_detail_slope(float uv_per_unit, int width, int height, float scale, float pixels)
