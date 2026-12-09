@@ -57980,8 +57980,10 @@ static void psp_s4_arm(short k, struct object_header_datum *header)
 extern unsigned long get_random_seed(void);
 static __attribute__((noinline)) void psp_s4_seed(const char *tag, int i)
 {
-	if (psp_s4_probe > 0 && game_time_get() == 874)
-		platform_psp_log("s4seed: %s %d t 874 seed %08lx where %d ph %d", tag, i, get_random_seed(), (int)psp_s4_where, (int)psp_bipedstage_phase);
+	long t = (long)game_time_get();
+
+	if (psp_s4_probe > 0 && t >= 1180 && t <= 1183)
+		platform_psp_log("s4seed: %s %d t %ld seed %08lx where %d ph %d", tag, i, t, get_random_seed(), (int)psp_s4_where, (int)psp_bipedstage_phase);
 }
 
 /* s4pose, stage S4: the node matrices of every recorded biped, the lean body's block */
@@ -58117,7 +58119,7 @@ static __attribute__((noinline)) void psp_s4_walk_log(const char *tag, short k, 
 	long child;
 	int n = 0;
 
-	if (psp_s4_probe <= 0 || t < 872 || t > 875 || !psp_bipedstage_live(k, &header))
+	if (psp_s4_probe <= 0 || t < 1180 || t > 1183 || !psp_bipedstage_live(k, &header))
 		return;
 	platform_psp_log("%s: t %ld k %d idx %08lx h %08lx seed %08lx", tag, t, (int)k, (unsigned long)object_index, psp_s4_hash(object_index),
 		get_random_seed());
@@ -58156,7 +58158,7 @@ long psp_s4_tick(void) /* the game tick when s4walk is on and it is in the windo
 {
 	long t = (long)game_time_get();
 
-	return psp_s4_probe > 0 && t >= 872 && t <= 875 ? t : -1;
+	return psp_s4_probe > 0 && t >= 1180 && t <= 1183 ? t : -1; /* round 11: the window moved from 872-875 to the first parting at 1182 */
 }
 
 void psp_s4_new_log(long object_index)
@@ -58188,7 +58190,7 @@ __attribute__((noinline)) void psp_s4_draw(unsigned long before, unsigned long a
 {
 	long t = (long)game_time_get();
 
-	if (t == 874 && psp_s4_ndraw < 600)
+	if (psp_s4_tick() >= 0 && psp_s4_ndraw < 600)
 	{
 		psp_s4_ndraw++;
 		platform_psp_log("s4draw: t %ld n %d %08lx %08lx ra %08lx where %d k %d ph %d", t, psp_s4_ndraw, before, after,
