@@ -58272,6 +58272,7 @@ static void psp_mv_run(void *argument)
 	record->depth_most = (unsigned int)psp_mv->depth_most;
 	record->too_deep = (unsigned int)psp_mv->too_deep;
 	record->pvs_fallback = psp_mv->pvs_fallback;
+	record->pad_out[1] = (unsigned int)psp_mv->portal_steps; /* mevissteps: the walk's steps */
 	if (psp_mv_edram)
 	{
 		/* what the main CPU reads, out of the eDRAM (above) */
@@ -58625,6 +58626,11 @@ static unsigned long psp_ml_depth_most = 0, psp_ml_too_deep = 0;
 static unsigned int psp_ml_ticket, psp_ml_state_bytes;
 static unsigned long psp_ml_views, psp_ml_used, psp_ml_refused, psp_ml_busy, psp_ml_late, psp_ml_failed, psp_ml_wait_us,
 	psp_ml_wait_worst, psp_ml_waited, psp_ml_differ_clusters, psp_ml_differ_objects;
+/* mevissteps (keep word, off by default): the used views by the walk's steps;
+cycles kept in 16s so 300 views never wrap */
+static int psp_ml_steps_on = 0;
+static long psp_ml_steps_t0 = 0;
+static unsigned long psp_ml_sb_views[6], psp_ml_sb_steps[6], psp_ml_sb_cl[6], psp_ml_sb_ob[6];
 
 /* this CPU's copies of lines the ME wrote, dropped before they are read. It
 never writes the copies' state or the record after the push (the push writes
@@ -58648,6 +58654,7 @@ int psp_mevisland_push(void)
 		psp_ml_check = psp_ml_on && psp_keep("mevislandcheck");
 		psp_ml_always = psp_ml_on && (psp_keep("mevislandalways") || psp_ml_check);
 		psp_ml_probe = psp_ml_on && psp_keep("mevisprobe");
+		psp_ml_steps_on = psp_ml_on && psp_keep("mevissteps");
 		psp_ml_state_bytes = PSP_MV_STATE_BYTES;
 		if (psp_ml_on)
 			platform_psp_log("mevisland: the frame's visibility made on the ME and used%s",
@@ -58813,6 +58820,16 @@ void psp_mevisland_collect(void)
 	psp_pvs_fallback = (boolean)psp_mv_record->pvs_fallback;
 	psp_ml_objects_ready = 1;
 	psp_ml_used++;
+	if (psp_ml_steps_on)
+	{
+		unsigned int steps = psp_mv_record->pad_out[1];
+		int b = steps < 10 ? 0 : steps < 30 ? 1 : steps < 60 ? 2 : steps < 100 ? 3 : steps <= 160 ? 4 : 5;
+
+		psp_ml_sb_views[b]++;
+		psp_ml_sb_steps[b] += steps;
+		psp_ml_sb_cl[b] += psp_mv_record->cycles_clusters >> 4;
+		psp_ml_sb_ob[b] += psp_mv_record->cycles_objects >> 4;
+	}
 	psp_ml_wait_avg = psp_ml_wait_avg ? (psp_ml_wait_avg * 7 + waited * 8) / 8 : waited * 8;
 	if (!psp_ml_always && ++psp_ml_since_check >= PSP_ML_CHECK)
 	{
@@ -58873,6 +58890,7 @@ int psp_mevisland_objects(long *indices, short *count)
 	return 1;
 }
 
+long game_time_get(void);
 /* render.c, at the window's end */
 void psp_mevisland_settle(void)
 {
@@ -58899,6 +58917,33 @@ void psp_mevisland_settle(void)
 			psp_ml_wait_us / 1000.0 / psp_ml_views, psp_ml_waited, psp_ml_wait_worst / 1000.0, psp_ml_depth_most,
 			low ? (PSP_MV_STACK - low * 4) / 1024 : 0, PSP_MV_STACK / 1024, psp_ml_here, psp_ml_rests, psp_ml_probes_back,
 			psp_ml_main_avg / 8000.0, psp_ml_wait_avg / 8000.0, psp_ml_always ? "; mevislandalways: every view pushed" : "");
+		if (psp_ml_steps_on)
+		{
+			float per = psp_me_cycles_per_us(), v[6][4], tv = 0, ts = 0;
+			long now = game_time_get();
+			int b;
+
+			if (per <= 0.0f)
+				per = 1.0f;
+			for (b = 0; b < 6; b++)
+			{
+				float n = psp_ml_sb_views[b] ? (float)psp_ml_sb_views[b] : 1.0f;
+
+				tv += (float)psp_ml_sb_views[b];
+				ts += (float)psp_ml_sb_steps[b];
+				v[b][0] = (float)psp_ml_sb_views[b];
+				v[b][1] = (float)psp_ml_sb_steps[b] / n;
+				v[b][2] = (float)psp_ml_sb_cl[b] * 16.0f / per / n;
+				v[b][3] = (float)psp_ml_sb_ob[b] * 16.0f / per / n;
+			}
+			platform_psp_log("mevissteps: ticks %ld; ME %.1f cycles a us; views %.0f, steps %.0f (%.1f a view); views/steps/cl us/ob us a view: 0-9 %.0f/%.1f/%.1f/%.1f; 10-29 %.0f/%.1f/%.1f/%.1f; 30-59 %.0f/%.1f/%.1f/%.1f; 60-99 %.0f/%.1f/%.1f/%.1f; 100-160 %.0f/%.1f/%.1f/%.1f; 161+ %.0f/%.1f/%.1f/%.1f",
+				now - psp_ml_steps_t0, per, tv, ts, tv > 0.0f ? ts / tv : 0.0f,
+				v[0][0], v[0][1], v[0][2], v[0][3], v[1][0], v[1][1], v[1][2], v[1][3], v[2][0], v[2][1], v[2][2], v[2][3],
+				v[3][0], v[3][1], v[3][2], v[3][3], v[4][0], v[4][1], v[4][2], v[4][3], v[5][0], v[5][1], v[5][2], v[5][3]);
+			psp_ml_steps_t0 = now;
+			for (b = 0; b < 6; b++)
+				psp_ml_sb_views[b] = psp_ml_sb_steps[b] = psp_ml_sb_cl[b] = psp_ml_sb_ob[b] = 0;
+		}
 		if (psp_ml_check)
 			platform_psp_log("mevislandcheck: differing from the main CPU's own: clusters %lu, objects %lu (last 300 views)",
 				psp_ml_differ_clusters, psp_ml_differ_objects);
