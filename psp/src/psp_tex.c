@@ -2708,6 +2708,16 @@ void psp_tex_me_memo_forget(void)
 {
 	tex_me_memo.key = 0;
 }
+#ifdef PSP_DRAWBOX
+/* d1-glow: the level pass's lists bind textures behind the memos' backs (their
+bind slots), so a bind between them must be sent */
+void psp_tex_memo_forget(void)
+{
+	memo_key = 0;
+	if (ME_MEMO_HERE())
+		tex_me_memo.key = 0;
+}
+#endif
 unsigned long psp_tex_binds_memo = 0, psp_tex_binds_sent = 0;
 /* "gereadskind" (psp_ge.c sets the switch and reports): each bind sent of a
 texture in main RAM, its texels and palette, and whether it's the texture's

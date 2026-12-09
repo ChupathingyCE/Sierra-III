@@ -12425,6 +12425,90 @@ void *psp_ge_list_take(int bytes)
 	return list_take(bytes);
 }
 
+/* d1-glow: a LEVEL material's two glow colours this window as the old draw
+takes them (psp_ge_level_glow), its glow maps (the shader's address | 2 and
+| 3) marked for the replay. Main CPU, as the pass is written down */
+void psp_ge_level_glow_colors(const void *shader, const float *primary, const float *secondary, unsigned int out[2])
+{
+	unsigned int primary_key = (unsigned int)shader | 2, secondary_key = (unsigned int)shader | 3;
+
+	out[0] = abgr_from_rgb(primary) & 0xFFFFFF;
+	out[1] = abgr_from_rgb(secondary) & 0xFFFFFF;
+	if (out[0] && psp_tex_has(primary_key))
+		GE_PRETOUCH(primary_key, TXPT_GLOW);
+	if (out[1] && psp_tex_has(secondary_key))
+		GE_PRETOUCH(secondary_key, TXPT_GLOW);
+}
+
+/* d1-glow: level_glow_pass (self-illumination added over what the draw left,
+depth equal, fading to nothing in the fog) for one of LEVEL's chunks, which
+only the old level draw ran. Called after the chunk's list and detail passes,
+the GE still on the material's matrix: the same triangles through the base
+pool (kept and the cut's pieces for a crossing chunk, kept NULL: the whole
+run) at the material's uv scale and the base pass's offset (the caller sets
+the base slope). Leaves blend and texture off, scale 1, offset 0, depth
+GEQUAL and unmasked, the frame's fog, colour white */
+void psp_tex_memo_forget(void);
+void psp_ge_level_chunk_glow(const void *shader, const unsigned int colors[2], const float uv_scale[2],
+	const float uv_offset[2], const void *base_pool, const unsigned short *indices, unsigned int index_count, const unsigned short *kept,
+	unsigned int kept_count, const void *corners, unsigned int corner_count)
+{
+	const unsigned short *draw = kept ? kept : indices;
+	unsigned int count = kept ? kept_count : index_count, at;
+	int which, begun = 0;
+
+	if (level_glow_off < 0)
+	{
+		level_glow_off = psp_keep("nolevelglow");
+		if (level_glow_off)
+			platform_log("GE: nolevelglow: level self-illumination left out");
+	}
+	if (!kept || !corners)
+		corner_count = 0;
+	if (level_glow_off || (count == 0 && corner_count == 0))
+		return;
+	for (which = 0; which < 2; which++)
+	{
+		if (!colors[which])
+			continue;
+		psp_tex_memo_forget();
+		if (!psp_tex_bind((unsigned int)shader | (2 + which), NULL))
+			continue;
+		if (!begun)
+		{
+			sceGuSendCommandi(0x1e /* texture */, 1);
+			sceGuTexFunc(GU_TFX_MODULATE, GU_TCC_RGB);
+			sceGuTexWrap(GU_REPEAT, GU_REPEAT);
+			sceGuTexScale(uv_scale[0], uv_scale[1]);
+			sceGuTexOffset(uv_offset[0], uv_offset[1]);
+			sceGuDepthFunc(GU_EQUAL);
+			sceGuDepthMask(GU_TRUE);
+			sceGuFog(fog_near, fog_far, 0xFF000000);
+			sceGuBlendFunc(GU_ADD, GU_FIX, GU_FIX, 0xFFFFFF, 0xFFFFFF);
+			sceGuSendCommandi(0x21 /* blend */, 1);
+			begun = 1;
+		}
+		sceGuColor(0xFF000000 | colors[which]);
+		for (at = 0; at < count; at += 65535u)
+			sceGuDrawArray(GU_TRIANGLES, GU_TEXTURE_16BIT | GU_VERTEX_16BIT | GU_INDEX_16BIT | GU_TRANSFORM_3D,
+				(int)(count - at > 65535u ? 65535u : count - at), draw + at, base_pool);
+		if (corner_count)
+			sceGuDrawArray(GU_TRIANGLES, GU_TEXTURE_32BITF | GU_VERTEX_32BITF | GU_TRANSFORM_3D, (int)corner_count, NULL,
+				corners);
+		level_glow_passes++;
+	}
+	if (!begun)
+		return;
+	sceGuSendCommandi(0x21 /* blend */, 0);
+	sceGuSendCommandi(0x1e /* texture */, 0);
+	sceGuTexScale(1.0f, 1.0f);
+	sceGuTexOffset(0.0f, 0.0f);
+	sceGuFog(fog_near, fog_far, fog_color);
+	sceGuDepthMask(GU_FALSE);
+	sceGuDepthFunc(GU_GEQUAL);
+	sceGuColor(0xFFFFFFFF);
+}
+
 /* d1-wide cause 2: submerged_pass (the planar fog below the plane) for one of
 LEVEL's chunks. Only the old level draw ran it, so once b30's sea floor was
 pooled it came out unfogged (d1wide-emu4 on: 0 "level draws below the plane").

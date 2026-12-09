@@ -31,6 +31,7 @@
 struct structure_bsp;
 void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index) { (void)bsp; (void)bsp_index; }
 void drawbox_level_free(void) {}
+void drawbox_level_glow_time(float seconds) { (void)seconds; }
 void drawbox_level_pass(short const *clusters, long cluster_count) { (void)clusters; (void)cluster_count; }
 void drawbox_level_pass_prepare(short const *clusters, long cluster_count) { (void)clusters; (void)cluster_count; }
 void drawbox_level_pass_counts(unsigned long counts[13]) { counts[0] = counts[1] = counts[2] = counts[3] = counts[4] = counts[5] = counts[6] = counts[7] = counts[8] = counts[9] = counts[10] = counts[11] = counts[12] = 0; }
@@ -143,6 +144,11 @@ unsigned int psp_geo_level_stride(void);
 int psp_tex_slot_words(unsigned int key, unsigned int *w, unsigned int *address, int *has_alpha);
 unsigned int psp_ge_fog_color_now(void);
 void psp_ge_fog_dist_now(float *near_d, float *far_d);
+extern real periodic_function_evaluate(short function, real input);
+void psp_ge_level_glow_colors(void const *shader, float const *primary, float const *secondary, unsigned int out[2]);
+void psp_ge_level_chunk_glow(void const *shader, unsigned int const colors[2], float const uv_scale[2],
+	float const uv_offset[2], void const *base_pool, unsigned short const *indices, unsigned int index_count, unsigned short const *kept,
+	unsigned int kept_count, void const *corners, unsigned int corner_count);
 void psp_ge_level_chunk_submerged(unsigned short const *indices, unsigned int index_count, void const *base_pool,
 	float const compact_origin[3], float step, float const *low, float const *high, unsigned short const *kept,
 	unsigned int kept_count, void const *corners, unsigned int corner_count, int dither_off);
@@ -218,6 +224,11 @@ struct drawbox_material
 	/* d1-normals: count words, the pack's normal word a vertex (its word 3,
 	 * as psp_ge.c's level_stream_get keeps it in stream->normals) */
 	unsigned int normals_at;
+	/* d1-glow: its environment shader when that has a self-illumination map
+	 * (NULL: none), and the two glow colours this window (the prepare's,
+	 * read uncached by the pass) */
+	char const *glow_shader;
+	unsigned int glow_color[2];
 };
 
 /* d1-pass step 4b: a lightmap's materials block (the tag's, in memory) and
@@ -631,6 +642,33 @@ static void chunk_uv_offset(struct drawbox_chunk const *chunk, struct drawbox_ma
 		offset[axis] = -floorf((float)(low[axis] + high[axis]) * (0.5f / 32768.0f) * material->uv_scale[axis] + 0.5f);
 }
 
+/* d1-glowwalk: the glow pass's texture offset each frame, chunk_uv_offset's
+ * formula over 8 sampled indices (step index_count/8+1) instead of every one
+ * (c20 draws ~42 glow chunks a frame). Any whole number of repeats draws the
+ * same under REPEAT, so the sample's middle need only be near the chunk's; 0
+ * under d1nouvoff, as the base's */
+static void glow_uv_offset(struct drawbox_chunk const *chunk, struct drawbox_material const *material, float offset[2])
+{
+	short const *pool = (short const *)(level.block + material->base_at);
+	unsigned short const *index = (unsigned short const *)(level.block + chunk->index_at);
+	int low[2] = {32767, 32767}, high[2] = {-32768, -32768}, axis;
+	unsigned int i, step = chunk->index_count / 8 + 1;
+
+	offset[0] = offset[1] = 0.0f;
+	if (bake_nouvoff)
+		return;
+	for (i = 0; i < chunk->index_count; i += step)
+		for (axis = 0; axis < 2; axis++)
+		{
+			int q = pool[5 * index[i] + axis];
+
+			if (q < low[axis]) low[axis] = q;
+			if (q > high[axis]) high[axis] = q;
+		}
+	for (axis = 0; axis < 2; axis++)
+		offset[axis] = -floorf((float)(low[axis] + high[axis]) * (0.5f / 32768.0f) * material->uv_scale[axis] + 0.5f);
+}
+
 static unsigned int bake_list(struct drawbox_chunk *chunk, unsigned int *w, unsigned int cull, unsigned int front)
 {
 	struct drawbox_material const *material = &level.materials[chunk->material];
@@ -721,7 +759,8 @@ static unsigned int bake_list(struct drawbox_chunk *chunk, unsigned int *w, unsi
  * has one) and its alpha test (+40 bit 0); the lightmap key is the BSP's
  * lightmap page's bitmap, as structure_render_lightmaps begins it, and only
  * when the material's lightmap vertices follow its own. The detail and glow
- * states that draw also sets are per frame and not baked here */
+ * states that draw also sets are per frame and not baked here (the glow's
+ * colours: glow_refresh) */
 static void material_state(struct structure_bsp const *bsp, struct structure_lightmap const *lightmap,
 	struct structure_material const *material, int lit, struct drawbox_material *out)
 {
@@ -731,6 +770,9 @@ static void material_state(struct structure_bsp const *bsp, struct structure_lig
 	unsigned int r = 96 + ((hash >> 8) & 0x7F), g = 96 + ((hash >> 16) & 0x7F), b = 80 + ((hash >> 24) & 0x5F);
 
 	out->color = 0xFF000000u | (b << 16) | (g << 8) | r;
+	/* d1-glow: psp_fixups.py's lit test (type 3 at +36, the map's index at +608) */
+	out->glow_shader = shader && *(short const *)(shader + 36) == 3 && *(long const *)(shader + 608) != NONE ? shader : NULL;
+	out->glow_color[0] = out->glow_color[1] = 0;
 	out->base_key = 0;
 	out->alpha_tested = 0;
 	if (shader && *(short const *)(shader + 36) == 3)
@@ -1294,6 +1336,42 @@ static unsigned int scratch_list(struct drawbox_chunk const *chunk, struct drawb
 	return (unsigned int)list;
 }
 
+/* d1-glow: the game's time for the glows' periodic functions, set by
+ * structure_render.c before the pass (psp_fixups.py, FIXES_DRAWBOX) */
+static float glow_time;
+
+void drawbox_level_glow_time(float seconds)
+{
+	glow_time = seconds;
+}
+
+/* d1-glow: a material's two glow colours this window, psp_fixups.py's lightmap
+ * draw word for word (each between its off colour at +424 and on colour at
+ * +412 by the function at +436 of (time + phase at +444) / period at +440, the
+ * secondary's 60 bytes on), written back for the pass */
+static void glow_refresh(struct drawbox_material *material)
+{
+	char const *definition = material->glow_shader;
+	float colours[2][3] = { { 0.0f, 0.0f, 0.0f }, { 0.0f, 0.0f, 0.0f } };
+	int which, channel;
+
+	for (which = 0; which < 2; which++)
+	{
+		float const *on = (float const *)(definition + 412 + 60 * which), *off = on + 3;
+		float period = *(float const *)(definition + 440 + 60 * which);
+		float value;
+
+		if (period == 0.0f)
+			continue;
+		value = periodic_function_evaluate(*(short const *)(definition + 436 + 60 * which),
+			(glow_time + *(float const *)(definition + 444 + 60 * which)) / period);
+		for (channel = 0; channel < 3; channel++)
+			colours[which][channel] = off[channel] + (on[channel] - off[channel]) * value;
+	}
+	psp_ge_level_glow_colors(definition, colours[0], colours[1], material->glow_color);
+	sceKernelDcacheWritebackRange(material->glow_color, sizeof(material->glow_color));
+}
+
 void drawbox_level_pass_prepare(short const *clusters, long cluster_count)
 {
 	long i;
@@ -1346,6 +1424,8 @@ void drawbox_level_pass_prepare(short const *clusters, long cluster_count)
 				detail_slot_refresh(material->detail_slot_at[0]);
 				detail_slot_refresh(material->detail_slot_at[1]);
 			}
+			if (material->glow_shader)
+				glow_refresh(&level.materials[chunk->material]);
 			/* round 3 (2a): counted here; the pass cuts it (2b, scratch_list),
 			 * testing again where it runs */
 			if (level.boxes && chunk_crosses(chunk, material))
@@ -1550,6 +1630,7 @@ void drawbox_level_pass(short const *clusters, long cluster_count)
 		for (; chunk < end; chunk++)
 		{
 			unsigned int at;
+			float slope;
 
 			if (chunk->pass != DRAWBOX_PASS_OPAQUE || chunk->list_at == DRAWBOX_NONE || chunk->list_words == 0)
 				continue;
@@ -1571,11 +1652,11 @@ void drawbox_level_pass(short const *clusters, long cluster_count)
 			scratch_cut.kept = NULL;
 			if (!pass_nocut && level.boxes && chunk_crosses(chunk, material))
 				at = scratch_list(chunk, material);
+			slope = 0.0f;
 			if (base->on)
 			{
-				float slope = psp_ge_detail_slope(material->uv_per_unit, (int)(material->base_size >> 16),
+				slope = psp_ge_detail_slope(material->uv_per_unit, (int)(material->base_size >> 16),
 					(int)(material->base_size & 0xffffu), 1.0f, base->pixels);
-
 				if (slope > 0.0f)
 					sceGuSendCommandi(GE_TEX_SLOPE, (int)(ge_float(slope) & 0xffffffu));
 				sceGuSendCommandi(GE_TEX_LEVEL,
@@ -1597,6 +1678,33 @@ void drawbox_level_pass(short const *clusters, long cluster_count)
 				}
 				else
 					pass_counts.detail_far++;
+			}
+			/* d1-glow: after the detail passes, as the old draw */
+			if (material->glow_shader)
+			{
+				unsigned int const *colors = (unsigned int const *)((unsigned int)material->glow_color | 0x40000000u);
+
+				if (colors[0] || colors[1])
+				{
+					/* as level_glow_pass: the base's coordinates (uv_shift: an
+					 * offset of whole repeats from 8 sampled indices, 0 under
+					 * d1nouvoff) and its level of detail (the base slope);
+					 * detail left the frame's mode */
+					float uv_offset[2];
+
+					glow_uv_offset(chunk, material, uv_offset);
+					if (slope > 0.0f)
+					{
+						sceGuSendCommandi(GE_TEX_SLOPE, (int)(ge_float(slope) & 0xffffffu));
+						sceGuSendCommandi(GE_TEX_LEVEL, (int)(level_mode_word(GE_LEVEL_SLOPE, base->bias) & 0xffffffu));
+					}
+					psp_ge_level_chunk_glow(material->glow_shader, colors, material->uv_scale, uv_offset,
+						level.block + material->base_at, (unsigned short const *)(level.block + chunk->index_at),
+						chunk->index_count, scratch_cut.kept, scratch_cut.kept ? scratch_cut.kept_count : 0,
+						scratch_cut.kept ? scratch_cut.corners[0] : NULL, scratch_cut.kept ? scratch_cut.corner_count : 0);
+					if (slope > 0.0f)
+						sceGuSendCommandi(GE_TEX_LEVEL, (int)(level_mode_word(base->mode, base->bias) & 0xffffffu));
+				}
 			}
 			submerged_chunk(chunk, material, base->dither_sub);
 		}
