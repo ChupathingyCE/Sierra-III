@@ -142,6 +142,7 @@ int psp_geo_pack_read(unsigned int address, void *to, unsigned int size);
 unsigned int psp_geo_level_stride(void);
 int psp_tex_slot_words(unsigned int key, unsigned int *w, unsigned int *address, int *has_alpha);
 unsigned int psp_ge_fog_color_now(void);
+void psp_ge_fog_dist_now(float *near_d, float *far_d);
 int psp_tex_size(unsigned int key, int *width, int *height);
 /* d1-detail: psp_ge.c's (psp_ge_detail_frame) */
 struct psp_ge_detail_frame_state
@@ -1346,7 +1347,7 @@ static void send_prims(unsigned int count)
  * list left VTYPE compact, CULL 0 and ALPHA_TEST 0, which these keep. Returns
  * the maps drawn */
 static int detail_chunk(struct drawbox_chunk const *chunk, struct drawbox_material const *material,
-	struct psp_ge_detail_frame_state const *frame)
+	struct psp_ge_detail_frame_state const *frame, unsigned int const *fog_restore)
 {
 	int which, drawn = 0;
 
@@ -1399,7 +1400,7 @@ static int detail_chunk(struct drawbox_chunk const *chunk, struct drawbox_materi
 	}
 	if (drawn)
 	{
-		unsigned int words[2];
+		unsigned int const *words = fog_restore;
 
 		sceGuSendCommandi(GE_BLEND, 0);
 		sceGuSendCommandi(GE_DEPTH_MASK, 0);
@@ -1408,7 +1409,6 @@ static int detail_chunk(struct drawbox_chunk const *chunk, struct drawbox_materi
 		sceGuSendCommandi(GE_TEX_SCALE_V, (int)(ge_float(1.0f) & 0xffffffu));
 		sceGuSendCommandi(GE_TEXTURE, 0);
 		sceGuSendCommandi(GE_TEX_LEVEL, (int)(level_mode_word(frame->base_mode, frame->base_bias) & 0xffffffu));
-		fog_words(words, frame->fog_near, frame->fog_far);
 		sceGuSendCommandi(GE_FOG1, (int)(words[0] & 0xffffffu));
 		sceGuSendCommandi(GE_FOG2, (int)(words[1] & 0xffffffu));
 		send_address(GE_CALL, level.fog_slot);
@@ -1423,10 +1423,14 @@ void drawbox_level_pass(short const *clusters, long cluster_count)
 	struct psp_ge_detail_frame_state const *frame =
 		(struct psp_ge_detail_frame_state const *)((unsigned int)&detail_frame | 0x40000000u);
 	int detail = *(int const *)((unsigned int)&detail_on | 0x40000000u);
+	unsigned int fog_restore[2];
+	float fog_n, fog_f;
 
 	if (!level.chunks)
 		return;
 	fog_slot_refresh();
+	psp_ge_fog_dist_now(&fog_n, &fog_f);
+	fog_words(fog_restore, fog_n, fog_f);
 	for (i = 0; i < cluster_count; i++)
 	{
 		struct drawbox_cluster const *cluster;
@@ -1471,7 +1475,7 @@ void drawbox_level_pass(short const *clusters, long cluster_count)
 			{
 				if (chunk_detail_near(chunk, material, frame->far_d))
 				{
-					int drawn = detail_chunk(chunk, material, frame);
+					int drawn = detail_chunk(chunk, material, frame, fog_restore);
 
 					pass_counts.detail_chunks += drawn > 0;
 					pass_counts.detail_draws += (unsigned long)drawn;

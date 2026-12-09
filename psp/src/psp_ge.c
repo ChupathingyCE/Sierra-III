@@ -4980,6 +4980,14 @@ unsigned int psp_ge_fog_color_now(void)
 {
 	return fog_color;
 }
+
+/* d1-wide: the fog's two distances as psp_ge_fog last set them, read in the
+ * pass itself (the detail restore: the prepare's copy can be a window old) */
+void psp_ge_fog_dist_now(float *near_d, float *far_d)
+{
+	*near_d = fog_near;
+	*far_d = fog_far;
+}
 #endif
 
 /* build 116: the window's planar fog (above), called just before psp_ge_fog
