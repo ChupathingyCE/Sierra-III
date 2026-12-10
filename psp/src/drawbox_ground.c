@@ -79,7 +79,7 @@ static struct
 	long up_count, failed;
 	/* after ground_end */
 	unsigned char *entries;      /* 24 x up + 12 x class */
-	float *entry_xy;             /* E * 2, by the order written (scratch) */
+	unsigned int *entry_code;    /* E: ground_code(x, y), by the order written (scratch) */
 	unsigned int *vertex_map;    /* vertices: that order + 1, 0 not in the class (scratch) */
 	unsigned int *leaf_key;      /* L */
 	unsigned char *leaf_count;   /* L: up << 4 | class, each at most 15 */
@@ -144,7 +144,7 @@ void ground_free(void)
 	ground_list_free(&ground.up_adds);
 	ground_list_free(&ground.class_adds);
 	GROUND_FREE(ground.entries);
-	GROUND_FREE(ground.entry_xy);
+	GROUND_FREE(ground.entry_code);
 	GROUND_FREE(ground.vertex_map);
 	GROUND_FREE(ground.leaf_key);
 	GROUND_FREE(ground.leaf_count);
@@ -382,6 +382,31 @@ static int ground_sort_compare(void const *a, void const *b)
 	return ca < cb ? -1 : ca > cb;
 }
 
+/* the leaves ground_node will write for sorted codes [from, to) at depth:
+ * the same split, counting only */
+static long ground_leaves_of(struct ground_sort_record const *sorted, long from, long to, int depth)
+{
+	long n = to - from, up = 0, e, leaves = 0;
+	int q, shift = 30 - 2 * depth;
+
+	if (n <= 0)
+		return 0;
+	for (e = from; e < to; e++)
+		up += !(sorted[e].at & GROUND_AT_CLASS);
+	if ((up <= GROUND_LEAF_MOST && n - up <= GROUND_LEAF_MOST) || depth == GROUND_DEPTH_MOST)
+		return 1;
+	for (q = 0; q < 4; q++)
+	{
+		long end = from;
+
+		while (end < to && (long)((sorted[end].code >> shift) & 3u) == q)
+			end++;
+		leaves += ground_leaves_of(sorted, from, end, depth + 1);
+		from = end;
+	}
+	return leaves;
+}
+
 /* sorted codes [from, to) under the node at depth with path key: a leaf, or
  * its four quadrants in order */
 static void ground_node(struct ground_sort_record const *sorted, long from, long to, int depth, unsigned int key)
@@ -428,8 +453,7 @@ static void ground_node(struct ground_sort_record const *sorted, long from, long
 					memcpy(entry + 20, &u->lightmap_uv, 4);
 				}
 				ground.entry_bytes += a_up ? GROUND_UP_BYTES : GROUND_CLASS_BYTES;
-				ground.entry_xy[2 * ground.written] = a->x;
-				ground.entry_xy[2 * ground.written + 1] = a->y;
+				ground.entry_code[ground.written] = sorted[e].code;
 				ground.vertex_map[ground.pool_offset[kk] + i] = (unsigned int)(++ground.written);
 			}
 		if (up > GROUND_LEAF_MOST || class_n > GROUND_LEAF_MOST)
@@ -468,7 +492,7 @@ void ground_end(void)
 	struct ground_sort_record *sorted;
 	float high[2];
 	unsigned int bytes;
-	long class_count;
+	long class_count, leaves;
 	unsigned long index_bytes;
 
 	if (!ground_on)
@@ -500,22 +524,9 @@ void ground_end(void)
 	bytes = (unsigned int)count * sizeof(*sorted);
 	sorted = (struct ground_sort_record *)ground_take(bytes);
 	class_count = count - ground.up_count;
-	ground.entries = (unsigned char *)ground_take((unsigned int)(ground.up_count * GROUND_UP_BYTES +
-		class_count * GROUND_CLASS_BYTES));
-	ground.entry_xy = (float *)ground_take((unsigned int)count * 8);
-	ground.vertex_map = (unsigned int *)ground_take((unsigned int)total * 4);
-	/* at most one leaf an entry */
-	ground.leaf_key = (unsigned int *)ground_take((unsigned int)count * 4);
-	ground.leaf_count = (unsigned char *)ground_take((unsigned int)count);
-	ground.leaf_first = (unsigned int *)ground_take((unsigned int)count * 4);
-	ground.leaf_up = (unsigned short *)ground_take((unsigned int)count * 2);
-	ground.leaf_class = (unsigned short *)ground_take((unsigned int)count * 2);
-	if (!sorted || !ground.entries || !ground.entry_xy || !ground.vertex_map || !ground.leaf_key || !ground.leaf_count ||
-		!ground.leaf_first || !ground.leaf_up || !ground.leaf_class)
+	if (!sorted)
 	{
-		GROUND_FREE(sorted);
-		ground_give_up("the cells", bytes + (unsigned int)(ground.up_count * GROUND_UP_BYTES + class_count *
-			GROUND_CLASS_BYTES + count * (8 + 13)) + (unsigned int)total * 4);
+		ground_give_up("the cells' sort", bytes);
 		return;
 	}
 	for (e = 0; e < count; e++)
@@ -528,6 +539,26 @@ void ground_end(void)
 	}
 	ground.entry_count = count;
 	qsort(sorted, (size_t)count, sizeof(*sorted), ground_sort_compare);
+	/* the leaf arrays are taken at the true leaf count, not one an entry
+	 * (s1fcells-emu2: c20 bsp 2's leaf_up at count x 2 failed at 64 MB) */
+	leaves = ground_leaves_of(sorted, 0, count, 0);
+	ground.entries = (unsigned char *)ground_take((unsigned int)(ground.up_count * GROUND_UP_BYTES +
+		class_count * GROUND_CLASS_BYTES));
+	ground.entry_code = (unsigned int *)ground_take((unsigned int)count * 4);
+	ground.vertex_map = (unsigned int *)ground_take((unsigned int)total * 4);
+	ground.leaf_key = (unsigned int *)ground_take((unsigned int)leaves * 4);
+	ground.leaf_count = (unsigned char *)ground_take((unsigned int)leaves);
+	ground.leaf_first = (unsigned int *)ground_take((unsigned int)leaves * 4);
+	ground.leaf_up = (unsigned short *)ground_take((unsigned int)leaves * 2);
+	ground.leaf_class = (unsigned short *)ground_take((unsigned int)leaves * 2);
+	if (!ground.entries || !ground.entry_code || !ground.vertex_map || !ground.leaf_key || !ground.leaf_count ||
+		!ground.leaf_first || !ground.leaf_up || !ground.leaf_class)
+	{
+		GROUND_FREE(sorted);
+		ground_give_up("the cells", bytes + (unsigned int)(ground.up_count * GROUND_UP_BYTES + class_count *
+			GROUND_CLASS_BYTES + count * 4 + leaves * 13) + (unsigned int)total * 4);
+		return;
+	}
 	/* the leaves write the entries, the map and the x, y */
 	ground_node(sorted, 0, count, 0, 0u);
 	GROUND_FREE(sorted);
@@ -567,7 +598,7 @@ int ground_ask(long k, int vertex_index, unsigned long frame, int have, unsigned
 		return 1;
 	}
 	id = ((unsigned int)k << 20) | (unsigned int)vertex_index;
-	code = ground_code(ground.entry_xy[2 * (slot - 1)], ground.entry_xy[2 * (slot - 1) + 1]);
+	code = ground.entry_code[slot - 1];
 	/* the last leaf whose key is at or below the point's code */
 	lo = 0;
 	hi = ground.leaves - 1;
