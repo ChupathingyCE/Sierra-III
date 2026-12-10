@@ -5092,6 +5092,26 @@ static volatile int boot_frozen = 0;
 /* the buffer being drawn (relative to VRAM), swapped each frame */
 static void *draw_buffer = (void *)0;
 static unsigned long frames = 0, draws_this_frame = 0, triangles_this_frame = 0;
+#ifdef PSP_DRAWBOX
+/* s1f-src round 12 (under "gecontent"): the swaps counted, a load's frames
+apart from the game's, and the buffer the level pass drew into on the last
+shot's frame; screenshot() prints them */
+static unsigned int flips_all, flips_load, flips_since_load, flips_level_fbp;
+
+static void flip_count(int loading)
+{
+	flips_all++;
+	if (loading)
+	{
+		flips_load++;
+		flips_since_load = 0;
+		return;
+	}
+	if (!flips_since_load++ && flips_load && GECONTENT_HEAD[0])
+		(platform_log)("flip: load frames ended at frame %lu flips %u loadflips %u draw %08x", frames, flips_all,
+			flips_load, (unsigned int)draw_buffer);
+}
+#endif
 
 /* the frame in hand, for log lines that name one (phasemark, psp_platform.c) */
 unsigned long psp_ge_frame_number(void)
@@ -6855,6 +6875,9 @@ static void show3_ask(void)
 	psp_display_hold = 1;
 	draw_buffer = sceGuSwapBuffers();
 	psp_display_hold = 0;
+#ifdef PSP_DRAWBOX
+	flip_count(0);
+#endif
 	show2_asked = 1;
 	sceKernelWakeupThread(inflight_thread);
 }
@@ -13091,6 +13114,9 @@ static void __attribute__((noinline, cold)) gecontent_frame_end(int shot, unsign
 			used += snprintf(line + used, sizeof(line) - used, " st%02x:%u:%08x", k * 32, g->st_n[k], g->st_h[k]);
 		platform_log("gecontent: shot %d part 0 passes %u words %u unended %u%s", shots, g->passes, g->words,
 			g->unended, line);
+		/* round 12: 0x9c, the frame buffer pointer at the level pass's first
+		word; all ones with no level pass this frame */
+		flips_level_fbp = g->passes ? g->pass_value[0x9c - 0x80] & 0xFFFFFFu : 0xFFFFFFFFu;
 		for (k = 0; g->passes && k < 32; k++)
 		{
 			const struct gecontent_set *set = &g->pass_set[k];
@@ -30208,6 +30234,9 @@ void psp_ge_loading_frame(const struct psp_loading_view *view)
 	if (loading_shots > 0 && loading_frames % (unsigned long)loading_shots == 1)
 		screenshot();
 	draw_buffer = sceGuSwapBuffers();
+#ifdef PSP_DRAWBOX
+	flip_count(1);
+#endif
 }
 
 /* the settle (phase 1): over the level's first view, inside its open frame
@@ -30347,6 +30376,24 @@ static void screenshot(void)
 		sceIoDclose(folder);
 	}
 	snprintf(path, sizeof(path), PSP_DATA_ROOT "/shots/shot%03d_t%d.bmp", number, (int)seconds);
+#ifdef PSP_DRAWBOX
+	if (GECONTENT_HEAD[0])
+	{
+		/* s1f-src round 12: src, what this shot reads; draw, the swap's draw
+		buffer now; shown, what the display scans; level, where the level pass
+		of the last gecontent shot drew. src and draw and level are offsets in
+		VRAM but src, an address */
+		extern long psp_game_time_peek(void);
+		void *shown = NULL;
+		int width = 0, format = 0;
+
+		sceDisplayGetFrameBuf(&shown, &width, &format, 0);
+		(platform_log)("flip: shot%03d frame %lu time %ld flips %u loadflips %u sinceload %u src %08x asked %08x draw %08x "
+			"shown %08x level %06x", number, show_frame_number, psp_game_time_peek(), flips_all, flips_load,
+			flips_since_load, (unsigned int)frame, (unsigned int)shot_buffer, (unsigned int)draw_buffer,
+			(unsigned int)shown, flips_level_fbp);
+	}
+#endif
 #if defined(PSP_SEEDUMP)
 	/* which stream frame a shot shows, to set it beside the dump's 301 and 601 */
 	platform_log("seedump: shot%03d stream_frame %u frames %lu", number, (unsigned int)ge_hot.stream_frame, frames);
@@ -30706,7 +30753,12 @@ static void show_picture(int show3)
 	if (show3)
 		psp_display_release(); /* (the swap's pointers moved at the ask) */
 	else
+	{
 		draw_buffer = sceGuSwapBuffers();
+#ifdef PSP_DRAWBOX
+		flip_count(0);
+#endif
+	}
 	frame_end_us[1] += sceKernelGetSystemTimeLow() - mark;
 	/* build 118: how long each frame stayed on the screen, in display
 	refreshes (60 a second): frames are shown at refreshes, so a frame
