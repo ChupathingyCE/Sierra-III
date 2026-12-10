@@ -847,12 +847,37 @@ static void material_state(struct structure_bsp const *bsp, struct structure_lig
  * pack's stand-in) and the camera's step copies them into a fixed page pool.
  * (2) each cluster's portal neighbours, from the bake: cluster c's are
  * neighbours[neighbour_at[c] .. neighbour_at[c + 1]) (malloc'd, freed with the
- * spans) */
+ * spans). (3) the pool: one malloc of S1STEP_POOL_KB in 4 KB pages (lead rule
+ * 3, r2) on a 16-byte step, its owner map (1 B a page: 0 free, 1 held, 2 freed
+ * but last frame's lists may still read it) in the same malloc past the pages;
+ * kept for the map, freed at drawbox_level_free. Per cluster {first page,
+ * pages, last frame in the camera's PVS, held, want (1 the camera's PVS, 2 a
+ * neighbour's), no room this step}. (4) the step: s1step_frame, from
+ * drawbox_level_pass_prepare. (5) the counts, since the map began */
+#define S1STEP_POOL_KB 1440
+#define S1STEP_PAGE 4096u
+#define S1STEP_PAGES (S1STEP_POOL_KB * 1024u / S1STEP_PAGE)
+#define S1STEP_PACE 6 /* neighbours' spans copied a frame (lead 02:0x rule 1) */
+struct s1step_cluster
+{
+	unsigned short first, pages;
+	unsigned long last;
+	unsigned char held, want, no_room, pad;
+};
 static struct
 {
 	short *neighbours;
 	unsigned int *neighbour_at;
+	char *pool_raw, *pool;
+	unsigned char *owner;
+	struct s1step_cluster *clusters;
+	long camera;
+	int on, pending;
+	unsigned int used;
+	unsigned long steps, held, copied, copied_bytes, evicted, quiet, late, no_room, most;
 } s1step;
+static void s1step_line(void);
+static void s1step_frame(void);
 
 /* s1-draw: the kept spans freed (every free under if: free(NULL) stops this
  * build, lesson free-null-any-close), from both the full free and the release
@@ -861,8 +886,22 @@ static void s1draw_free(void)
 {
 	long c;
 
+	/* s1-step (5): the line before the frees (a switch's release, the map's
+	 * free); the pool's held pages freed, not yet past the GE's quiet */
+	if (s1step.on)
+	{
+		s1step_line();
+		for (c = 0; c < (long)S1STEP_PAGES; c++)
+			if (s1step.owner[c] == 1)
+				s1step.owner[c] = 2;
+		s1step.used = 0;
+		s1step.held = 0;
+		s1step.on = 0;
+	}
+	DRAWBOX_FREE(s1step.clusters);
 	DRAWBOX_FREE(s1step.neighbours);
 	DRAWBOX_FREE(s1step.neighbour_at);
+	s1step.clusters = NULL;
 	s1step.neighbours = NULL;
 	s1step.neighbour_at = NULL;
 
@@ -888,6 +927,9 @@ void drawbox_level_free(void)
 		platform_log("bakesteps: free, allocated %08x, level at %08x, %u bytes", (unsigned int)level.allocated,
 			(unsigned int)&level, (unsigned int)sizeof(level));
 	s1draw_free();
+	/* s1-step (3): the pool is the map's, its counts with it */
+	DRAWBOX_FREE(s1step.pool_raw);
+	memset(&s1step, 0, sizeof(s1step));
 	DRAWBOX_FREE(level.allocated);
 	DRAWBOX_FREE(level.runs);
 	if (steps)
@@ -1537,6 +1579,11 @@ void drawbox_level_pass_prepare(short const *clusters, long cluster_count)
 	base_level.dither_det = !pass_dither_det && psp_ge_layer_dither_off();
 	base_level.dither_sub = !pass_dither_sub && psp_ge_layer_dither_off();
 	sceKernelDcacheWritebackRange(&base_level, sizeof(base_level));
+	/* s1-step (4): the camera's step, as stepunion sees it below, taken before
+	 * the clusters so this frame's span_list is the one the pass and the
+	 * counts read */
+	if (s1step.on)
+		s1step_frame();
 	for (i = 0; i < cluster_count; i++)
 	{
 		struct drawbox_cluster const *cluster;
@@ -1590,7 +1637,11 @@ void drawbox_level_pass_prepare(short const *clusters, long cluster_count)
 
 				s1draw_counts.chunks++;
 				if (!span)
+				{
+					/* s1-step (5): late, drawn from the block */
+					s1step.late += s1step.on;
 					continue;
+				}
 				if (!pass_nocut && level.boxes && chunk_crosses(chunk, material))
 					s1draw_counts.cut++;
 				else
@@ -1610,6 +1661,8 @@ void drawbox_level_pass_prepare(short const *clusters, long cluster_count)
 			"spans kept KB %u B %u, no memory %u", pass_counts.frames, s1draw_counts.spans, s1draw_counts.chunks,
 			s1draw_counts.narrow, s1draw_counts.lit, s1draw_counts.cut, s1draw_counts.kept / 1024, s1draw_counts.kept,
 			s1draw_counts.no_memory);
+	if (s1step.on && pass_counts.frames % 300 == 0)
+		s1step_line();
 	if (heldset_on)
 	{
 		if (held_clusters > heldset_most.clusters)
@@ -2807,6 +2860,222 @@ static void s1step_neighbours(struct structure_bsp *bsp, short bsp_index)
 		(unsigned int)((level.cluster_count + 1) * sizeof(unsigned int) + room * sizeof(short)));
 }
 
+/* s1-step (3): the pool (once a map) and this bsp's cluster table; on only when
+ * the neighbours, the table and the pool are all there, else every chunk draws
+ * from the block (the spans stay unplaced) */
+static void s1step_begin(short bsp_index)
+{
+	unsigned int bytes = (unsigned int)level.cluster_count * sizeof(struct s1step_cluster);
+
+	if (!s1step.neighbours || !s1step.neighbour_at || level.cluster_count <= 0)
+		return;
+	if (!s1step.pool_raw)
+	{
+		s1step.pool_raw = (char *)malloc(S1STEP_PAGES * S1STEP_PAGE + 15 + S1STEP_PAGES);
+		if (!s1step.pool_raw)
+		{
+			platform_log("s1step: bsp %d: no memory for the %u KB pool, drawn from the block", (int)bsp_index,
+				(unsigned int)S1STEP_POOL_KB);
+			return;
+		}
+		s1step.pool = (char *)DRAWBOX_ALIGN((unsigned int)s1step.pool_raw);
+		s1step.owner = (unsigned char *)(s1step.pool + S1STEP_PAGES * S1STEP_PAGE);
+		memset(s1step.owner, 0, S1STEP_PAGES);
+	}
+	s1step.clusters = (struct s1step_cluster *)malloc(bytes);
+	if (!s1step.clusters)
+	{
+		platform_log("s1step: bsp %d: no memory for %ld clusters' table, drawn from the block", (int)bsp_index,
+			level.cluster_count);
+		return;
+	}
+	memset(s1step.clusters, 0, bytes);
+	s1step.camera = -1;
+	s1step.pending = 0;
+	s1step.on = 1;
+	platform_log("s1step: bsp %d: pool %u KB in %u pages at %08x, clusters' table %u B", (int)bsp_index,
+		(unsigned int)S1STEP_POOL_KB, (unsigned int)S1STEP_PAGES, (unsigned int)s1step.pool, bytes);
+}
+
+/* the first run of pages free (a page freed this step counts free), first fit;
+ * -1 for none */
+static long s1step_run(unsigned int pages)
+{
+	unsigned int at, run = 0;
+
+	for (at = 0; at < S1STEP_PAGES; at++)
+	{
+		run = s1step.owner[at] == 1 ? 0 : run + 1;
+		if (run == pages)
+			return (long)(at + 1 - pages);
+	}
+	return -1;
+}
+
+/* cluster c let go: its chunks' span_list entries to 0 first, written back
+ * (the pass may be the ME's replay), then its pages freed, owed a quiet */
+static void s1step_evict(long c)
+{
+	struct drawbox_cluster const *cluster = &level.clusters[c];
+	struct s1step_cluster *held = &s1step.clusters[c];
+	unsigned int n, end = cluster->first_chunk + cluster->chunk_count;
+
+	if (end > (unsigned int)level.chunk_count)
+		end = (unsigned int)level.chunk_count;
+	for (n = cluster->first_chunk; n < end; n++)
+		level.span_list[n] = 0;
+	if (end > cluster->first_chunk)
+		sceKernelDcacheWritebackRange(level.span_list + cluster->first_chunk,
+			(end - cluster->first_chunk) * sizeof(unsigned int));
+	memset(s1step.owner + held->first, 2, held->pages);
+	s1step.used -= held->pages;
+	held->held = 0;
+	s1step.held--;
+	s1step.evicted++;
+}
+
+/* cluster c's kept span copied into a page run and placed there; no run free:
+ * the least recently in the camera's PVS of the held clusters outside it is
+ * evicted (for a neighbour's copy, only one outside W) and the run sought
+ * again; none left: counted no room, left on the block this step. 1 copied */
+static int s1step_copy(long c)
+{
+	extern int psp_ge_level_quiet(void);
+	struct s1step_cluster *held = &s1step.clusters[c];
+	struct s1span_header header;
+	char *span, *to;
+	unsigned int pages, n;
+	long at, b, oldest;
+
+	if (held->held || held->no_room || !level.spans[c])
+		return 0;
+	span = (char *)DRAWBOX_ALIGN((unsigned int)level.spans[c]);
+	memcpy(&header, span, sizeof header);
+	pages = (header.bytes + S1STEP_PAGE - 1) / S1STEP_PAGE;
+	while ((at = pages <= S1STEP_PAGES ? s1step_run(pages) : -1) < 0)
+	{
+		oldest = -1;
+		for (b = 0; b < level.cluster_count && pages <= S1STEP_PAGES; b++)
+			if (s1step.clusters[b].held && s1step.clusters[b].want != 1 && (held->want == 1 || !s1step.clusters[b].want) &&
+				(oldest < 0 || s1step.clusters[b].last < s1step.clusters[oldest].last))
+				oldest = b;
+		if (oldest < 0)
+		{
+			held->no_room = 1;
+			s1step.no_room++;
+			return 0;
+		}
+		s1step_evict(oldest);
+	}
+	/* pages freed this step: last frame's lists may still CALL them (lesson
+	 * ge-reuse-wait), so the frame's waits are taken once, and every freed
+	 * page is past them */
+	if (memchr(s1step.owner + at, 2, pages))
+	{
+		psp_ge_level_quiet();
+		s1step.quiet++;
+		for (n = 0; n < S1STEP_PAGES; n++)
+			if (s1step.owner[n] == 2)
+				s1step.owner[n] = 0;
+	}
+	to = s1step.pool + (unsigned int)at * S1STEP_PAGE;
+	memcpy(to, span, header.bytes);
+	s1span_place(to, (unsigned int)to, level.span_list + level.clusters[c].first_chunk);
+	if (header.chunk_count)
+		sceKernelDcacheWritebackRange(level.span_list + level.clusters[c].first_chunk,
+			header.chunk_count * sizeof(unsigned int));
+	memset(s1step.owner + at, 1, pages);
+	held->first = (unsigned short)at;
+	held->pages = (unsigned short)pages;
+	held->held = 1;
+	s1step.held++;
+	s1step.used += pages;
+	if (s1step.used > s1step.most)
+		s1step.most = s1step.used;
+	s1step.copied++;
+	s1step.copied_bytes += header.bytes;
+	return 1;
+}
+
+/* s1-step (4), each pass frame: where the camera changes cluster (stepunion's
+ * test), W = PVS(c) plus PVS(n) of every portal neighbour n; held clusters
+ * outside W evicted, PVS(c)'s missing copied at once, the neighbours' then
+ * S1STEP_PACE a frame (the bsp's first frame: W whole) */
+static void s1step_frame(void)
+{
+	long camera = psp_stepunion_cluster(), b, limit = S1STEP_PACE;
+	unsigned int i;
+
+	if (camera >= 0 && camera < level.cluster_count && camera != s1step.camera)
+	{
+		if (s1step.camera < 0)
+			limit = level.cluster_count;
+		else
+			s1step.steps++;
+		s1step.camera = camera;
+		for (b = 0; b < level.cluster_count; b++)
+		{
+			struct s1step_cluster *held = &s1step.clusters[b];
+
+			held->want = 0;
+			held->no_room = 0;
+			if (scenario_test_pvs((short)camera, (short)b))
+			{
+				held->want = 1;
+				held->last = pass_counts.frames;
+				continue;
+			}
+			for (i = s1step.neighbour_at[camera]; i < s1step.neighbour_at[camera + 1]; i++)
+				if (scenario_test_pvs(s1step.neighbours[i], (short)b))
+				{
+					held->want = 2;
+					break;
+				}
+		}
+		for (b = 0; b < level.cluster_count; b++)
+			if (s1step.clusters[b].held && !s1step.clusters[b].want)
+				s1step_evict(b);
+		for (b = 0; b < level.cluster_count; b++)
+			if (s1step.clusters[b].want == 1)
+				s1step_copy(b);
+		s1step.pending = 1;
+	}
+	if (!s1step.pending)
+		return;
+	s1step.pending = 0;
+	for (b = 0; b < level.cluster_count; b++)
+	{
+		struct s1step_cluster const *held = &s1step.clusters[b];
+
+		if (held->want != 2 || held->held || held->no_room || !level.spans[b])
+			continue;
+		if (limit-- <= 0)
+		{
+			s1step.pending = 1;
+			break;
+		}
+		s1step_copy(b);
+	}
+}
+
+/* s1-step (5): the line, every 300 pass frames and before the frees */
+static void s1step_line(void)
+{
+	unsigned int at, run = 0, largest = 0;
+
+	for (at = 0; at < S1STEP_PAGES; at++)
+	{
+		run = s1step.owner[at] == 1 ? 0 : run + 1;
+		if (run > largest)
+			largest = run;
+	}
+	platform_log("s1step: bsp %d frames %lu steps %lu held %lu KB %u pages free %u largest run %u copied %lu KB %lu "
+		"evicted %lu quiet waits %lu late %lu no room %lu pool most KB %lu", (int)level.bsp_index, pass_counts.frames,
+		s1step.steps, s1step.held, s1step.used * (S1STEP_PAGE / 1024), (unsigned int)S1STEP_PAGES - s1step.used,
+		largest, s1step.copied, s1step.copied_bytes / 1024, s1step.evicted, s1step.quiet, s1step.late, s1step.no_room,
+		s1step.most * (S1STEP_PAGE / 1024));
+}
+
 void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 {
 	struct structure_lightmap *lightmap;
@@ -3520,7 +3789,10 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 					s1span_print(bsp_index);
 					/* s1-step (2): only over kept spans (s1draw's) */
 					if (level.spans && psp_keep("s1step"))
+					{
 						s1step_neighbours(bsp, bsp_index);
+						s1step_begin(bsp_index);
+					}
 				}
 				heldset_most.clusters = heldset_most.kb = 0;
 				heldset_on = 1;
