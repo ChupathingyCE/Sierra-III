@@ -18556,10 +18556,10 @@ void psp_ge_forget_level(void)
 		copy_free(level_streams[index].compact_base);
 		copy_free(level_streams[index].compact_lightmap);
 	}
-#else
-	(void)index;
-#endif
 	memset(level_streams, 0, sizeof(level_streams));
+#else
+	(void)index; /* level_streams: nothing writes it under PSP_DRAWBOX, so it stays zero */
+#endif
 	vram_vertex_next = 0; /* build 103 */
 	/* build 64: the overlays' on-a-wall answers belong to this BSP */
 	overlay_backing_forget();

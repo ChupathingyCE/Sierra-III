@@ -59006,6 +59006,47 @@ if os.environ.get("PSP_DRAWBOX", "") == "1" and os.environ.get("PSP_DRAWBOX_HOOK
 		/* a flat color per shader, from its address (psp_fixups.py) */
 """))
 
+# d1-delete step 4 (PSP_DRAWBOX=1, with or without PSP_DRAWBOX_HOOKS: psp/src
+# is built -DPSP_DRAWBOX either way, so psp_ge_draw_level and
+# psp_ge_level_detail are gone from psp_ge.c, drawbox_d1.list): the engine's
+# level entry stops calling them. psp_environment_draw (APPEND, the draw
+# primitives) is left out, and the lightmap draw's two calls (the detail
+# state and the draw) are taken from FIXES' rasterizer.c text, the values
+# they took kept as (void) so nothing else in the block moves. The see-through
+# pair (psp_environment_transparent) waits for the foreman's call. The
+# structure_render rows of drawbox_d1.list are all 'stays' (D2/D3), so none is
+# skipped here. Without PSP_DRAWBOX the engine text is untouched
+if os.environ.get("PSP_DRAWBOX", "") == "1":
+    def _drawbox_cut(text, old, new, what):
+        if text.count(old) != 1:
+            sys.exit("psp_fixups: FIXES_DRAWBOX: %s found %d times, not once" % (what, text.count(old)))
+        return text.replace(old, new)
+
+    _rel = "source/rasterizer/xbox/rasterizer_xbox_draw_primitives.c"
+    _head = "void psp_environment_draw(\n"
+    _tail = "/* the level triangles a dynamic light reaches (build 29) */\n"
+    _text = APPEND[_rel]
+    if _text.count(_head) != 1 or _text.count(_tail) != 1 or _text.index(_head) > _text.index(_tail):
+        sys.exit("psp_fixups: FIXES_DRAWBOX: psp_environment_draw's text not found once in " + _rel)
+    APPEND[_rel] = (_text[:_text.index(_head)] +
+        "/* psp_environment_draw: left out under PSP_DRAWBOX (d1-delete; psp_fixups.py) */\n\n" +
+        _text[_text.index(_tail):])
+    _rel = "source/rasterizer/rasterizer.c"
+    _at = [i for i, (old, new) in enumerate(FIXES[_rel]) if "psp_environment_draw(dynamic_triangle_buffer_index" in new]
+    if len(_at) != 1:
+        sys.exit("psp_fixups: FIXES_DRAWBOX: the lightmap draw's fix found %d times, not once" % len(_at))
+    _old, _new = FIXES[_rel][_at[0]]
+    _new = _drawbox_cut(_new,
+        "\t\t\tpsp_ge_level_detail(keys[0], scales[0][0], scales[0][1], keys[1], scales[1][0], scales[1][1]);\n",
+        "\t\t\t(void)keys; (void)scales; /* psp_ge_level_detail: gone under PSP_DRAWBOX (d1-delete) */\n",
+        "psp_ge_level_detail's call")
+    _new = _drawbox_cut(_new,
+        "\t\tpsp_environment_draw(dynamic_triangle_buffer_index, first_triangle_index, triangle_count, vertex_buffer,\n"
+        "\t\t\t0xFF000000 | (b << 16) | (g << 8) | r, base_key, psp_lightmap_key, alpha_tested);\n",
+        "\t\t(void)r; (void)g; (void)b; (void)base_key; (void)alpha_tested; /* psp_environment_draw: gone under PSP_DRAWBOX (d1-delete) */\n",
+        "psp_environment_draw's call")
+    FIXES[_rel][_at[0]] = (_old, _new)
+
 # The units only the multiplayer build compiles (psp_build.py's
 # MULTIPLAYER_UNITS and INTERNET_UNITS). While multiplayer is left out (Sheepdog01,
 # 2026-10-21), a campaign build reports their anchors that no longer match
