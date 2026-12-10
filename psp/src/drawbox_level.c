@@ -54,6 +54,7 @@ int drawbox_level_draw_words(struct drawbox_material const *material, const void
 { (void)material; (void)pool; (void)uv_scale; (void)matrix_words; return 0; }
 int drawbox_level_compact_copy(struct drawbox_material const *material, int lowest, int highest, void *room)
 { (void)material; (void)room; return highest < lowest ? 0 : highest - lowest + 1; }
+int drawbox_level_s1readers(void) { return 0; }
 void drawbox_level_origin(float origin[3]) { origin[0] = origin[1] = origin[2] = 0.0f; }
 unsigned int drawbox_level_normal(struct drawbox_material const *material, int index) { (void)material; (void)index; return 0; }
 int drawbox_level_compact_origin(struct drawbox_material const *material, float origin[3], float *step)
@@ -1079,6 +1080,7 @@ static int s1fetch_reading(void);
 /* s1-draw: the kept spans freed (every free under if: free(NULL) stops this
  * build, lesson free-null-any-close), from both the full free and the release
  * a bsp switch and every bake begin with, before they clear level */
+static unsigned long s1readers_number_bytes, s1readers_home_far; /* s1-readers (1), (2): below */
 static void s1draw_free(void)
 {
 	long c;
@@ -1124,6 +1126,8 @@ static void s1draw_free(void)
 	if (level.span_parts) /* the drawbox heap stops on free(NULL) */
 		DRAWBOX_FREE(level.span_parts);
 	level.span_parts = NULL;
+	if (level.homes) /* s1-readers (4): the bsp's line first */
+		psp_ge_s1readers_line((int)level.bsp_index, level.home_bytes, s1readers_number_bytes, s1readers_home_far);
 	if (level.homes) /* s1-readers (2) */
 		DRAWBOX_FREE(level.homes);
 	level.homes = NULL;
@@ -3192,9 +3196,12 @@ static void s1readers_homes_take(short bsp_index)
 	{
 		level.home_bytes = total * sizeof(unsigned int);
 		memset(level.homes, 0xff, level.home_bytes);
+		/* s1-readers (4): the ME's readers (gemeon) read it uncached */
+		sceKernelDcacheWritebackRange(level.homes, level.home_bytes);
 		platform_log("s1readers: bsp %d: home table %u B for %u pool vertices", (int)bsp_index, level.home_bytes, total);
 	}
 	sceKernelDcacheWritebackRange(level.materials, (unsigned int)level.material_count * sizeof *level.materials);
+	sceKernelDcacheWritebackRange(&s1readers, sizeof(s1readers)); /* s1-readers (4): set for the ME */
 }
 
 /* s1-readers (2): placed chunk n's pool numbers into the home table (set:
@@ -3204,13 +3211,15 @@ static void s1readers_homes_take(short bsp_index)
  * call it after s1span_place writes them and before s1step_evict clears them.
  * The part sits at ALIGN(index end), its slots the vertex half / COMPACT_BYTES,
  * and the indices are 8-bit exactly when the slots are 256 or fewer (as
- * s1span_place's narrow). The table is the CPU's: decode reads it cached */
+ * s1span_place's narrow). s1-readers (4): the entries it changed are written
+ * back, as the see, shadow and light readers run on the ME under gemeon and
+ * read the table uncached (s1readers_home_vertex) */
 static void s1readers_home(unsigned int n, int set)
 {
 	struct drawbox_chunk const *chunk;
 	struct drawbox_material const *pool;
 	unsigned short const *numbers;
-	unsigned int vertices, indices, slots, k, *home;
+	unsigned int vertices, indices, slots, k, *home, low = 0xffffffffu, high = 0;
 
 	if (!level.homes || !level.span_parts || n >= (unsigned int)level.chunk_count)
 		return;
@@ -3241,7 +3250,13 @@ static void s1readers_home(unsigned int n, int set)
 			home[v] = n << 16 | k;
 		else if (!set && home[v] != DRAWBOX_NONE && home[v] >> 16 == n)
 			home[v] = DRAWBOX_NONE;
+		else
+			continue;
+		if (v < low) low = v;
+		if (v > high) high = v;
 	}
+	if (low <= high)
+		sceKernelDcacheWritebackRange(home + low, (high - low + 1) * sizeof(unsigned int));
 }
 
 static void s1block_parts_take(short bsp_index)
@@ -5914,21 +5929,35 @@ struct drawbox_material const *drawbox_level_find(const void *vertices)
 /* s1-readers (3): pool vertex index's compact copy in a held span, by the home
  * table (s1-readers (2)): span_parts[2 chunk] + slot x COMPACT_BYTES, the
  * span's vertex part (the base half when lit); NULL when no held span has it,
- * or with no table (home_at is unset without one: level.homes is tested first) */
+ * or with no table (home_at is unset without one: level.homes is tested first).
+ * s1-readers (4): the see, shadow and light readers run on the ME under gemeon,
+ * whose cache may hold an older frame's lines of the table, the parts or a
+ * page a span left: all three read through the uncached view (the main CPU
+ * writes each back: s1readers_home, s1span_place, s1step_evict) */
 static char const *s1readers_home_vertex(struct drawbox_material const *material, unsigned int index)
 {
-	unsigned int word, chunk;
+	unsigned int word, chunk, vertices;
 
 	if (!level.homes || !level.span_parts || material->home_at == DRAWBOX_NONE ||
 		index >= (unsigned int)material->count)
 		return NULL;
-	word = level.homes[material->home_at + index];
+	word = ((unsigned int const *)((unsigned int)level.homes | 0x40000000u))[material->home_at + index];
 	if (word == DRAWBOX_NONE)
 		return NULL;
 	chunk = word >> 16;
-	if (chunk >= (unsigned int)level.chunk_count || !level.span_parts[2 * chunk])
+	if (chunk >= (unsigned int)level.chunk_count)
 		return NULL;
-	return (char const *)level.span_parts[2 * chunk] + (word & 0xffffu) * DRAWBOX_COMPACT_BYTES;
+	vertices = ((unsigned int const *)((unsigned int)level.span_parts | 0x40000000u))[2 * chunk];
+	if (!vertices)
+		return NULL;
+	return (char const *)((vertices | 0x40000000u) + (word & 0xffffu) * DRAWBOX_COMPACT_BYTES);
+}
+
+/* s1-readers (4): 1 under "s1block3b" (with "s1block"): psp_ge.c's readers
+ * skip the bake swap and drawboxcmp, and take their pool from a compact copy */
+int drawbox_level_s1readers(void)
+{
+	return s1readers_on();
 }
 
 int drawbox_level_decode(struct drawbox_material const *material, int index, float out[5])
