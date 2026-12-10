@@ -21997,6 +21997,8 @@ static struct level_stream *drawbox_see_fill(struct drawbox_material const *mate
 			memset(v, 0, sizeof v);
 			gaps = 1;
 		}
+		if (!room)
+			continue; /* s1-readers (13): a light copy under s1block3b keeps no floats */
 		room[i - lowest].u = v[0];
 		room[i - lowest].v = v[1];
 		room[i - lowest].x = v[2];
@@ -22007,7 +22009,7 @@ static struct level_stream *drawbox_see_fill(struct drawbox_material const *mate
 		drawbox_see_gaps++;
 	memset(copy, 0, sizeof(*copy));
 	copy->source = material;
-	copy->base = room - lowest;
+	copy->base = room ? room - lowest : NULL;
 	copy->count = (int)highest + 1;
 	if (s1readers && compact)
 		copy->compact_base = (struct compact_vertex *)((char *)compact - lowest * DRAWBOX_COMPACT_BYTES);
@@ -22019,7 +22021,7 @@ static struct level_stream *drawbox_see_fill(struct drawbox_material const *mate
 steps); NULL when not s1block3b, the caller's NULL room passed on. Its unheld
 counts by reader, on the 's1readers:' line */
 static unsigned long drawbox_see_unheld, drawbox_answer_unheld, drawbox_shadow_unheld_s1, drawbox_light_unheld_s1;
-static unsigned long drawbox_bake_skipped, drawbox_light_normals_nonzero;
+static unsigned long drawbox_bake_skipped, drawbox_light_normals_nonzero, drawbox_light_nofloat;
 
 static void *drawbox_compact_room(void *room, unsigned int lowest, unsigned int highest)
 {
@@ -22035,13 +22037,13 @@ void psp_ge_s1readers_line(int bsp, unsigned long home_bytes, unsigned long numb
 	unsigned long rehomed)
 {
 	platform_log("s1readers: bsp %d home KB %lu pool numbers KB %lu (far %lu) unheld see %lu answer %lu shadow %lu "
-		"light %lu bake_skipped %lu normals %lu gaps %lu rehomed %lu undrawn %lu", bsp, (home_bytes + 1023) / 1024,
-		(number_bytes + 1023) / 1024, home_far, drawbox_see_unheld, drawbox_answer_unheld, drawbox_shadow_unheld_s1,
-		drawbox_light_unheld_s1, drawbox_bake_skipped, drawbox_light_normals_nonzero, drawbox_see_gaps, rehomed,
-		drawbox_see_undrawn);
+		"light %lu bake_skipped %lu normals %lu gaps %lu rehomed %lu undrawn %lu light_nofloat %lu", bsp,
+		(home_bytes + 1023) / 1024, (number_bytes + 1023) / 1024, home_far, drawbox_see_unheld, drawbox_answer_unheld,
+		drawbox_shadow_unheld_s1, drawbox_light_unheld_s1, drawbox_bake_skipped, drawbox_light_normals_nonzero,
+		drawbox_see_gaps, rehomed, drawbox_see_undrawn, drawbox_light_nofloat);
 	drawbox_see_unheld = drawbox_answer_unheld = drawbox_shadow_unheld_s1 = drawbox_light_unheld_s1 = 0;
 	drawbox_see_gaps = drawbox_see_undrawn = 0;
-	drawbox_bake_skipped = drawbox_light_normals_nonzero = 0;
+	drawbox_bake_skipped = drawbox_light_normals_nonzero = drawbox_light_nofloat = 0;
 }
 
 /* the queue body's (the ME's under gemeon): copy and vertices in the
@@ -27689,10 +27691,15 @@ static struct level_stream *drawbox_light_stream(const void *vertices, const uns
 	if (highest < lowest)
 		return NULL;
 	copy = (struct level_stream *)list_take((int)(sizeof(struct level_stream) + 15) & ~15);
+	/* s1-readers (13): under s1block3b the compact copy alone, no float room
+	beside it: the two filled the display list (row s1readers10_lightcompact);
+	the CPU's reads decode the compact one (drawbox_light_decode) */
 	took = listkind_took; /* s1listkind: the normals count as 'other' */
-	room = copy ? (struct ge_vertex *)list_take((int)((highest - lowest + 1) * sizeof(struct ge_vertex))) : NULL;
+	room = copy && !drawbox_level_s1readers() ?
+		(struct ge_vertex *)list_take((int)((highest - lowest + 1) * sizeof(struct ge_vertex))) : NULL;
 	listkind_light_float += listkind_took - took;
-	normals = room ? (unsigned int *)list_take((int)((highest - lowest + 1) * sizeof(unsigned int))) : NULL;
+	normals = copy && (room || drawbox_level_s1readers()) ?
+		(unsigned int *)list_take((int)((highest - lowest + 1) * sizeof(unsigned int))) : NULL;
 	took = listkind_took;
 	compact = drawbox_compact_room(normals, lowest, highest);
 	listkind_light_compact += listkind_took - took;
@@ -27718,6 +27725,25 @@ static struct level_stream *drawbox_light_stream(const void *vertices, const uns
 	if (drawboxcmp_on && !drawbox_level_s1readers()) /* s1-readers (4): no block to compare */
 		drawbox_light_compare(vertices, copy, lowest, highest);
 	return copy;
+}
+
+/* s1-readers (13): vertex i of a light copy with no floats, from its compact
+copy: drawbox_level_decode's own sums, with the copy's origin */
+static void drawbox_light_decode(const struct level_stream *stream, unsigned int i, struct ge_vertex *out)
+{
+	struct drawbox_material const *material = (struct drawbox_material const *)stream->source;
+	const struct compact_vertex *c = &stream->compact_base[i];
+	const void *pool;
+	const unsigned int *matrix_words;
+	float lattice[3] = { 0.0f, 0.0f, 0.0f }, step = 0.0f, uv_scale[2] = { 0.0f, 0.0f };
+
+	drawbox_level_compact_origin(material, lattice, &step);
+	drawbox_level_draw_words(material, &pool, uv_scale, &matrix_words);
+	out->u = (float)c->u * (1.0f / 32768.0f) * uv_scale[0];
+	out->v = (float)c->v * (1.0f / 32768.0f) * uv_scale[1];
+	out->x = lattice[0] + (float)c->x * step - stream->origin[0];
+	out->y = lattice[1] + (float)c->y * step - stream->origin[1];
+	out->z = lattice[2] + (float)c->z * step - stream->origin[2];
 }
 
 /* mode 1 from LEVEL's pool, as drawbox_shadow_compact_matrix: only while the
@@ -27903,8 +27929,28 @@ static void psp_ge_light_draw_body(const void *vertices, int vertex_count, const
 		}
 		/* build 68: from the copies (position, and the packed normal kept
 		beside them), not the map's vertices, which may be in the pack */
+#if defined(PSP_DRAWBOX)
+		/* s1-readers (13): LIGHT_V(c) is corner c's vertex, decoded into
+		held[] when the copy has no floats */
+		const struct ge_vertex *at[3];
+		struct ge_vertex held[3];
+
 		for (corner = 0; corner < 3; corner++)
-			source[corner] = &stream->base[triangle[corner]].x;
+		{
+			if (stream->base)
+				at[corner] = &stream->base[triangle[corner]];
+			else
+			{
+				drawbox_light_decode(stream, triangle[corner], &held[corner]);
+				at[corner] = &held[corner];
+			}
+		}
+#define LIGHT_V(c) (*at[c])
+#else
+#define LIGHT_V(c) stream->base[triangle[c]]
+#endif
+		for (corner = 0; corner < 3; corner++)
+			source[corner] = &LIGHT_V(corner).x;
 		if (spot && outside_cone(source[0], source[1], source[2], tangent))
 		{
 			light_cone_skipped++;
@@ -27926,8 +27972,8 @@ static void psp_ge_light_draw_body(const void *vertices, int vertex_count, const
 					p[corner][0] = source[corner][0];
 					p[corner][1] = source[corner][1];
 					p[corner][2] = source[corner][2];
-					uv[corner][0] = stream->base[triangle[corner]].u;
-					uv[corner][1] = stream->base[triangle[corner]].v;
+					uv[corner][0] = LIGHT_V(corner).u;
+					uv[corner][1] = LIGHT_V(corner).v;
 					normal[corner] = stream->normals[triangle[corner]];
 				}
 				for (corner = 0; corner < 3; corner++)
@@ -28057,19 +28103,19 @@ static void psp_ge_light_draw_body(const void *vertices, int vertex_count, const
 			here instead (lightmemocheck found it on d20) */
 			if (memo->tag != ((light_memo_draw << 16) | triangle[corner]))
 			{
-				level_to_camera(&stream->base[triangle[corner]].x, direct);
+				level_to_camera(&LIGHT_V(corner).x, direct);
 				memo = NULL;
 			}
 			else if (!memo->camera_known)
 			{
-				level_to_camera(&stream->base[triangle[corner]].x, memo->camera);
+				level_to_camera(&LIGHT_V(corner).x, memo->camera);
 				memo->camera_known = 1;
 			}
 			else if (light_memo_check)
 			{
 				float again[3];
 
-				level_to_camera(&stream->base[triangle[corner]].x, again);
+				level_to_camera(&LIGHT_V(corner).x, again);
 				if (memcmp(again, memo->camera, sizeof(again)))
 					light_memo_mismatches++;
 				light_memo_checks++;
@@ -28077,15 +28123,16 @@ static void psp_ge_light_draw_body(const void *vertices, int vertex_count, const
 			corners[corner][0] = memo ? memo->camera[0] : direct[0];
 			corners[corner][1] = memo ? memo->camera[1] : direct[1];
 			corners[corner][2] = memo ? memo->camera[2] : direct[2];
-			corners[corner][7] = stream->base[triangle[corner]].x;
-			corners[corner][8] = stream->base[triangle[corner]].y;
-			corners[corner][9] = stream->base[triangle[corner]].z;
-			corners[corner][3] = stream->base[triangle[corner]].u;
-			corners[corner][4] = stream->base[triangle[corner]].v;
+			corners[corner][7] = LIGHT_V(corner).x;
+			corners[corner][8] = LIGHT_V(corner).y;
+			corners[corner][9] = LIGHT_V(corner).z;
+			corners[corner][3] = LIGHT_V(corner).u;
+			corners[corner][4] = LIGHT_V(corner).v;
 			corners[corner][5] = reach[corner];
 			corners[corner][6] = 0.0f;
 			corners[corner][10] = 0.0f;
 		}
+#undef LIGHT_V
 		if (light.gel)
 		{
 			/* reach per channel: 5, 6 and 10 are cut as one */
@@ -28260,6 +28307,8 @@ static void psp_ge_light_draw_body(const void *vertices, int vertex_count, const
 				if (cone_tex)
 					sceGuSetMatrix(GU_TEXTURE, &cone_projection);
 			}
+			else if (!stream->base)
+				drawbox_light_nofloat++; /* s1-readers (13): no floats to fall back to */
 			else
 				sceGumDrawArray(GU_TRIANGLES, GU_TEXTURE_32BITF | GU_VERTEX_32BITF | GU_INDEX_16BIT | GU_TRANSFORM_3D,
 					(int)whole_count * 3, whole, stream->base);
