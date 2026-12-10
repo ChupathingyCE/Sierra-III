@@ -4525,11 +4525,16 @@ Also kept: the GE's idle time inside a list (it had reached the stall and
 waited for more), and its busy time while the main CPU waited (for the ME's
 job, or at the frame's end for the GE) */
 #define GEBUSY_ME_ID 0x8000
+/* the ME's own ring, wider than gebusy's: layertrace's cuts take the draw
+box past 256 chunks a frame (layerwho-emu: 305 on c20). The id is 16 bits:
+GEBUSY_ME_ID, 5 of the kind, 10 of the slot */
+#define GEBUSY_ME_SLOTS 1024
+_Static_assert(KINDS <= 32, "a kind is 5 bits of the ME's SIGNAL id");
 static int gebusy_me_on = 0, me_tail_on = 0;
 static unsigned int gebusy_me_next = 0; /* the ME's (or its stand-in's) */
-static volatile unsigned int gebusy_me_board_word[GEBUSY_SLOTS + 16] __attribute__((aligned(64)));
+static volatile unsigned int gebusy_me_board_word[GEBUSY_ME_SLOTS + 16] __attribute__((aligned(64)));
 #define GEBUSY_ME_BOARD ((volatile unsigned int *)(0x40000000u | (unsigned int)gebusy_me_board_word))
-static PSP_MAIN_SIDE volatile unsigned int gebusy_me_handed_at[GEBUSY_SLOTS];
+static PSP_MAIN_SIDE volatile unsigned int gebusy_me_handed_at[GEBUSY_ME_SLOTS];
 static PSP_MAIN_SIDE unsigned int gebusy_me_marked = 0;
 static PSP_MAIN_SIDE volatile unsigned long gebusy_me_chunks = 0, gebusy_idle_us = 0, gebusy_waited_us[2];
 static PSP_MAIN_SIDE volatile unsigned int gebusy_in_list = 0;
@@ -4633,11 +4638,11 @@ static void gebusy_me_handed(unsigned int stall)
 		return;
 	flags = sceKernelCpuSuspendIntr();
 	now = sceKernelGetSystemTimeLow();
-	count = GEBUSY_ME_BOARD[GEBUSY_SLOTS];
-	if (count - gebusy_me_marked > GEBUSY_SLOTS)
-		gebusy_me_marked = count - GEBUSY_SLOTS;
-	while (gebusy_me_marked != count && GEBUSY_ME_BOARD[gebusy_me_marked & (GEBUSY_SLOTS - 1)] <= stall)
-		gebusy_me_handed_at[gebusy_me_marked++ & (GEBUSY_SLOTS - 1)] = now;
+	count = GEBUSY_ME_BOARD[GEBUSY_ME_SLOTS];
+	if (count - gebusy_me_marked > GEBUSY_ME_SLOTS)
+		gebusy_me_marked = count - GEBUSY_ME_SLOTS;
+	while (gebusy_me_marked != count && GEBUSY_ME_BOARD[gebusy_me_marked & (GEBUSY_ME_SLOTS - 1)] <= stall)
+		gebusy_me_handed_at[gebusy_me_marked++ & (GEBUSY_ME_SLOTS - 1)] = now;
 	sceKernelCpuResumeIntr(flags);
 }
 
@@ -4671,17 +4676,17 @@ static void gebusy_wait(int begin, int which)
 SIGNAL. Its id: GEBUSY_ME_ID, the kind, the slot */
 static void *gebusy_me_signal(void *stall)
 {
-	unsigned int slot = gebusy_me_next & (GEBUSY_SLOTS - 1);
+	unsigned int slot = gebusy_me_next & (GEBUSY_ME_SLOTS - 1);
 
 	gebusy_inserting = 1;
 	gebusy_stall = stall;
-	sceGuSignal(GU_SIGNAL_NOWAIT, (int)(GEBUSY_ME_ID | ((unsigned int)ge_kind_now & 0x7F) << 8 | slot));
+	sceGuSignal(GU_SIGNAL_NOWAIT, (int)(GEBUSY_ME_ID | ((unsigned int)ge_kind_now & 0x1F) << 10 | slot));
 	gebusy_inserting = 0;
 	stall = gebusy_stall;
 	GEBUSY_ME_BOARD[slot] = (unsigned int)stall;
 	gebusy_me_next++;
 	__asm__ __volatile__("sync");
-	GEBUSY_ME_BOARD[GEBUSY_SLOTS] = gebusy_me_next;
+	GEBUSY_ME_BOARD[GEBUSY_ME_SLOTS] = gebusy_me_next;
 	return stall;
 }
 
@@ -4704,7 +4709,7 @@ static void gebusy_signal(int id)
 {
 	if (id & GEBUSY_ME_ID)
 	{
-		gebusy_add(gebusy_me_handed_at[id & (GEBUSY_SLOTS - 1)], sceKernelGetSystemTimeLow(), (id >> 8) & 0x7F);
+		gebusy_add(gebusy_me_handed_at[id & (GEBUSY_ME_SLOTS - 1)], sceKernelGetSystemTimeLow(), (id >> 10) & 0x1F);
 		gebusy_me_chunks++;
 	}
 	else
