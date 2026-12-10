@@ -12590,6 +12590,132 @@ void psp_ge_draw_level(const void *vertices, const void *lightmap_vertices, int 
 #endif /* d1-delete: level_pretouch, psp_ge_draw_level */
 
 #ifdef PSP_DRAWBOX
+/* "gesum" (s1f-src round 9, H17: a10 after a reload draws differently while
+play, the frame-wide state and object lighting are equal): the GE words the
+level pass sends, walked as the GE reads them (CALLs and JUMPs followed) right
+after the pass wrote them, by whichever CPU wrote them: per command id how
+many and a sum of the arguments, printed for each frame that takes a shot.
+Addresses move with placement, so only 16 bits go in: a vertex or index
+address (0x01, 0x02) off the CALLed list it is in, a texture or CLUT one
+(0xA0-0xB1) its low 16; BASE, JUMP and CALL are counted only. All of it is
+read and written uncached */
+struct gesum_acc
+{
+	unsigned int on, passes, words, unended, count[256], sum[256];
+};
+static unsigned int gesum_mem[(sizeof(struct gesum_acc) / 4 + 15) & ~15u] __attribute__((aligned(64)));
+#define GESUM ((volatile struct gesum_acc *)((unsigned int)gesum_mem | 0x40000000u))
+
+/* the main CPU's, before any replay asks */
+static void gesum_settle(void)
+{
+	static int asked = 0;
+
+	if (asked)
+		return;
+	asked = 1;
+	sceKernelDcacheWritebackInvalidateRange(gesum_mem, sizeof(gesum_mem));
+	GESUM->on = psp_keep("gesum") != 0;
+}
+
+static void __attribute__((noinline, cold)) gesum_walk(unsigned int from, unsigned int to)
+{
+	volatile struct gesum_acc *acc = GESUM;
+	unsigned int view = to & 0x40000000u, at = from & 0x0FFFFFFFu, stop = to & 0x0FFFFFFFu, base = 0, walked = 0;
+	unsigned int list_low = (unsigned int)display_list & 0x0FFFFFFFu, list_high = list_low + (unsigned int)display_list_size;
+	unsigned int back[8], list_at[8];
+	int depth = 0, ended = 0;
+
+	while (walked < 200000u)
+	{
+		unsigned int word, cmd, arg, full, kept;
+
+		if (depth == 0 && at == stop)
+		{
+			ended = 1;
+			break;
+		}
+		if (!((at >= 0x08000000u && at < 0x0C000000u) || (at >= 0x04000000u && at < 0x04200000u)))
+			break;
+		word = *(volatile const unsigned int *)(at | (depth == 0 || (at >= list_low && at < list_high) ? view : 0x40000000u));
+		walked++;
+		at += 4;
+		cmd = word >> 24;
+		arg = word & 0xFFFFFFu;
+		full = ((base & 0x0F0000u) << 8) | arg;
+		kept = arg;
+		if (cmd == 0x01 || cmd == 0x02)
+			kept = (depth ? full - list_at[depth - 1] : full) & 0xFFFFu;
+		else if (cmd >= 0xA0 && cmd <= 0xB1)
+			kept = arg & 0xFFFFu;
+		else if (cmd == 0x08 || cmd == 0x09 || cmd == 0x0A || cmd == 0x10)
+			kept = 0;
+		acc->count[cmd]++;
+		acc->sum[cmd] += kept;
+		if (cmd == 0x10)
+			base = arg;
+		else if (cmd == 0x08)
+			at = full & ~3u;
+		else if (cmd == 0x0A)
+		{
+			if (depth == 8)
+				break;
+			back[depth] = at;
+			at = list_at[depth] = full & ~3u;
+			depth++;
+		}
+		else if (cmd == 0x0B)
+		{
+			if (depth == 0)
+				break;
+			at = back[--depth];
+		}
+		else if (cmd == 0x0C || cmd == 0x0F)
+			break;
+	}
+	acc->passes++;
+	acc->words += walked;
+	acc->unended += !ended;
+}
+
+/* the main CPU's, once the frame's list is finished; shot: this frame's
+picture is saved. Lines of 20 ids (a log line is cut at 512) */
+static void __attribute__((noinline, cold)) gesum_frame_end(int shot)
+{
+	volatile struct gesum_acc *acc = GESUM;
+	int k;
+
+	if (!acc->on)
+		return;
+	if (shot)
+	{
+		static int shots = 0;
+		char line[480];
+		int used = 0, ids = 0, part = 0;
+
+		for (k = 0; k < 256; k++)
+		{
+			if (acc->count[k])
+			{
+				used += snprintf(line + used, sizeof(line) - used, " %02x:%u:%08x", k, acc->count[k], acc->sum[k]);
+				ids++;
+			}
+			if (ids == 20 || (k == 255 && (ids || !part)))
+			{
+				line[used] = 0;
+				platform_log("gesum: shot %d part %d passes %u words %u unended %u%s", shots, part, acc->passes,
+					acc->words, acc->unended, line);
+				used = ids = 0;
+				part++;
+			}
+		}
+		shots++;
+	}
+	acc->passes = acc->words = acc->unended = 0;
+	for (k = 0; k < 256; k++)
+		acc->count[k] = acc->sum[k] = 0;
+}
+
 /* d1-pass step 4b: the draw box's level pass (drawbox_level_pass: the visible
 clusters' opaque chunks, CALLs to their baked lists), called once a window by
 structure_render_lightmaps before the old lightmap draws (psp_fixups.py,
@@ -12601,7 +12727,10 @@ void psp_ge_level_pass(const short *clusters, long cluster_count)
 	/* fault 1: the slots and switches set here, on the main CPU as the pass
 	is written down (or carried out at once), never in a replay */
 	if (!PSP_ME_WORK() && !defer_replaying)
+	{
+		gesum_settle();
 		drawbox_level_pass_prepare(clusters, cluster_count);
+	}
 	GE_DEFER(defer_level_pass(clusters, cluster_count));
 	GE_BENCH_SKIP();
 	if (!frame_open || !clusters || cluster_count <= 0 || list_full())
@@ -12611,7 +12740,10 @@ void psp_ge_level_pass(const short *clusters, long cluster_count)
 
 	ge_category = GE_SKIP_LEVEL;
 	int layer = psp_ge_layer_kind(LT_BASE); /* the pass marks its own layers inside */
+	unsigned int list_from = (unsigned int)gu_list->current;
 	drawbox_level_pass(clusters, cluster_count);
+	if (GESUM->on)
+		gesum_walk(list_from, (unsigned int)gu_list->current);
 	psp_ge_layer_kind(layer);
 	ge_category = 0;
 	ge_entry_us[0] += ge_clock() - start;
@@ -30269,6 +30401,9 @@ static void frame_end_show(void)
 		shot before this one is shown */
 		show_shot = psp_screenshot_requested;
 		psp_screenshot_requested = 0;
+#ifdef PSP_DRAWBOX
+		gesum_frame_end(show_shot);
+#endif
 		/* geshow2: the GE's tail waited out and the frame shown by the
 		forwarding thread, while this thread goes on; the rest here is the
 		game thread's (the tables the record path reads) */

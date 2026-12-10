@@ -83,6 +83,9 @@ int drawbox_level_compact_origin(struct drawbox_material const *material, float 
 /* "fill0" / "fillff" (s1f-src round 8, H15: a10's picture after a reload
  * moves with timing or layout, an unwritten read?): every block this unit
  * mallocs is filled with 0x00 or 0xFF before its first use */
+static unsigned long drawbox_filled_mallocs, drawbox_filled_bytes; /* printed at each shot */
+static int drawbox_filled_with = -1;
+
 static void *drawbox_fill_malloc(size_t bytes)
 {
 	int psp_keep(const char *name);
@@ -97,7 +100,12 @@ static void *drawbox_fill_malloc(size_t bytes)
 			platform_log("s1fill: drawbox_level's mallocs filled with 0x%02x", fill);
 	}
 	if (block && fill >= 0)
+	{
 		memset(block, fill, bytes);
+		drawbox_filled_with = fill;
+		drawbox_filled_mallocs++;
+		drawbox_filled_bytes += bytes;
+	}
 	return block;
 }
 /* (the engine's headers make malloc a macro, debug_malloc: the call above
@@ -4506,6 +4514,9 @@ void drawbox_level_lightsum_log(long now)
 	platform_log("lightsum: game %ld bsp %d level lookups %lu failed %lu sum %08x models %lu sum %08x", now,
 		(int)level.bsp_index, lightsum.lookups, lightsum.failed, lightsum.level_sum, lightsum.models, lightsum.model_sum);
 	memset(&lightsum, 0, sizeof(lightsum));
+	if (drawbox_filled_with >= 0)
+		platform_log("s1fill: game %ld 0x%02x mallocs filled %lu bytes %lu", now, drawbox_filled_with,
+			drawbox_filled_mallocs, drawbox_filled_bytes);
 }
 
 static int get_texcoords(unsigned int key, int vertex_index, float *uv, float *lightmap_uv)
