@@ -89,6 +89,10 @@ int drawbox_level_decode(struct drawbox_material const *material, int index, flo
  * drawbox_level_decode's positions are given from (0 until d1-origin) */
 int drawbox_level_draw_words(struct drawbox_material const *material, const void **pool, float uv_scale[2],
 	const unsigned int **matrix_words);
+/* s1-readers (3): under "s1block3b", pool vertices lowest..highest (both in)
+ * copied from their homes in held spans into room ((highest - lowest + 1) x
+ * DRAWBOX_COMPACT_BYTES); returns how many no held span had (left zero) */
+int drawbox_level_compact_copy(struct drawbox_material const *material, int lowest, int highest, void *room);
 void drawbox_level_origin(float origin[3]);
 /* d1-origin: the held origin moved to held_at (a point of the 8-unit grid;
  * also called once when it is first set): the level's material matrix table

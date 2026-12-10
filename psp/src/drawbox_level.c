@@ -52,6 +52,8 @@ int drawbox_level_decode(struct drawbox_material const *material, int index, flo
 int drawbox_level_draw_words(struct drawbox_material const *material, const void **pool, float uv_scale[2],
 	const unsigned int **matrix_words)
 { (void)material; (void)pool; (void)uv_scale; (void)matrix_words; return 0; }
+int drawbox_level_compact_copy(struct drawbox_material const *material, int lowest, int highest, void *room)
+{ (void)material; (void)room; return highest < lowest ? 0 : highest - lowest + 1; }
 void drawbox_level_origin(float origin[3]) { origin[0] = origin[1] = origin[2] = 0.0f; }
 unsigned int drawbox_level_normal(struct drawbox_material const *material, int index) { (void)material; (void)index; return 0; }
 int drawbox_level_compact_origin(struct drawbox_material const *material, float origin[3], float *step)
@@ -5909,6 +5911,26 @@ struct drawbox_material const *drawbox_level_find(const void *vertices)
  * from the held origin (COMPACT_ENCODE's float copy, the lattice point:
  * compact_origin + q * COMPACT_STEP, less level.origin, 0 until d1-origin).
  * 0 when the material isn't pooled or the index is past its pool */
+/* s1-readers (3): pool vertex index's compact copy in a held span, by the home
+ * table (s1-readers (2)): span_parts[2 chunk] + slot x COMPACT_BYTES, the
+ * span's vertex part (the base half when lit); NULL when no held span has it,
+ * or with no table (home_at is unset without one: level.homes is tested first) */
+static char const *s1readers_home_vertex(struct drawbox_material const *material, unsigned int index)
+{
+	unsigned int word, chunk;
+
+	if (!level.homes || !level.span_parts || material->home_at == DRAWBOX_NONE ||
+		index >= (unsigned int)material->count)
+		return NULL;
+	word = level.homes[material->home_at + index];
+	if (word == DRAWBOX_NONE)
+		return NULL;
+	chunk = word >> 16;
+	if (chunk >= (unsigned int)level.chunk_count || !level.span_parts[2 * chunk])
+		return NULL;
+	return (char const *)level.span_parts[2 * chunk] + (word & 0xffffu) * DRAWBOX_COMPACT_BYTES;
+}
+
 int drawbox_level_decode(struct drawbox_material const *material, int index, float out[5])
 {
 	short const *c;
@@ -5916,7 +5938,15 @@ int drawbox_level_decode(struct drawbox_material const *material, int index, flo
 
 	if (!material || material->base_at == DRAWBOX_NONE || index < 0 || index >= material->count)
 		return 0;
-	c = (short const *)(level.block + material->base_at) + 5 * index;
+	if (s1readers_on())
+	{
+		/* s1-readers (3): from its home in a held span, never the block */
+		c = (short const *)s1readers_home_vertex(material, (unsigned int)index);
+		if (!c)
+			return 0;
+	}
+	else
+		c = (short const *)(level.block + material->base_at) + 5 * index;
 	out[0] = (float)c[0] * (1.0f / 32768.0f) * material->uv_scale[0];
 	out[1] = (float)c[1] * (1.0f / 32768.0f) * material->uv_scale[1];
 	for (axis = 0; axis < 3; axis++)
@@ -5935,6 +5965,35 @@ int drawbox_level_draw_words(struct drawbox_material const *material, const void
 	uv_scale[1] = material->uv_scale[1];
 	*matrix_words = (const unsigned int *)(level.records + material->matrix_at);
 	return (int)material->count;
+}
+
+/* s1-readers (3): pool vertices lowest..highest (both in) copied, compact
+ * words as the pool holds them, from their homes into room (the caller's,
+ * (highest - lowest + 1) x DRAWBOX_COMPACT_BYTES: its list_take), so a draw
+ * whose pool is room - lowest x COMPACT_BYTES reads the engine's indices
+ * unchanged. An unheld vertex (no held span has it, or no table) is left
+ * zero and counted; returns that count (all of the range when the material
+ * isn't pooled or the range is outside its pool) */
+int drawbox_level_compact_copy(struct drawbox_material const *material, int lowest, int highest, void *room)
+{
+	char *to = (char *)room;
+	int index, unheld = 0;
+
+	if (highest < lowest)
+		return 0;
+	memset(room, 0, (unsigned int)(highest - lowest + 1) * DRAWBOX_COMPACT_BYTES);
+	if (!material || material->base_at == DRAWBOX_NONE || lowest < 0 || highest >= material->count)
+		return highest - lowest + 1;
+	for (index = lowest; index <= highest; index++, to += DRAWBOX_COMPACT_BYTES)
+	{
+		char const *home = s1readers_home_vertex(material, (unsigned int)index);
+
+		if (home)
+			memcpy(to, home, DRAWBOX_COMPACT_BYTES);
+		else
+			unheld++;
+	}
+	return unheld;
 }
 
 void drawbox_level_origin(float origin[3])
