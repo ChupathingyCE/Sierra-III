@@ -3458,20 +3458,23 @@ _Static_assert(LTC_BASE_MATERIALS == 15, "drawbox_level.c's LTC_BASE_MATERIALS")
 the call less the other four; see-fill and normals are within fetch) */
 enum { LW_FETCH, LW_SEE_FILL, LW_NORMALS, LW_SETUP, LW_LIGHT, LW_LIST, LW_PARTS };
 #define LW_SEEN 128 /* distinct keys a frame, each set; past it each counts as new */
+#define LW_SEEN_WORDS (2 * LW_SEEN) /* a side's two sets: 1 KB, whole cache lines */
 struct layertrace_side
 {
 	unsigned long long ticks[LT_LAYERS]; /* [0] main CPU, us; [1] ME, cycles */
 	unsigned long counts[LTC_COUNTS];
 	int now; /* the layer running, plus 1; 0 for none */
 	unsigned int mark;
-	/* d1-lightwhy: parts summed; this light call's stamps (0 for none); the
-	frame's lights and base materials seen (keys, 0 empty; cleared at a job's start) */
+	/* d1-lightwhy: parts summed; this light call's stamps (0 for none) */
 	unsigned long long why[LW_PARTS];
 	unsigned int why_fetch, why_loop, why_loop_end;
-	unsigned int seen[2][LW_SEEN];
 } __attribute__((aligned(64)));
 static struct layertrace_side layertrace_sides[2];
 static int layertrace_on = -1;
+/* d1-lightwhy: the frame's lights and base materials seen, a side's two sets
+(keys, 0 empty; cleared at a frame's job start), side 1's after side 0's: on the
+heap, taken as layertrace turns on, so no build without it pays; NULL, none counted */
+static unsigned int *layertrace_seen = NULL;
 
 /* the layer running from here on, -1 for none; returns the one before */
 int psp_ge_layer_kind(int layer)
@@ -3511,9 +3514,9 @@ void psp_ge_layer_seen(int what, unsigned int key)
 {
 	unsigned int *set, i, k;
 
-	if (__builtin_expect(layertrace_on <= 0, 1))
+	if (__builtin_expect(layertrace_on <= 0, 1) || !layertrace_seen)
 		return;
-	set = layertrace_sides[psp_on_me()].seen[what == LTC_BASE_MATERIALS];
+	set = layertrace_seen + psp_on_me() * LW_SEEN_WORDS + (what == LTC_BASE_MATERIALS) * LW_SEEN;
 	key = key ? key : 1;
 	for (i = (key ^ (key >> 7) ^ (key >> 17)) & (LW_SEEN - 1), k = 0; k < LW_SEEN; k++, i = (i + 1) & (LW_SEEN - 1))
 	{
@@ -3581,8 +3584,8 @@ static void __attribute__((noinline)) layertrace_job_begin(int frame_start)
 	for (k = 0; k < LT_LAYERS; k++)
 		job->at_entry[k] = layertrace_sides[me].ticks[k];
 	job->entry = layertrace_sides[me].mark;
-	if (frame_start) /* d1-lightwhy: the frame's lights and materials start over */
-		memset(layertrace_sides[me].seen, 0, sizeof(layertrace_sides[me].seen));
+	if (frame_start && layertrace_seen) /* d1-lightwhy: the frame's lights and materials start over */
+		memset(layertrace_seen + me * LW_SEEN_WORDS, 0, LW_SEEN_WORDS * sizeof(unsigned int));
 }
 
 static void __attribute__((noinline)) layertrace_job_end(void)
@@ -3789,7 +3792,24 @@ static void ge_kinds_frame_begin(void)
 	{
 		layertrace_on = psp_keep("layertrace") ? 1 : 0;
 		if (layertrace_on)
+		{
+			/* d1-lightwhy: both sides' seen sets, zeroed and out of the cache
+			before the ME reads its own */
+			extern void *psp_heap_try_memalign(size_t alignment, size_t size);
+			size_t bytes = 2 * LW_SEEN_WORDS * sizeof(unsigned int);
+			unsigned int *seen = psp_heap_try_memalign(64, bytes);
+
+			if (seen)
+			{
+				memset(seen, 0, bytes);
+				sceKernelDcacheWritebackInvalidateRange(seen, bytes);
+				layertrace_seen = seen;
+			}
+			else
+				platform_log("GE: layerwhy: no memory for the seen sets (%u bytes); lights and materials uncounted",
+					(unsigned int)bytes);
 			platform_log("GE: layertrace on (a layertrace: line every 300 frames; gebusy2 times level detail, glow and fog apart)");
+		}
 	}
 }
 
