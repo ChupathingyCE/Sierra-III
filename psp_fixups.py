@@ -42711,6 +42711,9 @@ alone (a stop could not put it back) */
 stop; 2 queue, but let a writer run (this actor can't be put back) */
 PSP_AIME_ME_SIDE int psp_aime_arm = 0;
 static int psp_aime1b_on = -1, psp_aime1b_check_on = 0;
+/* keep onetick: the timeslice's round is kept across a stop (psp_aime_slot_*);
+off, a stop gives it back as the base does. Read with aime1b's words */
+static int psp_aime_onetick_on = 0;
 static PSP_AIME_ME_SIDE void *psp_aime_jump[5];
 /* the stack the jump was set on: a stop jumps only on the CPU that set it,
 and on the ME never into a stack outside its eDRAM (a check: counted) */
@@ -42800,6 +42803,7 @@ static boolean psp_aime1b_active(
 	{
 		psp_aime1b_check_on = psp_keep("aime1bcheck") != 0;
 		psp_aime1b_on = psp_aime1b_check_on || psp_keep("aime1b") != 0;
+		psp_aime_onetick_on = psp_keep("onetick") != 0;
 		if (psp_aime1b_on)
 		{
 			psp_aime_copy = psp_aime_lines(sizeof(*psp_aime_copy));
@@ -43096,7 +43100,7 @@ static void psp_aime_slot_taken(
 	struct psp_aime_copy *copy = psp_aime_copy;
 	struct actor_datum *actor;
 
-	if (!psp_aime_arm || actor_index != psp_aime_current || !copy)
+	if (!psp_aime_onetick_on || !psp_aime_arm || actor_index != psp_aime_current || !copy)
 		return;
 	actor = actor_get(actor_index);
 	copy->slot_done = TRUE;
@@ -43113,7 +43117,7 @@ static boolean psp_aime_slot_kept(
 {
 	short absolute_index = DATUM_INDEX_TO_ABSOLUTE_INDEX(actor_index);
 
-	return !psp_aime_think_only && psp_aime_pass_time != NONE && psp_aime_pass_time == game_time_get() &&
+	return psp_aime_onetick_on && !psp_aime_think_only && psp_aime_pass_time != NONE && psp_aime_pass_time == game_time_get() &&
 		absolute_index >= 0 && absolute_index < MAXIMUM_ACTORS &&
 		psp_aime_slot_pass[absolute_index] == (psp_aime_pass | 0x80000000UL) &&
 		psp_aime_slot_identifier[absolute_index] == actor_get(actor_index)->identifier;
