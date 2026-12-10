@@ -27705,6 +27705,7 @@ static void s1ll_note(const unsigned long was[5], const void *vertices, int vert
 
 static void s1ll_line(void)
 {
+	void psp_log_flush(void);
 	unsigned int i;
 
 	if (s1ll_on <= 0 || (!s1ll_count && !s1ll_dropped))
@@ -27713,6 +27714,11 @@ static void s1ll_line(void)
 	{
 		const struct s1ll_entry *e = &s1ll_ring[i];
 
+		/* the log's batch is 8 KB and a window is thousands of lines: write it
+		out every 16 (about 2.6 KB), or the rest are dropped */
+		if (!(i % 16))
+			psp_log_flush();
+
 		platform_log("s1lightlist: f %u n %u bsp %d key %08x base %08x tris %ld vc %d pos %.3f %.3f %.3f reach %u "
 			"miss %u noroom %u past %u drawn %u", e->frame, e->ordinal, e->bsp, e->key, e->base, e->triangles,
 			e->vertices, (double)e->position[0], (double)e->position[1], (double)e->position[2], e->reach, e->missed,
@@ -27720,6 +27726,7 @@ static void s1ll_line(void)
 	}
 	platform_log("s1lightlist: window %u-%u entries %u dropped %u", drawbox_light_window, ge_hot.stream_frame,
 		s1ll_count, s1ll_dropped);
+	psp_log_flush();
 	s1ll_count = s1ll_dropped = 0;
 }
 
