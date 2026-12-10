@@ -2054,6 +2054,177 @@ static void glow_refresh(struct drawbox_material *material)
 	sceKernelDcacheWritebackRange(material->glow_color, sizeof(material->glow_color));
 }
 
+/* s1bd-parting (probe, never for play; keep seedwho): what the pass is about
+ * to draw, as sums that match between two runs when the draws do (no heap
+ * address goes into one). A line for a bake's frames 1-3, then every 10th to
+ * 300 */
+static unsigned int s1bdp_since; /* frames since the last bake */
+
+struct s1bdp_tex
+{
+	unsigned int n, unbound, off, zero, slot, tex;
+};
+
+static unsigned int s1bdp_sum(unsigned int h, void const *at, unsigned int bytes)
+{
+	unsigned char const *p = (unsigned char const *)at;
+	unsigned int i;
+
+	for (i = 0; i < bytes; i++)
+		h = (h ^ p[i]) * 16777619u;
+	return h;
+}
+
+static unsigned int s1bdp_word(unsigned int h, unsigned int word)
+{
+	return s1bdp_sum(h, &word, 4);
+}
+
+/* a bound slot's words but its texture and palette addresses, and the first
+ * 128 bytes where its texture sits */
+static void s1bdp_slot(struct s1bdp_tex *t, unsigned int slot_offset)
+{
+	unsigned int const *keys, *w;
+	unsigned char const *texels;
+	unsigned int i, any = 0;
+	long k;
+
+	t->n++;
+	if (slot_offset == DRAWBOX_NONE)
+	{
+		t->unbound++;
+		return;
+	}
+	k = (long)((slot_offset - (unsigned int)((char *)level.slots - level.records)) / (DRAWBOX_SLOT_WORDS * 4));
+	keys = level.slot_keys + DRAWBOX_SLOT_KEY_WORDS * k;
+	w = level.slots + DRAWBOX_SLOT_WORDS * k;
+	if (!keys[2])
+	{
+		t->unbound++;
+		return;
+	}
+	for (i = 0; i < DRAWBOX_SLOT_WORDS; i++)
+	{
+		unsigned int op = w[i] >> 24;
+
+		if ((op >= 0xa0 && op <= 0xaf) || op == 0xb0 || op == 0xb1)
+			continue;
+		t->slot = s1bdp_word(t->slot, w[i]);
+		if (w[i] == GE_CMD(GE_RET, 0))
+			break;
+	}
+	texels = (unsigned char const *)keys[2];
+	for (i = 0; i < 128; i++)
+		any |= texels[i];
+	t->zero += !any;
+	t->tex = s1bdp_sum(t->tex, texels, 128);
+}
+
+static void s1bdp_frame(short const *clusters, long cluster_count)
+{
+	static int on = -1;
+	struct s1bdp_tex base, light;
+	unsigned int calls = 0, cut = 0, nospan = 0, call_bad = 0;
+	unsigned int records = 2166136261u, matrices = 2166136261u, lists = 2166136261u, vertices = 2166136261u;
+	long i;
+
+	if (on < 0)
+		on = psp_keep("seedwho") ? 1 : 0;
+	if (!on || !level.span_list || !level.span_parts)
+		return;
+	s1bdp_since++;
+	if (s1bdp_since > 300 || (s1bdp_since > 3 && s1bdp_since % 10 != 0))
+		return;
+	memset(&base, 0, sizeof(base));
+	memset(&light, 0, sizeof(light));
+	for (i = 0; i < cluster_count; i++)
+	{
+		struct drawbox_chunk const *chunk, *end;
+
+		if (clusters[i] < 0 || clusters[i] >= level.cluster_count)
+			continue;
+		chunk = level.chunks + level.clusters[clusters[i]].first_chunk;
+		end = chunk + level.clusters[clusters[i]].chunk_count;
+		for (; chunk < end; chunk++)
+		{
+			struct drawbox_material const *material = &level.materials[chunk->material];
+			unsigned int n = (unsigned int)(chunk - level.chunks);
+			unsigned int const *list, *parts;
+			unsigned int j;
+
+			if (chunk->pass != DRAWBOX_PASS_OPAQUE || chunk->list_at == DRAWBOX_NONE || chunk->list_words == 0 ||
+				!material->drawn)
+				continue;
+			calls++;
+			records = s1bdp_word(records, chunk->material | ((unsigned int)chunk->alpha_tested << 16));
+			records = s1bdp_word(records, chunk->base_key);
+			records = s1bdp_word(records, chunk->lightmap_key);
+			records = s1bdp_word(records, chunk->color);
+			records = s1bdp_word(records, chunk->list_words | ((unsigned int)chunk->lightmap_switch << 16));
+			records = s1bdp_word(records, chunk->index_count);
+			if (level.boxes)
+				records = s1bdp_sum(records, level.boxes + DRAWBOX_BOX_SHORTS * n, DRAWBOX_BOX_SHORTS * sizeof(short));
+			matrices = s1bdp_sum(matrices, level.matrices + DRAWBOX_MATRIX_WORDS * chunk->material,
+				DRAWBOX_MATRIX_WORDS * 4);
+			s1bdp_slot(&base, material->base_slot_at);
+			if (!level.span_list[n])
+			{
+				nospan++;
+				continue;
+			}
+			if (!pass_nocut && level.boxes && chunk_crosses(chunk, material))
+				cut++;
+			list = (unsigned int const *)S1DRAW_ADDRESS(level.span_list[n]);
+			if (material->lightmap_at != DRAWBOX_NONE)
+			{
+				s1bdp_slot(&light, material->lightmap_slot_at);
+				if (chunk->lightmap_switch && list[chunk->lightmap_switch + 1] != GE_CMD(GE_NOP, 0))
+					light.off++;
+			}
+			/* the span's list: an address as its distance from the list, a
+			 * CALL as which of this load's slots it reaches (0: none) */
+			for (j = 0; j < chunk->list_words; j++)
+			{
+				unsigned int word = list[j];
+
+				if ((word >> 24) == GE_BASE && j + 1 < chunk->list_words)
+				{
+					unsigned int op = list[j + 1] >> 24;
+
+					if (op == GE_IADDR || op == GE_VADDR || op == GE_JUMP || op == GE_CALL)
+					{
+						unsigned int to = ((word & 0x0f0000u) << 8) | (list[j + 1] & 0xffffffu);
+						unsigned int value = to - ((unsigned int)list & 0x0fffffffu);
+
+						if (op == GE_CALL)
+						{
+							unsigned int r = (unsigned int)level.records;
+
+							value = to == ((r + material->matrix_at) & 0x0fffffffu) ? 1 :
+								to == ((r + material->base_slot_at) & 0x0fffffffu) ? 2 :
+								to == ((r + material->lightmap_slot_at) & 0x0fffffffu) ? 3 :
+								to == ((unsigned int)level.fog_slot & 0x0fffffffu) ? 4 : 0;
+							call_bad += !value;
+						}
+						lists = s1bdp_word(lists, (op << 24) | (value & 0xffffffu));
+						j++;
+						continue;
+					}
+				}
+				lists = s1bdp_word(lists, word);
+			}
+			parts = level.span_parts + 2 * n;
+			if (parts[1] > parts[0] && parts[1] - parts[0] <= 0x40000)
+				vertices = s1bdp_sum(vertices, (void const *)parts[0], parts[1] - parts[0]);
+		}
+	}
+	platform_log("s1bdp: bsp %d at %u calls %u cut %u nospan %u rec %08x mat %08x list %08x vtx %08x badcall %u",
+		(int)level.bsp_index, s1bdp_since, calls, cut, nospan, records, matrices, lists, vertices, call_bad);
+	platform_log("s1bdp: bsp %d at %u base %u unbound %u zero %u slot %08x tex %08x light %u unbound %u off %u "
+		"zero %u slot %08x tex %08x", (int)level.bsp_index, s1bdp_since, base.n, base.unbound, base.zero, base.slot,
+		base.tex, light.n, light.unbound, light.off, light.zero, light.slot, light.tex);
+}
+
 void drawbox_level_pass_prepare(short const *clusters, long cluster_count)
 {
 	long i;
@@ -2151,6 +2322,7 @@ void drawbox_level_pass_prepare(short const *clusters, long cluster_count)
 			}
 		}
 	}
+	s1bdp_frame(clusters, cluster_count);
 	pass_counts.crossing += crossing;
 	if (crossing > pass_counts.crossing_most)
 		pass_counts.crossing_most = crossing;
@@ -6068,6 +6240,7 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 	if (steps)
 		platform_log("bakesteps: written back");
 	s1block_line();
+	s1bdp_since = 0;
 	{
 		/* the port's <malloc.h> has no struct mallinfo (build 3 of sierra-batch 47930004046 failed on it);
 		psp_libc.c's room helper reads it there, as psp_ge.c's heap figure does */
