@@ -1989,6 +1989,10 @@ static void replay_kinds_report(unsigned int frames)
 	memset(&replay_kinds, 0, sizeof(replay_kinds));
 }
 
+/* "layertrace": each render job's time by layer (below, with the layers) */
+static void layertrace_job_begin(void);
+static void layertrace_job_end(void);
+
 /* build 112: "gemeon" (with gedefer): the run carried out as the Media
 Engine's job (psp_me.c, ME_JOB_GE), L1 step 4's first form: the main CPU
 waits for it, so it measures the ME on this work and proves it runs there;
@@ -2008,6 +2012,7 @@ unsigned int psp_ge_me_replay(const unsigned int *args, unsigned int *results)
 	if (args[4] != 3 || args[3] || args[5] == 0)
 		me_memo_run_start(1);
 	me_memo_in_job = 1;
+	layertrace_job_begin();
 	if (args[4] == 3 && args[3])
 	{
 		/* mechunk: what the main CPU has published, as it publishes it,
@@ -2046,6 +2051,7 @@ unsigned int psp_ge_me_replay(const unsigned int *args, unsigned int *results)
 		defer_replay((const defer_word *)args[0] + (args[4] == 3 ? args[5] : 0), args[1], (int)args[3]);
 		results[0] = args[1];
 	}
+	layertrace_job_end();
 	replay_inflight = 0;
 	me_memo_in_job = 0;
 	/* build 118: gemeoverlap (args[4]): the newest stall address the run
@@ -3481,12 +3487,150 @@ void psp_ge_layer_count(int what, unsigned long n)
 		layertrace_sides[psp_on_me()].counts[what] += n;
 }
 
+/* "layertrace": a render job (psp_ge_me_replay, whichever CPU runs it) split
+by layer: the side's ticks at entry and exit, the open layer closed first so
+its time counts in that job. Sums only ever added to; the worsts are of the
+report's window, restarted by the job that finds the window's number moved.
+The whole job includes what is in no layer (and, under mechunk, its waits) */
+struct layertrace_job
+{
+	unsigned long long sum[LT_LAYERS], whole, at_entry[LT_LAYERS];
+	unsigned long jobs;
+	unsigned int entry, window;
+	unsigned int worst[LT_LAYERS], worst_whole, at_worst[LT_LAYERS];
+} __attribute__((aligned(64)));
+static struct layertrace_job layertrace_jobs[2];
+/* the main CPU writes it, both sides read it, uncached only, on its own line */
+static struct { unsigned int number; } __attribute__((aligned(64))) layertrace_window;
+#define LAYERTRACE_WINDOW (*(volatile unsigned int *)(0x40000000u | (unsigned int)&layertrace_window.number))
+
+/* the open layer's time so far added to it; it stays open */
+static void layertrace_close(struct layertrace_side *side, int me)
+{
+	unsigned int now = replay_clock(me);
+
+	if (side->now > 0)
+		side->ticks[side->now - 1] += now - side->mark;
+	side->mark = now;
+}
+
+static void __attribute__((noinline)) layertrace_job_begin(void)
+{
+	struct layertrace_job *job;
+	int me, k;
+
+	if (__builtin_expect(layertrace_on <= 0, 1))
+		return;
+	me = psp_on_me();
+	job = &layertrace_jobs[me];
+	layertrace_close(&layertrace_sides[me], me);
+	for (k = 0; k < LT_LAYERS; k++)
+		job->at_entry[k] = layertrace_sides[me].ticks[k];
+	job->entry = layertrace_sides[me].mark;
+}
+
+static void __attribute__((noinline)) layertrace_job_end(void)
+{
+	struct layertrace_job *job;
+	unsigned int spent[LT_LAYERS], whole, window;
+	int me, k;
+
+	if (__builtin_expect(layertrace_on <= 0, 1))
+		return;
+	me = psp_on_me();
+	job = &layertrace_jobs[me];
+	layertrace_close(&layertrace_sides[me], me);
+	whole = layertrace_sides[me].mark - job->entry;
+	window = LAYERTRACE_WINDOW;
+	if (job->window != window)
+	{
+		for (k = 0; k < LT_LAYERS; k++)
+			job->worst[k] = job->at_worst[k] = 0;
+		job->worst_whole = 0;
+		job->window = window;
+	}
+	for (k = 0; k < LT_LAYERS; k++)
+	{
+		spent[k] = (unsigned int)(layertrace_sides[me].ticks[k] - job->at_entry[k]);
+		job->sum[k] += spent[k];
+		if (spent[k] > job->worst[k])
+			job->worst[k] = spent[k];
+	}
+	if (whole > job->worst_whole)
+	{
+		job->worst_whole = whole;
+		for (k = 0; k < LT_LAYERS; k++)
+			job->at_worst[k] = spent[k];
+	}
+	job->whole += whole;
+	job->jobs++;
+}
+
+static void layertrace_job_report(float rate)
+{
+	static unsigned long long sum_before[2][LT_LAYERS], whole_before[2];
+	static unsigned long jobs_before[2];
+	float ms[LT_LAYERS] = { 0 }, worst[LT_LAYERS] = { 0 }, at_worst[LT_LAYERS] = { 0 };
+	float whole = 0.0f, worst_whole = 0.0f;
+	unsigned long jobs = 0, on_me = 0;
+	unsigned int window = LAYERTRACE_WINDOW;
+	int me, k;
+
+	for (me = 0; me < 2; me++)
+	{
+		const volatile struct layertrace_job *job = me ?
+			(const volatile struct layertrace_job *)(0x40000000u | (unsigned int)&layertrace_jobs[1]) : &layertrace_jobs[0];
+		/* ticks to ms: the main CPU counts us, the ME cycles */
+		float scale = !me ? 0.001f : rate > 0.0f ? 0.001f / rate : 0.0f;
+		unsigned long j = job->jobs;
+		unsigned long long t = job->whole;
+
+		jobs += j - jobs_before[me];
+		if (me)
+			on_me = j - jobs_before[me];
+		jobs_before[me] = j;
+		whole += (float)(t - whole_before[me]) * scale;
+		whole_before[me] = t;
+		for (k = 0; k < LT_LAYERS; k++)
+		{
+			t = job->sum[k];
+			ms[k] += (float)(t - sum_before[me][k]) * scale;
+			sum_before[me][k] = t;
+		}
+		if (job->window != window)
+			continue; /* no job of this side's in the window */
+		for (k = 0; k < LT_LAYERS; k++)
+			if (job->worst[k] * scale > worst[k])
+				worst[k] = job->worst[k] * scale;
+		if (job->worst_whole * scale > worst_whole)
+		{
+			worst_whole = job->worst_whole * scale;
+			for (k = 0; k < LT_LAYERS; k++)
+				at_worst[k] = job->at_worst[k] * scale;
+		}
+	}
+	LAYERTRACE_WINDOW = window + 1;
+	if (jobs)
+	{
+		for (k = 0; k < LT_LAYERS; k++)
+			ms[k] /= (float)jobs;
+		whole /= (float)jobs;
+	}
+	platform_log("GE: layertrace ME job: %lu jobs (%lu on the ME); ms a job (worst): base %.2f (%.2f) detail %.2f (%.2f) "
+		"glow %.2f (%.2f) lights %.2f (%.2f) see-through %.2f (%.2f) fog %.2f (%.2f), whole %.2f; "
+		"worst job %.2f ms: base %.2f detail %.2f glow %.2f lights %.2f see-through %.2f fog %.2f",
+		jobs, on_me, ms[LT_BASE], worst[LT_BASE], ms[LT_DETAIL], worst[LT_DETAIL], ms[LT_GLOW], worst[LT_GLOW],
+		ms[LT_LIGHTS], worst[LT_LIGHTS], ms[LT_SEETHROUGH], worst[LT_SEETHROUGH], ms[LT_FOG], worst[LT_FOG], whole,
+		worst_whole, at_worst[LT_BASE], at_worst[LT_DETAIL], at_worst[LT_GLOW], at_worst[LT_LIGHTS],
+		at_worst[LT_SEETHROUGH], at_worst[LT_FOG]);
+}
+
 static void layertrace_report(unsigned int frames)
 {
 	extern float psp_me_cycles_per_us(void);
 	static unsigned long long ticks_before[2][LT_LAYERS];
 	static unsigned long counts_before[2][LTC_COUNTS], counts_all[LTC_COUNTS];
-	float us[LT_LAYERS], n[LTC_COUNTS], rate = psp_me_cycles_per_us();
+	float us[2][LT_LAYERS], n[LTC_COUNTS], rate = psp_me_cycles_per_us();
 	int me, k;
 
 	if (layertrace_on <= 0 || !frames)
@@ -3503,7 +3647,7 @@ static void layertrace_report(unsigned int frames)
 			unsigned long long t = side->ticks[k];
 
 			if (!me || rate > 0.0f)
-				us[k] += (float)(t - ticks_before[me][k]) / (me ? rate : 1.0f) / (float)frames;
+				us[me][k] = (float)(t - ticks_before[me][k]) / (me ? rate : 1.0f) / (float)frames;
 			ticks_before[me][k] = t;
 		}
 		for (k = 0; k < LTC_COUNTS; k++)
@@ -3515,13 +3659,15 @@ static void layertrace_report(unsigned int frames)
 			counts_before[me][k] = c;
 		}
 	}
-	platform_log("GE: layertrace: CPU us and draws a frame: base %.0f us %.1f; detail %.0f us %.1f draws %.1f chunks; "
-		"glow %.0f us %.1f; lights %.0f us %.1f; see-through %.0f us level %.1f parts %.1f drawn %.1f; fog %.0f us %.1f; "
+	platform_log("GE: layertrace: us a frame main CPU/ME, and draws: base %.0f/%.0f us %.1f; detail %.0f/%.0f us %.1f draws %.1f chunks; "
+		"glow %.0f/%.0f us %.1f; lights %.0f/%.0f us %.1f; see-through %.0f/%.0f us level %.1f parts %.1f drawn %.1f; fog %.0f/%.0f us %.1f; "
 		"in all: base %lu detail %lu chunks %lu glow %lu fog %lu",
-		us[LT_BASE], n[LTC_BASE], us[LT_DETAIL], n[LTC_DETAIL], n[LTC_DETAIL_CHUNKS], us[LT_GLOW], n[LTC_GLOW],
-		us[LT_LIGHTS], n[LTC_LIGHTS], us[LT_SEETHROUGH], n[LTC_SEE_LEVEL], n[LTC_SEE_PARTS], n[LTC_SEE_DRAWN],
-		us[LT_FOG], n[LTC_FOG], counts_all[LTC_BASE], counts_all[LTC_DETAIL], counts_all[LTC_DETAIL_CHUNKS],
+		us[0][LT_BASE], us[1][LT_BASE], n[LTC_BASE], us[0][LT_DETAIL], us[1][LT_DETAIL], n[LTC_DETAIL], n[LTC_DETAIL_CHUNKS],
+		us[0][LT_GLOW], us[1][LT_GLOW], n[LTC_GLOW], us[0][LT_LIGHTS], us[1][LT_LIGHTS], n[LTC_LIGHTS],
+		us[0][LT_SEETHROUGH], us[1][LT_SEETHROUGH], n[LTC_SEE_LEVEL], n[LTC_SEE_PARTS], n[LTC_SEE_DRAWN],
+		us[0][LT_FOG], us[1][LT_FOG], n[LTC_FOG], counts_all[LTC_BASE], counts_all[LTC_DETAIL], counts_all[LTC_DETAIL_CHUNKS],
 		counts_all[LTC_GLOW], counts_all[LTC_FOG]);
+	layertrace_job_report(rate);
 }
 
 static void ge_kinds_frame_begin(void)
@@ -3935,10 +4081,22 @@ static void __attribute__((noinline, cold)) ge_kinds_report(void)
 		return;
 	length = snprintf(line, sizeof(line), "GE: display list by kind, KB a frame over %lu frames (fullest frame; draws skipped a frame):",
 		kind_frames);
-	for (k = 0; k < KINDS && length < (int)sizeof(line) - 60; k++)
-		if (kind_bytes[k] || kind_skips[k])
-			length += snprintf(line + length, sizeof(line) - length, " %s %.1f (%.1f; %.1f)", kind_names[k],
-				kind_bytes[k] / 1024.0 / kind_frames, kind_peak_bytes[k] / 1024.0, (float)kind_skips[k] / kind_frames);
+	for (k = 0; k < KINDS; k++)
+	{
+		/* the level's detail, glow and fog ("layertrace") beside its base, and
+		a second line past what the log takes of one */
+		int kind = k <= KIND_LEVEL ? k : k <= KIND_LEVEL + 3 ? KIND_LEVEL_DETAIL + k - KIND_LEVEL - 1 : k - 3;
+
+		if (!kind_bytes[kind] && !kind_skips[kind])
+			continue;
+		if (length > 430)
+		{
+			platform_log("%s", line);
+			length = snprintf(line, sizeof(line), "GE: display list by kind, more:");
+		}
+		length += snprintf(line + length, sizeof(line) - length, " %s %.1f (%.1f; %.1f)", kind_names[kind],
+			kind_bytes[kind] / 1024.0 / kind_frames, kind_peak_bytes[kind] / 1024.0, (float)kind_skips[kind] / kind_frames);
+	}
 	platform_log("%s", line);
 	if (kind_bytes[KIND_MODEL])
 	{
