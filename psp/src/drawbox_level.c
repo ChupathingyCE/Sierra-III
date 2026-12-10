@@ -830,11 +830,12 @@ static void material_state(struct structure_bsp const *bsp, struct structure_lig
 }
 
 /* d1-ramlight option C: the words the two lookup readers ask, kept by vertex,
- * so a vertex asked again costs no stick read (512 entries, 4-way LRU, 16 KB;
+ * so a vertex asked again costs no stick read (2048 entries, 4-way LRU, 64 KB
+ * since d1-ramlight-2048, 512 entries missed the 1 ms bar;
  * a set is kept most recent first). Hashed as ramsim_feed hashed, which sized
  * it (ramsim-emu2). Emptied with the level and on a lookup with no material */
 #define LIGHTCACHE_WAYS 4
-#define LIGHTCACHE_SETS 128
+#define LIGHTCACHE_SETS 512
 
 struct lightcache_entry
 {
