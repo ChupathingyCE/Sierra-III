@@ -1344,7 +1344,7 @@ static __attribute__((noinline)) void stickprobe_open(const char *path)
 		stickprobe_file_bytes = (unsigned int)file_bytes;
 		sceIoChangeAsyncPriority(stickprobe_file, ASYNC_PRIORITY);
 		stickprobe_stop = 0;
-		stickprobe_thread = sceKernelCreateThread("stickprobe", stickprobe_run, 0x30, 0x1000, 0, NULL);
+		stickprobe_thread = sceKernelCreateThread("stickprobe", stickprobe_run, 0x30, 0x2000, 0, NULL);
 		if (stickprobe_thread >= 0 && sceKernelStartThread(stickprobe_thread, 0, NULL) < 0)
 		{
 			sceKernelDeleteThread(stickprobe_thread);
