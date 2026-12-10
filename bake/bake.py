@@ -151,6 +151,9 @@ SSPR = False
 # part, appended to the pack after modelconvert's (and sspr's) regions
 # (tools/farlevel.py); the runtime draws it under keep word farlevel
 FAR_LEVEL = False
+# --s1pack (bspform S1): each level's spans pack, <map>.s1p, made here in the
+# form the PSP writes on a first load (tools/s1packbake.py)
+S1PACK = False
 # --texfit-census DIR (TEXFIT1, keep word texfit): the folder of the mip-level
 # census's per-run files ('# map <name>', then 'key finest' lines); each map's
 # textures never sampled at their top level are also written from the finest
@@ -645,6 +648,13 @@ def bake_map(name, retail, out_maps, work, track, keep_work, detail='', sound=''
             start = os.path.getsize(log_path)
             run([sys.executable, os.path.join(LIB, 'farlevel.py'), final, pgeo], log_path, cwd=LIB, env=env)
             echo_from(name, log_path, start, ('farlevel:',))
+    # reads the map and, beside the pack, the .ptex and the .pstn made above
+    if S1PACK and name != 'ui':
+        log('%s: the spans pack' % name)
+        start = os.path.getsize(log_path)
+        run([sys.executable, os.path.join(LIB, 's1packbake.py'), final, pgeo, os.path.join(out_maps, name + '.s1p')],
+            log_path, cwd=LIB, env=env)
+        echo_from(name, log_path, start, ('s1packbake:', 's1pack:'))
     if not keep_work:
         shutil.rmtree(folder, ignore_errors=True)
     log('%s: done in %.0f s' % (name, time.time() - started))
@@ -867,6 +877,8 @@ def main():
     ap.add_argument('--far-level', action='store_true',
                     help='the far level as one part for each model it can (docs/box_far_level.md; keep word '
                          'farlevel; needs a C++ compiler)')
+    ap.add_argument('--s1pack', action='store_true',
+                    help="each level's spans pack <map>.s1p made here, not on the PSP's first load (keep word s1pack)")
     ap.add_argument('--sspr', action='store_true',
                     help="SSPR: lower levels of detail made for the models that have none, each with its error "
                          '(keep word sspr; needs a C++ compiler; the default load is as without it)')
@@ -912,12 +924,13 @@ def main():
     a = ap.parse_args()
     if a.sound == 'none':
         a.sound = ''
-    global COMPARE_OLD, PROFILE, COMPARE_PALETTES, LEVEL_SLIM, ALPHA_AUDIT, PRECONVERT, SKIN_VARIANTS, TEXFIT_CENSUS, SSPR, FAR_LEVEL
+    global COMPARE_OLD, PROFILE, COMPARE_PALETTES, LEVEL_SLIM, ALPHA_AUDIT, PRECONVERT, SKIN_VARIANTS, TEXFIT_CENSUS, SSPR, FAR_LEVEL, S1PACK
     LEVEL_SLIM = a.slim_level
     TEXFIT_CENSUS = a.texfit_census
     SKIN_VARIANTS = a.skin_variants
     SSPR = a.sspr
     FAR_LEVEL = a.far_level
+    S1PACK = a.s1pack
     PRECONVERT = a.preconvert
     COMPARE_OLD, PROFILE, COMPARE_PALETTES = a.compare_old, a.profile, a.compare_palettes
     ALPHA_AUDIT = a.alpha_audit

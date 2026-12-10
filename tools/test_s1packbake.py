@@ -88,5 +88,68 @@ class Pack(unittest.TestCase):
             s1packbake.read_pack(self.path)
 
 
+class Spans(unittest.TestCase):
+    """two materials, one cluster with all three surfaces and one with none:
+    material 0 opaque and lit, two triangles on 4 vertices; material 1
+    see-through and unlit, one triangle (its vertices stay out of the span)"""
+
+    def setUp(self):
+        def vertex(x, y, u, v):
+            return struct.pack('<3fI2f', x, y, 0.0, 0, u, v)
+
+        square = b''.join(vertex(x, y, x, y) for x, y in ((0, 0), (1, 0), (0, 1), (1, 1)))
+        lightmap = b''.join(struct.pack('<I2h', 0, t, t) for t in (0, 32767, 0, 32767))
+        materials = [
+            s1packbake.Material(0, 2, color=0xFF102030, base_key=0x100, lightmap_key=0x200, alpha_tested=1,
+                                address=0x0C000000, lit=True, count=4, vertices=square + lightmap),
+            s1packbake.Material(2, 1, pass_=s1packbake.SEE_THROUGH, base_key=0x300, address=0x0C000100,
+                                count=3, vertices=square[:72]),
+        ]
+        surfaces = [(0, 1, 2), (2, 1, 3), (0, 1, 2)]
+        self.spans = s1packbake.bsp_spans(materials, surfaces, [[2, 0, 1, 0], []], 24)
+
+    def test_sizes(self):
+        # chunk 0: record 32, 56 list words 224, vertices 48 + 48, indices 16,
+        # pool numbers 16 = 384; chunk 1: record 32, 29 words 128 = 160
+        self.assertEqual([len(s) for s in self.spans], [16 + 384 + 160, 16])
+        self.assertEqual(self.spans[0][:16], struct.pack('<II8x', 2, 560))
+        self.assertEqual(self.spans[1], struct.pack('<II8x', 0, 16))
+
+    def test_records(self):
+        record = s1packbake.RECORD
+        self.assertEqual(record.unpack_from(self.spans[0], 16),
+                         (0, 0, 1, 0x100, 0x200, 0xFF102030, 368, 48, 56, 24, 6))
+        self.assertEqual(record.unpack_from(self.spans[0], 400),
+                         (1, 2, 0, 0x300, 0, 0, 0xFFFFFFFF, 432, 29, 0, 3))
+
+    def test_vertices(self):
+        span = self.spans[0]
+        # the lattice's origin is (0.5, 0.5, 0) at 1/256
+        self.assertEqual(struct.unpack_from('<5h', span, 272), (0, 0, -128, -128, 0))
+        self.assertEqual(struct.unpack_from('<5h', span, 302), (32767, 32767, 128, 128, 0))
+        self.assertEqual(struct.unpack_from('<5h', span, 320), (0, 0, -128, -128, 0))
+        self.assertEqual(struct.unpack_from('<5h', span, 350), (32767, 32767, 128, 128, 0))
+        self.assertEqual(span[368:384], bytes((0, 1, 2, 2, 1, 3)) + bytes(10))
+        self.assertEqual(span[384:400], struct.pack('<4H', 0, 1, 2, 3) + b'\xff' * 8)
+
+    def test_list(self):
+        words = struct.unpack_from('<56I', self.spans[0], 48)
+        # records: materials 288, clusters 16, chunks 64, boxes 32: matrices at
+        # 400; two of 64 and 4 slot keys 64: slots at 592
+        self.assertEqual(words[0], 0x17000000)
+        self.assertEqual(words[5:7], (0x10000000, 0x0A000000 | 400))
+        self.assertEqual(words[11:13], (0x10000000, 0x0A000000 | 592))
+        self.assertEqual(words[19], 0x02000000 | 368)
+        self.assertEqual(words[21], 0x01000000 | 272)
+        self.assertEqual(words[25], 0x08000000 | (48 + 4 * 51))
+        self.assertEqual(words[26:28], (0x10000000, 0x0A000000 | (592 + 192)))
+        self.assertIn((0x100F0000, 0x0AFFFFF0), list(zip(words, words[1:])))  # the fog mark
+        self.assertEqual(words[-1], 0x0B000000)
+        # the see-through chunk's list: its own matrix, no vertices to point at
+        other = struct.unpack_from('<29I', self.spans[0], 432)
+        self.assertEqual(other[6], 0x0A000000 | 464)
+        self.assertEqual((other[19], other[21]), (0x02000000, 0x01000000))
+
+
 if __name__ == '__main__':
     unittest.main()
