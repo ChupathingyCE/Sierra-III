@@ -221,6 +221,59 @@ index 8d4b05a..80db818 100644
  	return hleLogDebug(Log::sceIo, kernelObjects.Destroy<DirListing>(id));
  }
  
+diff --git a/Core/HLE/sceKernelMemory.cpp b/Core/HLE/sceKernelMemory.cpp
+index fc197cd..ff7a1d0 100644
+--- a/Core/HLE/sceKernelMemory.cpp
++++ b/Core/HLE/sceKernelMemory.cpp
+@@ -50,6 +50,10 @@ const u32 TLSPL_WAITVALUE_RETURN_ADDR = 1;
+ // STATE BEGIN
+ BlockAllocator userMemory(256);
+ BlockAllocator kernelMemory(256);
++// halo-local: the ME's partition (4) where the PSP has it, 0x08300000-0x08400000, so a kernel
++// module's claim there (Sierra-III's sndpart) is granted as on the hardware, not refused
++BlockAllocator meMemory(256);
++static const u32 HALO_ME_PARTITION_BASE = 0x08300000, HALO_ME_PARTITION_SIZE = 0x00100000;
+ BlockAllocator volatileMemory(256);
+ 
+ static bool tlsplUsedIndexes[TLSPL_NUM_INDEXES];
+@@ -318,6 +322,8 @@ void __KernelMemoryInit()
+ {
+ 	MemBlockInfoInit();
+ 	kernelMemory.Init(PSP_GetKernelMemoryBase(), PSP_GetKernelMemoryEnd() - PSP_GetKernelMemoryBase(), false);
++	kernelMemory.AllocAt(HALO_ME_PARTITION_BASE, HALO_ME_PARTITION_SIZE, "halo ME partition");
++	meMemory.Init(HALO_ME_PARTITION_BASE, HALO_ME_PARTITION_SIZE, false);
+ 	userMemory.Init(PSP_GetUserMemoryBase(), PSP_GetUserPartitionEnd() - PSP_GetUserMemoryBase(), false);
+ 	volatileMemory.Init(PSP_GetVolatileMemoryStart(), PSP_GetVolatileMemoryEnd() - PSP_GetVolatileMemoryStart(), false);
+ 
+@@ -398,6 +404,7 @@ void __KernelMemoryShutdown()
+ 	kernelMemory.ListBlocks(LogLevel::LDEBUG);
+ #endif
+ 	kernelMemory.Shutdown();
++	meMemory.Shutdown(); // halo-local
+ 	tlsplThreadEndChecks.clear();
+ 	MemBlockInfoShutdown();
+ }
+@@ -410,9 +417,10 @@ BlockAllocator *BlockAllocatorFromID(int id) {
+ 	// where the export itself is kernel-only.
+ 	const bool kernelMode = hleIsKernelMode() || __KernelCurThreadIsKernelMode();
+ 	switch (id) {
++	case 4:
++		return &meMemory; // halo-local: the ME's partition, either mode
+ 	case KERNEL_PARTITION_ID:
+ 	case 3:
+-	case 4:
+ 		if (kernelMode)
+ 			return &kernelMemory;
+ 		return nullptr;
+@@ -449,6 +457,8 @@ int BlockAllocatorToID(const BlockAllocator *alloc) {
+ 
+ BlockAllocator *BlockAllocatorFromAddr(u32 addr) {
+ 	addr &= 0x3FFFFFFF;
++	if (addr >= HALO_ME_PARTITION_BASE && addr < HALO_ME_PARTITION_BASE + HALO_ME_PARTITION_SIZE)
++		return &meMemory; // halo-local
+ 	if (Memory::IsKernelAndNotVolatileAddress(addr))
+ 		return &kernelMemory;
+ 	if (Memory::IsKernelAddress(addr))
 diff --git a/Core/MIPS/Interpreter.cpp b/Core/MIPS/Interpreter.cpp
 index 723b566..9baa426 100644
 --- a/Core/MIPS/Interpreter.cpp
