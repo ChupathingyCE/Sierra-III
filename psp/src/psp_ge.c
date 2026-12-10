@@ -4434,6 +4434,14 @@ void *__wrap_sceGuGetMemory(int size)
 	return taken;
 }
 
+#ifdef PSP_DRAWBOX
+/* "s1listkind" (s1f-readers round 9, log only): the bytes list_take gave over
+the 300-frame window, all and by kind (the see, shadow and light rooms count
+the rise of 'took' around their own takes; a refused take adds nothing) */
+static unsigned long listkind_took, listkind_see_drawn_compact, listkind_see_drawn_float, listkind_see0_compact,
+	listkind_see0_float, listkind_shadow_compact, listkind_shadow_float, listkind_light_compact, listkind_light_float;
+#endif
+
 static void *list_take(int bytes)
 {
 	void *taken;
@@ -4447,6 +4455,9 @@ static void *list_take(int bytes)
 	}
 	if (!show3_room((unsigned int)bytes + 2048 + 128))
 		return NULL;
+#ifdef PSP_DRAWBOX
+	listkind_took += bytes;
+#endif
 	if (ge_kind_now == KIND_MODEL)
 		model_take_bytes += bytes;
 	if (list_cached < 0)
@@ -22044,7 +22055,8 @@ static struct level_stream *drawbox_see_stream(const void *vertices, const unsig
 	struct level_stream *copy;
 	struct ge_vertex *room;
 	void *compact;
-	int wants_compact;
+	int wants_compact, drawn;
+	unsigned long took;
 
 	if (!material)
 	{
@@ -22055,12 +22067,16 @@ static struct level_stream *drawbox_see_stream(const void *vertices, const unsig
 	if (highest < lowest)
 		return NULL;
 	copy = (struct level_stream *)list_take((int)(sizeof(struct level_stream) + 15) & ~15);
+	drawn = drawbox_level_material_drawn(material); /* s1listkind */
+	took = listkind_took;
 	room = copy ? (struct ge_vertex *)list_take((int)((highest - lowest + 1) * sizeof(struct ge_vertex))) : NULL;
-	/* s1-readers (11): compact room only where it's read. A drawn-0 copy
-	draws from its block pool (8), and the room taken for it filled the list,
-	so the frame's late draws were skipped (row s1readers8_listfull) */
+	*(drawn ? &listkind_see_drawn_float : &listkind_see0_float) += listkind_took - took;
+	/* s1-readers (11): compact room only where it's read: a drawn-0 copy
+	draws from its block pool (8) */
 	wants_compact = drawbox_level_s1readers_for(material);
+	took = listkind_took;
 	compact = wants_compact ? drawbox_compact_room(room, lowest, highest) : NULL;
+	*(drawn ? &listkind_see_drawn_compact : &listkind_see0_compact) += listkind_took - took;
 	if (!room || (!compact && wants_compact))
 	{
 		drawbox_see_no_room++;
@@ -26091,6 +26107,7 @@ static struct level_stream *drawbox_shadow_stream(const void *vertices, const un
 	float uv_scale[2];
 	unsigned int lowest, highest;
 	int pooled;
+	unsigned long took;
 
 	drawbox_shadow_calls++;
 	if (!material)
@@ -26121,8 +26138,12 @@ static struct level_stream *drawbox_shadow_stream(const void *vertices, const un
 	if (highest < lowest)
 		return NULL;
 	copy = (struct level_stream *)list_take((int)(sizeof(struct level_stream) + 15) & ~15);
+	took = listkind_took; /* s1listkind */
 	room = copy ? (struct ge_vertex *)list_take((int)((highest - lowest + 1) * sizeof(struct ge_vertex))) : NULL;
+	listkind_shadow_float += listkind_took - took;
+	took = listkind_took;
 	compact = drawbox_compact_room(room, lowest, highest);
+	listkind_shadow_compact += listkind_took - took;
 	if (!room || (!compact && drawbox_level_s1readers()))
 	{
 		drawbox_shadow_no_room++;
@@ -27638,6 +27659,7 @@ static struct level_stream *drawbox_light_stream(const void *vertices, const uns
 	const unsigned int *matrix_words;
 	float uv_scale[2];
 	int pooled;
+	unsigned long took;
 
 	drawbox_light_calls++;
 	if (!material)
@@ -27667,9 +27689,13 @@ static struct level_stream *drawbox_light_stream(const void *vertices, const uns
 	if (highest < lowest)
 		return NULL;
 	copy = (struct level_stream *)list_take((int)(sizeof(struct level_stream) + 15) & ~15);
+	took = listkind_took; /* s1listkind: the normals count as 'other' */
 	room = copy ? (struct ge_vertex *)list_take((int)((highest - lowest + 1) * sizeof(struct ge_vertex))) : NULL;
+	listkind_light_float += listkind_took - took;
 	normals = room ? (unsigned int *)list_take((int)((highest - lowest + 1) * sizeof(unsigned int))) : NULL;
+	took = listkind_took;
 	compact = drawbox_compact_room(normals, lowest, highest);
+	listkind_light_compact += listkind_took - took;
 	if (!normals || (!compact && drawbox_level_s1readers()))
 	{
 		drawbox_light_no_room++;
@@ -31375,6 +31401,19 @@ static void frame_end_show(void)
 			platform_log("GE: waited for the GE %lu us a frame (worst %lu) over the last 300 frames; frame end: cache write-back %lu us, buffer swap %lu, textures %lu; draws skipped with the display list full %lu in all; see-through parts placed by the CPU %lu; buffers on several nodes drawn rigid %lu; see-through flushes under the first-person projection %lu; HUD quads that left early with the depth test off %lu",
 				ge_wait_us / 300, ge_wait_worst, frame_end_us[0] / 300, frame_end_us[1] / 300, frame_end_us[2] / 300,
 				list_full_skips, transparent_placed, multi_node_rigid, first_person_flushes, screen_quad_bailed);
+#ifdef PSP_DRAWBOX
+			if (psp_keep("s1listkind"))
+				platform_log("GE: list kinds: see-drawn compact %lu, see-drawn float %lu, see-0 compact %lu, see-0 float %lu, "
+					"shadow compact %lu, shadow float %lu, light compact %lu, light float %lu, other %lu, limit %d, frames 300, "
+					"took %lu", listkind_see_drawn_compact, listkind_see_drawn_float, listkind_see0_compact,
+					listkind_see0_float, listkind_shadow_compact, listkind_shadow_float, listkind_light_compact,
+					listkind_light_float, listkind_took - listkind_see_drawn_compact - listkind_see_drawn_float -
+					listkind_see0_compact - listkind_see0_float - listkind_shadow_compact - listkind_shadow_float -
+					listkind_light_compact - listkind_light_float, list_limit, listkind_took);
+			listkind_took = listkind_see_drawn_compact = listkind_see_drawn_float = listkind_see0_compact =
+				listkind_see0_float = listkind_shadow_compact = listkind_shadow_float = listkind_light_compact =
+				listkind_light_float = 0;
+#endif
 			platform_log("GE: buffers on several nodes drawn rigid, by why: see-through %lu, no triangles given %lu, the skinning plan failed %lu",
 				multi_node_rigid_why[0], multi_node_rigid_why[1], multi_node_rigid_why[2]);
 			ge_kinds_report(); /* build 103 */

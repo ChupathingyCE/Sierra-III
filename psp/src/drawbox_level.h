@@ -104,6 +104,8 @@ int drawbox_level_s1readers(void);
 /* s1-readers (8): 1 when that material reads held spans (s1block3b and drawn);
  * a drawn-0 material the see and answer readers get keeps its block pool */
 int drawbox_level_s1readers_for(struct drawbox_material const *material);
+/* "s1listkind": 1 when the material is a drawn one, s1block3b or not */
+int drawbox_level_material_drawn(struct drawbox_material const *material);
 /* psp_ge.c: the 's1readers:' line at a bsp's end, its reader counts zeroed */
 void psp_ge_s1readers_line(int bsp, unsigned long home_bytes, unsigned long number_bytes, unsigned long home_far,
 	unsigned long rehomed);

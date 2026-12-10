@@ -59,6 +59,7 @@ int drawbox_level_unheld_used(struct drawbox_material const *material, const uns
 { (void)material; (void)indices; (void)reader; return (int)index_count; }
 int drawbox_level_s1readers(void) { return 0; }
 int drawbox_level_s1readers_for(struct drawbox_material const *material) { (void)material; return 0; }
+int drawbox_level_material_drawn(struct drawbox_material const *material) { (void)material; return 0; }
 void drawbox_level_origin(float origin[3]) { origin[0] = origin[1] = origin[2] = 0.0f; }
 unsigned int drawbox_level_normal(struct drawbox_material const *material, int index) { (void)material; (void)index; return 0; }
 int drawbox_level_compact_origin(struct drawbox_material const *material, float origin[3], float *step)
@@ -6228,6 +6229,11 @@ int drawbox_level_s1readers(void)
 int drawbox_level_s1readers_for(struct drawbox_material const *material)
 {
 	return s1readers_on() && material && material->drawn && !s1seeblock;
+}
+
+int drawbox_level_material_drawn(struct drawbox_material const *material)
+{
+	return material && material->drawn;
 }
 
 int drawbox_level_decode(struct drawbox_material const *material, int index, float out[5])
