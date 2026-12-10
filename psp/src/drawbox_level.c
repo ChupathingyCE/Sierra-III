@@ -2980,6 +2980,11 @@ struct s1span_header
  * table (s1-readers (2)) is filled from it. s1pack's version takes 0x200 */
 static int s1readers = -1;
 static unsigned long s1readers_number_bytes;
+/* s1-readers (9), test word "s1seeblock" (round 6, H1: d20-play's see-through
+ * parts on bsp 0's pack reload): the see and answer readers read every
+ * material from the block, never a home. Set in s1readers_homes_take (main
+ * thread), written back for the ME */
+static int s1seeblock;
 
 static int s1readers_on(void)
 {
@@ -3218,6 +3223,10 @@ static void s1readers_homes_take(short bsp_index)
 	}
 	sceKernelDcacheWritebackRange(level.materials, (unsigned int)level.material_count * sizeof *level.materials);
 	sceKernelDcacheWritebackRange(&s1readers, sizeof(s1readers)); /* s1-readers (4): set for the ME */
+	s1seeblock = psp_keep("s1seeblock"); /* s1-readers (9) */
+	sceKernelDcacheWritebackRange(&s1seeblock, sizeof(s1seeblock));
+	if (s1seeblock)
+		platform_log("s1seeblock: bsp %d see and answer read the block", (int)bsp_index);
 }
 
 /* s1-readers (2): placed chunk n's pool numbers into the home table (set:
@@ -6218,7 +6227,7 @@ int drawbox_level_s1readers(void)
  * the engine's path, its block pool, as before s1block3b */
 int drawbox_level_s1readers_for(struct drawbox_material const *material)
 {
-	return s1readers_on() && material && material->drawn;
+	return s1readers_on() && material && material->drawn && !s1seeblock;
 }
 
 int drawbox_level_decode(struct drawbox_material const *material, int index, float out[5])
@@ -6228,7 +6237,7 @@ int drawbox_level_decode(struct drawbox_material const *material, int index, flo
 
 	if (!material || material->base_at == DRAWBOX_NONE || index < 0 || index >= material->count)
 		return 0;
-	if (s1readers_on() && material->drawn) /* s1-readers (8): drawn 0 reads its block pool */
+	if (s1readers_on() && material->drawn && !s1seeblock) /* s1-readers (8): drawn 0 reads its block pool; (9) */
 	{
 		/* s1-readers (3): from its home in a held span, never the block */
 		c = (short const *)s1readers_home_vertex(material, (unsigned int)index);
