@@ -890,7 +890,7 @@ static struct
 	int form, open_state; /* open_state: -1 not tried this frame, else psp_s1form_open's */
 	unsigned int *span_at;
 	unsigned int in_flight;
-	unsigned long asked, read_failed, ring_full;
+	unsigned long asked, read_failed, ring_full, settled; /* settled: s1form_settle's waits */
 } s1step;
 static void s1step_line(void);
 static void s1step_frame(void);
@@ -2537,6 +2537,11 @@ static void s1span_list(unsigned int *words, struct drawbox_chunk const *chunk, 
 				lightmap_at : vertex_at;
 		else if (op == GE_JUMP)
 			to = list_at + (address - list_from);
+		else if (op == GE_CALL)
+			/* s1form-emu2: the bsp's own slots (matrix, base, lightmap, fog),
+			 * all in the block, kept as offsets into it: a reload may put the
+			 * block elsewhere (a10: 08e984a0 then 0925ead0) */
+			to = address - (block & 0x0fffffffu);
 		else
 			continue;
 		emit_address(words + i, op, (void const *)to);
@@ -2546,8 +2551,8 @@ static void s1span_list(unsigned int *words, struct drawbox_chunk const *chunk, 
 
 /* s1-draw (2): a span placed at base (its address, on a 16-byte step): the
  * inverse of s1span_list, record by record. Each list's IADDR, VADDR and JUMP
- * (offsets into the span) get base added; its CALLs stay as they are (the
- * bsp's own). A chunk whose vertices are 256 or fewer gets its VTYPE word at
+ * (offsets into the span) get base added; its CALLs (offsets into the block,
+ * the bsp's own slots) get this load's level.block added. A chunk whose vertices are 256 or fewer gets its VTYPE word at
  * 8-bit indices: the span alone says which, as ALIGN(distinct x COMPACT_BYTES)
  * (its vertex part, halved when lit) is no more than 256 x COMPACT_BYTES
  * exactly when distinct is 256 or fewer, and the next record follows its
@@ -2590,9 +2595,10 @@ static unsigned int s1span_place(char *span, unsigned int base, unsigned int *sp
 				if ((words[i] >> 24) != GE_BASE)
 					continue;
 				op = words[i + 1] >> 24;
-				if (op == GE_IADDR || op == GE_VADDR || op == GE_JUMP)
+				if (op == GE_IADDR || op == GE_VADDR || op == GE_JUMP || op == GE_CALL)
 				{
-					emit_address(words + i, op, (void const *)(base +
+					/* a CALL's offset is into this load's block, the rest into the span */
+					emit_address(words + i, op, (void const *)((op == GE_CALL ? (unsigned int)level.block : base) +
 						(((words[i] & 0x0f0000u) << 8) | (words[i + 1] & 0xffffffu))));
 					i++;
 				}
@@ -2988,9 +2994,6 @@ static int s1step_has_span(long c)
 	return s1step.form ? s1step.span_at[2 * c + 1] != 0 : level.spans[c] != NULL;
 }
 
-static void s1form_poll(void);
-static int s1form_sync = -1;
-
 static int s1step_copy(long c)
 {
 	extern int psp_ge_level_quiet(void);
@@ -3072,15 +3075,6 @@ static int s1step_copy(long c)
 		s1step.used += pages;
 		if (s1step.used > s1step.most)
 			s1step.most = s1step.used;
-		/* "s1formsync" (diagnostic, s1form-emu's misses): the read waited for
-		 * and placed at once, as the memcpy was, so nothing is late */
-		if (s1form_sync < 0)
-			s1form_sync = psp_keep("s1formsync");
-		if (s1form_sync)
-		{
-			psp_s1form_wait_idle();
-			s1form_poll();
-		}
 		return 1;
 	}
 	memcpy(to, span, header.bytes);
@@ -3145,6 +3139,36 @@ static void s1form_poll(void)
 	}
 }
 
+/* s1form-emu2 (foreman 04:4x): a camera-PVS cluster (want 1) not yet placed
+ * drew from the block for a frame (late: d40 shot 3, 51 px vs off; placed at
+ * once, 0 px), so this frame waits for its reads and places them: the reads
+ * the ring or a cut-short read held back are asked again, at most 8 rounds;
+ * a refused open leaves it late (counted), as before */
+static void s1form_settle(void)
+{
+	int round;
+	long b;
+
+	for (round = 0; round < 8; round++)
+	{
+		int waiting = 0;
+
+		for (b = 0; b < level.cluster_count && !waiting; b++)
+			waiting = s1step.clusters[b].want == 1 && !s1step.clusters[b].held && !s1step.clusters[b].no_room &&
+				s1step_has_span(b);
+		if (!waiting)
+			return;
+		for (b = 0; b < level.cluster_count; b++)
+			if (s1step.clusters[b].want == 1)
+				s1step_copy(b);
+		if (!s1step.open_state || !s1step.in_flight)
+			return;
+		psp_s1form_wait_idle();
+		s1form_poll();
+		s1step.settled++;
+	}
+}
+
 static void s1step_frame(void)
 {
 	if (!s1step.form)
@@ -3156,6 +3180,7 @@ static void s1step_frame(void)
 	if (s1step.in_flight)
 		s1form_poll();
 	s1step_frame_step();
+	s1form_settle();
 	/* (4): the handle let go once nothing is in flight or waiting */
 	if (!s1step.in_flight && !s1step.pending)
 		psp_s1form_close();
@@ -3243,9 +3268,9 @@ static void s1step_line(void)
 		unsigned int opens, refused, us, worst;
 
 		psp_s1form_counts(&opens, &refused, &us, &worst);
-		platform_log("s1form: bsp %d frames %lu asked %lu in flight %u read failed %lu ring full %lu late %lu opens %u "
+		platform_log("s1form: bsp %d frames %lu asked %lu in flight %u read failed %lu ring full %lu late %lu settled %lu opens %u "
 			"refused %u open us %u worst %u pool most KB %lu", (int)level.bsp_index, pass_counts.frames, s1step.asked,
-			s1step.in_flight, s1step.read_failed, s1step.ring_full, s1step.late, opens, refused, opens ? us / opens : 0,
+			s1step.in_flight, s1step.read_failed, s1step.ring_full, s1step.late, s1step.settled, opens, refused, opens ? us / opens : 0,
 			worst, s1step.most * (S1STEP_PAGE / 1024));
 	}
 }

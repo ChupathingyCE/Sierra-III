@@ -13,7 +13,8 @@ starting on 64 bytes. */
 
 /* bumped by any change to the span form: a pack of another version is rebuilt */
 /* 2 (s1f-src): s1pack's probe wrote made-up spans as bsp 0 under 1 */
-#define S1PACK_VERSION 2
+/* 3 (s1f-src): a list's GE_CALLs are offsets into the block, not its address */
+#define S1PACK_VERSION 3
 #define S1PACK_BSPS 32
 #define S1PACK_ALIGN 64
 
