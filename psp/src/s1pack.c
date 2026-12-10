@@ -42,6 +42,9 @@ static unsigned int *s1pack_table[S1PACK_BSPS];
 static int s1pack_writing = 0, s1pack_failed;
 static unsigned int s1pack_bsp, s1pack_clusters, s1pack_next, s1pack_at, s1pack_section, s1pack_started;
 static unsigned int *s1pack_new_table;
+/* s1f-fetch (5): the bytes written ahead (their pen, 0 none), and the next
+section's placed span (cluster + 1, 0 none) */
+static unsigned int s1pack_ahead_at, s1pack_placed, s1pack_placed_offset, s1pack_placed_bytes;
 /* "s1form" (lead 03:5x, open per step read): the path s1pack_open took, for
 s1pack_reopen; empty until an open made or found the pack */
 static char s1pack_kept_path[128];
@@ -88,6 +91,45 @@ void s1pack_close(void)
 		free(s1pack_new_table);
 	s1pack_new_table = NULL;
 	s1pack_writing = 0;
+	s1pack_ahead_at = s1pack_placed = 0;
+}
+
+int s1pack_ahead_begin(unsigned int *offset)
+{
+	if (s1pack_file < 0 || s1pack_writing || sceIoLseek32(s1pack_file, (int)s1pack_end_at, PSP_SEEK_SET) < 0)
+		return 0;
+	*offset = s1pack_ahead_at = s1pack_end_at;
+	return 1;
+}
+
+int s1pack_ahead_put(const void *data, unsigned int bytes)
+{
+	if (!s1pack_ahead_at || s1pack_file < 0 ||
+		(bytes && sceIoWrite(s1pack_file, data, bytes) != (int)bytes))
+	{
+		s1pack_ahead_at = 0;
+		return 0;
+	}
+	s1pack_ahead_at += bytes;
+	return 1;
+}
+
+int s1pack_ahead_end(void)
+{
+	unsigned int at = s1pack_ahead_at;
+
+	s1pack_ahead_at = 0;
+	if (!at || s1pack_file < 0 || !s1pack_pad(at))
+		return 0;
+	s1pack_end_at = s1pack_round(at);
+	return 1;
+}
+
+void s1pack_place(unsigned int cluster, unsigned int offset, unsigned int bytes)
+{
+	s1pack_placed = cluster + 1;
+	s1pack_placed_offset = offset;
+	s1pack_placed_bytes = bytes;
 }
 
 int s1pack_fd(void)
@@ -212,6 +254,12 @@ int s1pack_begin(unsigned int bsp, unsigned int cluster_count, unsigned int cons
 	at = s1pack_round(s1pack_section + table_bytes);
 	for (c = 0; c < cluster_count; c++)
 	{
+		if (s1pack_placed == c + 1)
+		{
+			s1pack_new_table[2 * c] = s1pack_placed_offset;
+			s1pack_new_table[2 * c + 1] = s1pack_placed_bytes;
+			continue;
+		}
 		s1pack_new_table[2 * c] = at;
 		s1pack_new_table[2 * c + 1] = bytes[c];
 		at = s1pack_round(at + bytes[c]);
@@ -237,6 +285,12 @@ int s1pack_put(unsigned int cluster, const void *span)
 		s1pack_failed = 1;
 		return 0;
 	}
+	if (s1pack_placed == cluster + 1)
+	{
+		/* (written ahead) */
+		s1pack_next++;
+		return 1;
+	}
 	bytes = s1pack_new_table[2 * cluster + 1];
 	if ((bytes && sceIoWrite(s1pack_file, span, bytes) != (int)bytes) || !s1pack_pad(s1pack_at + bytes))
 		s1pack_failed = 1;
@@ -253,6 +307,7 @@ int s1pack_end(void)
 	if (!s1pack_writing)
 		return 0;
 	s1pack_writing = 0;
+	s1pack_placed = 0;
 	slot = &s1pack_head.slot[s1pack_bsp];
 	if (!s1pack_failed && s1pack_next == s1pack_clusters)
 	{

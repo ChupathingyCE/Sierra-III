@@ -33,12 +33,6 @@
 #include "drawbox_ground.h"
 
 void platform_log(char const *format, ...);
-/* psp_memory.c: user RAM outside the heap when there's room (logs 'heap:
- * contiguous N KB outside the heap instead'), else the heap; zeroed */
-void *platform_contiguous_alloc(unsigned long size, unsigned long alignment, unsigned long physical_address,
-	unsigned long protect);
-void platform_contiguous_free(void *address);
-
 #define GROUND_LEAF_MOST 8
 #define GROUND_DEPTH_MOST 16
 #define GROUND_UP_BYTES 24
@@ -51,11 +45,16 @@ void platform_contiguous_free(void *address);
 #define GROUND_FRAME_BYTES 16
 /* s1f-fetch (3): the camera's node holds at most this many entries */
 #define GROUND_NODE_MOST 384
-/* a block ground_take took outside the heap goes back there; the rest to
- * free() (psp_memory.c's platform_contiguous_free does both) */
-#define GROUND_FREE(p) do { if (p) platform_contiguous_free(p); } while (0)
-#define GROUND_OUTSIDE_LEAST (16 * 1024)
+/* (the drawbox heap stops on free(NULL)) */
+#define GROUND_FREE(p) do { if (p) free(p); } while (0)
 #define GROUND_CALLERS 8
+/* s1f-fetch (5): the ranges are the quadtree's nodes down to this depth that
+ * hold at most ground_stream_most vertices; the index grows and the entries
+ * leave by these steps */
+#define GROUND_RANGE_DEPTH 6
+#define GROUND_BINS (1u << (2 * GROUND_RANGE_DEPTH))
+#define GROUND_INDEX_STEP 8192u
+#define GROUND_OUT_BYTES 8192u
 
 /* the bake's adds, in chunks of 2048 records a kind (no doubling block): class
  * records 20 B, up records 32 B (s1fcells-emu: the one 36 B array grew to a
@@ -171,6 +170,37 @@ static struct
 	long node_from, node_to;
 } fetch;
 
+/* s1f-fetch (5): the streamed bake (ground_stream_begin). pass 0 finds the
+ * box, 1 counts the vertices by their code's top bits, 2 on each hold one
+ * range's vertices: records, then sorted, then written as leaves */
+struct ground_material_box { float low[2], high[2]; long count; };
+static struct
+{
+	int on, done, pass, failed_put;
+	int bsp;
+	long materials, passes, ranges;
+	int (*put)(void const *data, unsigned int bytes);
+	struct ground_material_box *box; /* materials */
+	unsigned int *bins;              /* GROUND_BINS */
+	struct ground_up_record *records;
+	struct ground_sort_record *sorted;
+	long room, held;                 /* records' */
+	unsigned int bin, bin_count;     /* the range in hand */
+	unsigned int most;               /* a range's cap this bake */
+	float high[2];
+	unsigned char *index;            /* 6 B a leaf, the frame after them at the end */
+	unsigned int index_room, index_bytes;
+	unsigned char *out;              /* GROUND_OUT_BYTES */
+	unsigned int out_held, entry_bytes;
+	long up, class_n, leaves, refused, over15;
+	unsigned long failed;
+	unsigned int taken, peak;
+} stream;
+unsigned int ground_stream_most = 8192;
+static void ground_stream_free(void);
+static void ground_stream_add(long k, long i, float x, float y, float nz, unsigned int normal,
+	unsigned int radiosity, float const *uv, unsigned int lightmap_uv);
+
 static void ground_fetch_free(void)
 {
 	GROUND_FREE(fetch.index);
@@ -181,6 +211,7 @@ static void ground_fetch_free(void)
 void ground_free(void)
 {
 	ground_fetch_free();
+	ground_stream_free();
 	GROUND_FREE(ground.pool_count);
 	GROUND_FREE(ground.pool_offset);
 	ground_list_free(&ground.up_adds);
@@ -202,19 +233,13 @@ void ground_free(void)
 	ground_notup_on = 0;
 }
 
+/* the heap's only: never user RAM outside it (lead 2026-12-10 04:5x) */
 static void *ground_take(unsigned int bytes)
 {
 	void *p = malloc(bytes ? bytes : 4);
 
 	if (p)
 		memset(p, 0, bytes ? bytes : 4);
-	else if (bytes >= GROUND_OUTSIDE_LEAST)
-	{
-		/* s1fcells-emu3: the drawbox heap (8576 KB at 64 MB) had 1125 KB free
-		 * at c20 bsp 2's end step, 14 MB of user RAM free outside it */
-		p = platform_contiguous_alloc(bytes, 64, 0, 0);
-		platform_log("s1ground: bsp %d: %u bytes outside the heap %s", ground.bsp, bytes, p ? "taken" : "refused");
-	}
 	return p;
 }
 
@@ -251,6 +276,11 @@ void ground_add(long k, long i, float x, float y, float nz, unsigned int normal,
 	long c;
 	int up;
 
+	if (stream.on)
+	{
+		ground_stream_add(k, i, x, y, nz, normal, radiosity, uv, lightmap_uv);
+		return;
+	}
 	if (!ground_on || nz < GROUND_CLASS_NZ)
 		return;
 	if (k < 0 || k >= ground.materials || i < 0 || i >= (1L << 20))
@@ -626,6 +656,470 @@ void ground_end(void)
 		"deep %d largest-leaf %d (up %d class %d) over15 %ld words failed %ld written %ld", ground.bsp, ground.up_count, class_count, ground.leaves, (ground.entry_bytes + index_bytes + 1023) / 1024,
 		(index_bytes + 1023) / 1024, ground.depth, ground.deep, ground.most, ground.most_up, ground.most_class,
 		ground.over15, ground.failed, ground.written);
+}
+
+unsigned int ground_sum(unsigned int h, void const *data, unsigned int bytes)
+{
+	unsigned char const *x = (unsigned char const *)data;
+	unsigned int b;
+
+	for (b = 0; b < bytes; b++)
+		h = (h ^ x[b]) * 16777619u;
+	return h;
+}
+
+/* s1f-fetch (5): a take counted in the peak; given back by ground_stream_give */
+static void *ground_stream_take(unsigned int bytes)
+{
+	void *p = ground_take(bytes);
+
+	if (p)
+	{
+		stream.taken += bytes;
+		if (stream.taken > stream.peak)
+			stream.peak = stream.taken;
+	}
+	return p;
+}
+
+static void ground_stream_give(void *p, unsigned int bytes)
+{
+	if (p)
+	{
+		free(p);
+		stream.taken -= bytes;
+	}
+}
+
+/* the scratch back; the index span stays for ground_stream_spans */
+static void ground_stream_scratch_free(void)
+{
+	ground_stream_give(stream.box, (unsigned int)stream.materials * sizeof(*stream.box));
+	ground_stream_give(stream.bins, GROUND_BINS * 4);
+	ground_stream_give(stream.records, (unsigned int)stream.room * sizeof(*stream.records));
+	ground_stream_give(stream.sorted, (unsigned int)stream.room * sizeof(*stream.sorted));
+	ground_stream_give(stream.out, GROUND_OUT_BYTES);
+	stream.box = NULL;
+	stream.bins = NULL;
+	stream.records = NULL;
+	stream.sorted = NULL;
+	stream.out = NULL;
+	stream.room = 0;
+}
+
+static void ground_stream_free(void)
+{
+	ground_stream_scratch_free();
+	GROUND_FREE(stream.index);
+	memset(&stream, 0, sizeof(stream));
+}
+
+static void ground_stream_give_up(char const *what, unsigned int bytes)
+{
+	platform_log("s1ground: bsp %d: no memory for %s, %u bytes, skipped (peak %u bytes)", stream.bsp, what, bytes,
+		stream.peak);
+	ground_stream_free();
+}
+
+int ground_stream_begin(int bsp_index, long materials, unsigned int outside,
+	int (*put)(void const *data, unsigned int bytes))
+{
+	long k;
+
+	ground_free();
+	stream.bsp = bsp_index;
+	stream.materials = materials;
+	stream.put = put;
+	stream.taken = stream.peak = outside;
+	stream.pass = -1;
+	stream.box = (struct ground_material_box *)ground_stream_take((unsigned int)materials * sizeof(*stream.box));
+	stream.bins = (unsigned int *)ground_stream_take(GROUND_BINS * 4);
+	stream.out = (unsigned char *)ground_stream_take(GROUND_OUT_BYTES);
+	if (!stream.box || !stream.bins || !stream.out)
+	{
+		ground_stream_give_up("the ranges", (unsigned int)materials * sizeof(*stream.box) + GROUND_BINS * 4 +
+			GROUND_OUT_BYTES);
+		return 0;
+	}
+	for (k = 0; k < materials; k++)
+	{
+		stream.box[k].low[0] = stream.box[k].low[1] = 1e30f;
+		stream.box[k].high[0] = stream.box[k].high[1] = -1e30f;
+	}
+	ground.low[0] = ground.low[1] = 1e30f;
+	stream.high[0] = stream.high[1] = -1e30f;
+	stream.on = 1;
+	return 1;
+}
+
+static void ground_stream_add(long k, long i, float x, float y, float nz, unsigned int normal,
+	unsigned int radiosity, float const *uv, unsigned int lightmap_uv)
+{
+	unsigned int code;
+	int up;
+
+	if (nz < GROUND_CLASS_NZ)
+		return;
+	if (k < 0 || k >= stream.materials || i < 0 || i >= (1L << 20))
+	{
+		if (!stream.pass)
+			stream.failed++;
+		return;
+	}
+	up = nz >= GROUND_UP_NZ;
+	if (!stream.pass)
+	{
+		struct ground_material_box *b = &stream.box[k];
+
+		b->count++;
+		if (x < b->low[0]) b->low[0] = x;
+		if (x > b->high[0]) b->high[0] = x;
+		if (y < b->low[1]) b->low[1] = y;
+		if (y > b->high[1]) b->high[1] = y;
+		if (x < ground.low[0]) ground.low[0] = x;
+		if (x > stream.high[0]) stream.high[0] = x;
+		if (y < ground.low[1]) ground.low[1] = y;
+		if (y > stream.high[1]) stream.high[1] = y;
+		if (up)
+			stream.up++;
+		else
+			stream.class_n++;
+		return;
+	}
+	code = ground_code(x, y);
+	if (stream.pass == 1)
+	{
+		stream.bins[code >> (32 - 2 * GROUND_RANGE_DEPTH)]++;
+		return;
+	}
+	if ((code >> (32 - 2 * GROUND_RANGE_DEPTH)) - stream.bin >= stream.bin_count || stream.held >= stream.room)
+		return;
+	{
+		struct ground_up_record *r = &stream.records[stream.held];
+
+		r->add.id = ((unsigned int)k << 20) | (unsigned int)i;
+		r->add.x = x;
+		r->add.y = y;
+		r->add.normal = normal;
+		r->add.radiosity = radiosity;
+		if (up)
+		{
+			r->uv[0] = uv[0];
+			r->uv[1] = uv[1];
+			r->lightmap_uv = lightmap_uv;
+		}
+		/* sorted by code, then as ground_end's: up before class, each in
+		 * the order added */
+		stream.sorted[stream.held].code = code;
+		stream.sorted[stream.held].at = (unsigned int)stream.held | (up ? 0u : GROUND_AT_CLASS);
+		stream.held++;
+	}
+}
+
+/* the next range from stream.bin on that holds vertices: the largest node
+ * starting there with at most most of them (or the deepest). 0: none left */
+static int ground_stream_range(unsigned int most, unsigned int *count)
+{
+	while (stream.bin < GROUND_BINS)
+	{
+		unsigned int size = GROUND_BINS, n, b;
+
+		for (;;)
+		{
+			if (!(stream.bin % size))
+			{
+				for (n = 0, b = 0; b < size; b++)
+					n += stream.bins[stream.bin + b];
+				if (n <= most || size == 1)
+					break;
+			}
+			size /= 4;
+		}
+		stream.bin_count = size;
+		if (n)
+		{
+			*count = n;
+			return 1;
+		}
+		stream.bin += size;
+	}
+	return 0;
+}
+
+static void ground_stream_flush(void)
+{
+	if (stream.out_held && !stream.failed_put && !stream.put(stream.out, stream.out_held))
+		stream.failed_put = 1;
+	stream.out_held = 0;
+}
+
+/* a leaf's 6 index bytes; room kept for the frame after the last */
+static int ground_stream_index(unsigned int key, unsigned int up, unsigned int class_n)
+{
+	unsigned char *x;
+
+	if (stream.index_bytes + 6 + GROUND_FRAME_BYTES > stream.index_room)
+	{
+		unsigned int room = stream.index_room + GROUND_INDEX_STEP;
+		unsigned char *grown = (unsigned char *)ground_stream_take(room);
+
+		if (!grown)
+			return 0;
+		if (stream.index_bytes)
+			memcpy(grown, stream.index, stream.index_bytes);
+		ground_stream_give(stream.index, stream.index_room);
+		stream.index = grown;
+		stream.index_room = room;
+	}
+	x = stream.index + stream.index_bytes;
+	memcpy(x, &key, 4);
+	x[4] = (unsigned char)up;
+	x[5] = (unsigned char)class_n;
+	stream.index_bytes += 6;
+	return 1;
+}
+
+/* ground_node over the range's sorted records, written out: the same split,
+ * the same leaves and bytes (a leaf over 255 refused, as ground_pack_spans) */
+static int ground_stream_node(long from, long to, int depth, unsigned int key)
+{
+	struct ground_sort_record const *sorted = stream.sorted;
+	long n = to - from, up = 0, e, class_n;
+	int q, pass, gone;
+
+	if (n <= 0)
+		return 1;
+	for (e = from; e < to; e++)
+		up += !(sorted[e].at & GROUND_AT_CLASS);
+	class_n = n - up;
+	if (!((up <= GROUND_LEAF_MOST && class_n <= GROUND_LEAF_MOST) || depth == GROUND_DEPTH_MOST))
+	{
+		int shift = 30 - 2 * depth;
+		long at = from;
+
+		for (q = 0; q < 4; q++)
+		{
+			long end = at;
+
+			while (end < to && (long)((sorted[end].code >> shift) & 3u) == q)
+				end++;
+			if (!ground_stream_node(at, end, depth + 1, key | ((unsigned int)q << shift)))
+				return 0;
+			at = end;
+		}
+		return 1;
+	}
+	gone = up > 255 || class_n > 255;
+	if (!ground_stream_index(key, gone ? 0u : (unsigned int)up, gone ? 0u : (unsigned int)class_n))
+		return 0;
+	stream.leaves++;
+	stream.refused += gone;
+	for (pass = 1; pass >= 0 && !gone; pass--)
+		for (e = from; e < to; e++)
+		{
+			int a_up = !(sorted[e].at & GROUND_AT_CLASS);
+			struct ground_up_record const *r;
+			unsigned char *entry;
+
+			if (a_up != pass)
+				continue;
+			r = &stream.records[sorted[e].at & ~GROUND_AT_CLASS];
+			if (stream.out_held + GROUND_UP_BYTES > GROUND_OUT_BYTES)
+				ground_stream_flush();
+			entry = stream.out + stream.out_held;
+			memcpy(entry, &r->add.id, 4);
+			memcpy(entry + 4, &r->add.normal, 4);
+			memcpy(entry + 8, &r->add.radiosity, 4);
+			if (a_up)
+			{
+				memcpy(entry + 12, r->uv, 8);
+				memcpy(entry + 20, &r->lightmap_uv, 4);
+			}
+			stream.out_held += a_up ? GROUND_UP_BYTES : GROUND_CLASS_BYTES;
+			stream.entry_bytes += a_up ? GROUND_UP_BYTES : GROUND_CLASS_BYTES;
+		}
+	if (up > GROUND_LEAF_MOST || class_n > GROUND_LEAF_MOST)
+		ground.deep++;
+	if (up > 15 || class_n > 15)
+		stream.over15++;
+	if (n > ground.most)
+		ground.most = (int)n;
+	if (up > ground.most_up)
+		ground.most_up = (int)up;
+	if (class_n > ground.most_class)
+		ground.most_class = (int)class_n;
+	if (depth > ground.depth)
+		ground.depth = depth;
+	return 1;
+}
+
+/* the counts are in: the ranges' buffers at the largest range's size, the cap
+ * halved while the heap can't give them */
+static int ground_stream_buffers(void)
+{
+	unsigned int most;
+
+	for (most = ground_stream_most; most; most /= 2)
+	{
+		unsigned int n, largest = 0;
+		long ranges = 0;
+
+		for (stream.bin = 0; ground_stream_range(most, &n); stream.bin += stream.bin_count, ranges++)
+			if (n > largest)
+				largest = n;
+		stream.records = (struct ground_up_record *)ground_stream_take(largest * sizeof(*stream.records));
+		stream.sorted = (struct ground_sort_record *)ground_stream_take(largest * sizeof(*stream.sorted));
+		stream.room = (long)largest;
+		if (stream.records && stream.sorted)
+		{
+			stream.most = most;
+			stream.ranges = ranges;
+			stream.bin = 0;
+			return 1;
+		}
+		ground_stream_give(stream.records, largest * sizeof(*stream.records));
+		ground_stream_give(stream.sorted, largest * sizeof(*stream.sorted));
+		stream.records = NULL;
+		stream.sorted = NULL;
+		stream.room = 0;
+		if (most <= 512)
+			break;
+	}
+	return 0;
+}
+
+int ground_stream_pass(void)
+{
+	unsigned int n;
+
+	if (!stream.on)
+		return 0;
+	if (stream.pass < 0)
+	{
+		stream.pass = 0;
+		stream.passes = 1;
+		return 1;
+	}
+	if (!stream.pass)
+	{
+		if (!(stream.up + stream.class_n))
+		{
+			platform_log("s1ground: bsp %d: no vertices in the class", stream.bsp);
+			ground_stream_free();
+			return 0;
+		}
+		ground.scale[0] = stream.high[0] > ground.low[0] ? 65536.0f / (stream.high[0] - ground.low[0]) : 0.0f;
+		ground.scale[1] = stream.high[1] > ground.low[1] ? 65536.0f / (stream.high[1] - ground.low[1]) : 0.0f;
+		stream.pass = 1;
+		stream.passes++;
+		return 1;
+	}
+	if (stream.pass == 1)
+	{
+		if (!ground_stream_buffers() || !ground_stream_range(stream.most, &n))
+		{
+			ground_stream_give_up("a range", ground_stream_most * (unsigned int)(sizeof(*stream.records) +
+				sizeof(*stream.sorted)));
+			return 0;
+		}
+		stream.pass = 2;
+		stream.passes++;
+		stream.held = 0;
+		return 1;
+	}
+	/* a range's vertices are all in */
+	qsort(stream.sorted, (size_t)stream.held, sizeof(*stream.sorted), ground_sort_compare);
+	{
+		/* the range's node: its depth and path key */
+		unsigned int size = stream.bin_count;
+		int depth = GROUND_RANGE_DEPTH;
+
+		for (; size > 1; size /= 4)
+			depth--;
+		if (!ground_stream_node(0, stream.held, depth, stream.bin << (32 - 2 * GROUND_RANGE_DEPTH)))
+		{
+			ground_stream_give_up("the index", stream.index_room + GROUND_INDEX_STEP);
+			return 0;
+		}
+	}
+	stream.bin += stream.bin_count;
+	if (ground_stream_range(stream.most, &n))
+	{
+		stream.passes++;
+		stream.held = 0;
+		return 1;
+	}
+	ground_stream_flush();
+	stream.on = 0;
+	if (stream.failed_put)
+	{
+		platform_log("s1ground: bsp %d: the pack didn't take the entries", stream.bsp);
+		ground_stream_free();
+		return 0;
+	}
+	memcpy(stream.index + stream.index_bytes, ground.low, 8);
+	memcpy(stream.index + stream.index_bytes + 8, ground.scale, 8);
+	stream.index_bytes += GROUND_FRAME_BYTES;
+	stream.done = 1;
+	platform_log("s1ground: bsp %d: class n.z>=-0.3 entries up %ld class %ld leaves %ld KB %lu index KB %lu depth %d "
+		"deep %ld largest-leaf %d (up %d class %d) over15 %ld words failed %lu written %ld", stream.bsp, stream.up,
+		stream.class_n, stream.leaves,
+		((unsigned long)stream.entry_bytes + (unsigned long)stream.leaves * GROUND_INDEX_BYTES + 1023) / 1024,
+		((unsigned long)stream.leaves * GROUND_INDEX_BYTES + 1023) / 1024, ground.depth, (long)ground.deep,
+		ground.most, ground.most_up, ground.most_class, stream.over15, stream.failed, stream.up + stream.class_n);
+	ground_stream_scratch_free();
+	platform_log("s1ground: bsp %d peak %u bytes (ranges %ld, passes %ld, range cap %u)", stream.bsp, stream.peak,
+		stream.ranges, stream.passes, stream.most);
+	return 0;
+}
+
+/* does pool k have a vertex the pass in hand takes: all in pass 0; in a
+ * range's, its x, y box over the range's square */
+int ground_stream_wants(long k)
+{
+	struct ground_material_box const *b;
+	unsigned int low, high, key, side, kx = 0, ky = 0, qx0, qx1, qy0, qy1, size;
+	int bit, depth = GROUND_RANGE_DEPTH;
+
+	if (!stream.on || k < 0 || k >= stream.materials)
+		return 0;
+	if (!stream.pass)
+		return 1;
+	b = &stream.box[k];
+	if (!b->count)
+		return 0;
+	if (stream.pass == 1)
+		return 1;
+	/* the box's corners as codes (x the even bits, y the odd) */
+	low = ground_code(b->low[0], b->low[1]);
+	high = ground_code(b->high[0], b->high[1]);
+	for (size = stream.bin_count; size > 1; size /= 4)
+		depth--;
+	key = stream.bin << (32 - 2 * GROUND_RANGE_DEPTH);
+	side = depth ? 0x10000u >> depth : 0x10000u;
+	qx0 = qx1 = qy0 = qy1 = 0;
+	for (bit = 15; bit >= 0; bit--)
+	{
+		kx |= ((key >> (2 * bit)) & 1u) << bit;
+		ky |= ((key >> (2 * bit + 1)) & 1u) << bit;
+		qx0 |= ((low >> (2 * bit)) & 1u) << bit;
+		qy0 |= ((low >> (2 * bit + 1)) & 1u) << bit;
+		qx1 |= ((high >> (2 * bit)) & 1u) << bit;
+		qy1 |= ((high >> (2 * bit + 1)) & 1u) << bit;
+	}
+	return qx1 >= kx && qx0 < kx + side && qy1 >= ky && qy0 < ky + side;
+}
+
+int ground_stream_spans(int bsp_index, void const **index, unsigned int *index_bytes, unsigned int *entry_bytes,
+	unsigned long *refused)
+{
+	if (!stream.done || stream.bsp != bsp_index)
+		return 0;
+	*index = stream.index;
+	*index_bytes = stream.index_bytes;
+	*entry_bytes = stream.entry_bytes;
+	*refused = (unsigned long)stream.refused;
+	return 1;
 }
 
 /* s1f-fetch (1): bsp's two pack spans from ground_end's cells. The index, a

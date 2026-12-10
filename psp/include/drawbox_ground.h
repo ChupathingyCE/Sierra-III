@@ -37,6 +37,22 @@ int ground_fetch_node(float x, float y, unsigned int *at, unsigned int *bytes);
 void ground_fetch_drop(void);
 void ground_fetch_entries(void const *node, void (*each)(unsigned char const *entry, int up));
 int ground_fetch_has(void const *node, unsigned int id);
+/* s1f-fetch (5): the same cells made a leaf range at a time, the entries given
+ * to put as each range completes, so only one range's vertices are held. After
+ * begin, while ground_stream_pass: every material ground_stream_wants, its
+ * vertices to ground_add as in the bake (the same each pass). outside: the
+ * caller's buffers, counted in the peak line. Then spans gives the index span
+ * (held till ground_free) and the entries' size; 0: no cells */
+int ground_stream_begin(int bsp_index, long materials, unsigned int outside,
+	int (*put)(void const *data, unsigned int bytes));
+int ground_stream_pass(void);
+int ground_stream_wants(long k);
+int ground_stream_spans(int bsp_index, void const **index, unsigned int *index_bytes, unsigned int *entry_bytes,
+	unsigned long *refused);
+extern unsigned int ground_stream_most; /* a range's most vertices (the host test lowers it) */
+/* FNV-1a from h (first GROUND_SUM_START): the sum line's, index leaves then entries */
+#define GROUND_SUM_START 2166136261u
+unsigned int ground_sum(unsigned int h, void const *data, unsigned int bytes);
 void ground_notup_begin(void);
 void ground_bake_normal(long k, float nz, int lit);
 void ground_notup(long k, int have, float nz);

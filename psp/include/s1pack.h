@@ -44,6 +44,15 @@ then end (1 when the slot is written) */
 int s1pack_begin(unsigned int bsp, unsigned int cluster_count, unsigned int const *bytes);
 int s1pack_put(unsigned int cluster, const void *span);
 int s1pack_end(void);
+/* s1f-fetch (5): bytes written at the pack's end ahead of a bsp's section, a
+piece at a time (begin gives their offset; end rounds the pack's end past
+them; no write of a section may be open). Left unclaimed, they are dead bytes */
+int s1pack_ahead_begin(unsigned int *offset);
+int s1pack_ahead_put(const void *data, unsigned int bytes);
+int s1pack_ahead_end(void);
+/* the next section's table points cluster at bytes already written ahead; its
+put takes any span and writes nothing */
+void s1pack_place(unsigned int cluster, unsigned int offset, unsigned int bytes);
 /* where cluster's span lies in the pack; 0 if the bsp or cluster has none */
 int s1pack_span(unsigned int bsp, unsigned int cluster, unsigned int *offset, unsigned int *bytes);
 void s1pack_close(void);

@@ -3544,15 +3544,188 @@ static void s1step_line(void)
  * and either way only each cluster's {offset, bytes} kept, the spans freed.
  * 0: not this form (the caller bakes as before); 1: done, the step reads the
  * pack (s1step.form), or the spans stay in RAM if the pack failed */
+/* s1f-fetch (1), keep word "s1fetch" (with s1pack, s1ground): bsp's section
+ * takes the ground's two spans after its clusters */
+static int s1fetch_extra(short bsp_index, long clusters)
+{
+	return psp_keep("s1fetch") && psp_keep("s1pack") && psp_keep("s1ground") && psp_keep("s1span") &&
+		psp_s1form_on() && psp_keep("s1draw") && psp_keep("s1step") && clusters > 0 &&
+		(unsigned int)bsp_index < S1PACK_BSPS;
+}
+
+/* s1f-cells: material k's pack read (raw) to ground_add, every vertex with the
+ * light lookups' words at their offsets (vertex_words: the normal at 12,
+ * radiosity at the lightmap part's 0; drawbox_level_get_texcoords: base uv at
+ * stride - 8, lightmap uv shorts at the lightmap part's 4; unlit 0s);
+ * ground_add keeps the class */
+static void ground_add_material(long k, char const *raw, unsigned int stride, long count, int lit)
+{
+	unsigned int uv_at = (stride - 8) / 4;
+	long i;
+
+	for (i = 0; i < count; i++)
+	{
+		float n[3];
+		float const *vertex = (float const *)(raw + stride * i);
+		unsigned int lightmap_words[2] = {0u, 0u};
+
+		unpack_normal(((unsigned int const *)vertex)[3], n);
+		if (lit)
+			memcpy(lightmap_words, raw + stride * count + 8 * i, 8);
+		ground_add(k, i, vertex[0], vertex[1], n[2], ((unsigned int const *)vertex)[3], lightmap_words[0],
+			vertex + uv_at, lightmap_words[1]);
+		ground_bake_normal(k, n[2], lit); /* s1-notup: returns at once without its word */
+	}
+}
+
+/* the streamed cells' entries in the pack, written ahead of the bsp's section */
+static struct { int bsp_at; /* bsp + 1, 0 none */ unsigned int entries_at; } s1cells;
+
+/* does the pool loop pool this material: its own steps up to the fit, on its
+ * pack read (base and bake vertices in scratch, d1-wide's wider steps) */
+static int s1fetch_pools(unsigned int address, char const *raw, unsigned int stride, long count, float *scratch)
+{
+	const float *added_vertices = NULL;
+	long added = (long)psp_ge_bake_vertices(address, (unsigned int)count, &added_vertices), all = count + added, i;
+	float low[3] = {1e30f, 1e30f, 1e30f}, high[3] = {-1e30f, -1e30f, -1e30f};
+	float origin[3], uv_scale[2], step = DRAWBOX_COMPACT_STEP;
+	unsigned int uv_at = (stride - 8) / 4;
+	int axis, fitted;
+
+	for (i = 0; i < count; i++)
+	{
+		float const *vertex = (float const *)(raw + stride * i);
+		float *b = scratch + 5 * i;
+
+		b[0] = vertex[uv_at]; b[1] = vertex[uv_at + 1];
+		b[2] = vertex[0]; b[3] = vertex[1]; b[4] = vertex[2];
+		for (axis = 0; axis < 3; axis++)
+		{
+			if (b[2 + axis] < low[axis]) low[axis] = b[2 + axis];
+			if (b[2 + axis] > high[axis]) high[axis] = b[2 + axis];
+		}
+	}
+	for (i = 0; i < added; i++)
+	{
+		float const *a = added_vertices + 8 * i;
+		float *b = scratch + 5 * (count + i);
+
+		b[0] = a[3]; b[1] = a[4];
+		b[2] = a[0]; b[3] = a[1]; b[4] = a[2];
+	}
+	while (!(fitted = psp_ge_compact_fit(low, high, scratch, (int)all, origin, uv_scale, step)) &&
+		!psp_keep("d1nowidestep") && step < DRAWBOX_COMPACT_STEP * 64.0f)
+		step *= 2.0f;
+	if (psp_keep("d1widefloat") && step > DRAWBOX_COMPACT_STEP)
+		fitted = 0;
+	return fitted;
+}
+
+/* s1f-fetch (5) (lead 2026-12-10 04:5x): the bsp's cells, before its block is
+ * placed, from scratch off the heap that is given back before it: a pass over
+ * the pooled materials' pack vertices for the box, one for the ranges, then one
+ * a leaf range, its entries written to the pack as it completes. Nothing on a
+ * pack hit (the load reads the pack's) */
+static void s1fetch_cells_bake(struct structure_bsp *bsp, short bsp_index, long materials, long most, long most_all)
+{
+	struct structure_lightmap *lightmap;
+	struct structure_material *material;
+	long lightmap_index, material_index, k, index_leaves;
+	unsigned int stride = psp_geo_level_stride(), at = 0, start;
+	unsigned int pack_size = (unsigned int)most * (stride + 8u);
+	unsigned int scratch_size = (unsigned int)most_all * 2 * DRAWBOX_GE_VERTEX_BYTES;
+	void const *index;
+	unsigned int index_bytes, entry_bytes;
+	unsigned long refused;
+	char *raw;
+	float *scratch;
+
+	s1cells.bsp_at = 0;
+	if (most <= 0 || most_all <= 0 || materials <= 0)
+		return;
+	psp_s1form_wait_idle();
+	if (!psp_s1form_open() || s1pack_spans((unsigned int)bsp_index) == (unsigned int)bsp->clusters.count + 2)
+		return;
+	start = sceKernelGetSystemTimeLow();
+	raw = (char *)malloc(pack_size);
+	scratch = (float *)malloc(scratch_size);
+	if (!raw || !scratch)
+		platform_log("s1ground: bsp %d: no memory for the cells' read, %u bytes, skipped", (int)bsp_index,
+			pack_size + scratch_size);
+	else if (s1pack_ahead_begin(&at) &&
+		ground_stream_begin((int)bsp_index, materials, pack_size + scratch_size, s1pack_ahead_put))
+	{
+		int first = 1;
+
+		while (ground_stream_pass())
+		{
+			FOR_EACH_MATERIAL(bsp, k, material)
+			{
+				int lit;
+				unsigned int address, bytes;
+				long count = material->vertices.count;
+
+				if (!ground_stream_wants(k))
+					continue;
+				address = material_address(material, &lit);
+				bytes = (unsigned int)count * (stride + (lit ? 8u : 0u));
+				if (!address || psp_geo_pack_read(address, raw, bytes) != (int)bytes)
+					continue;
+				/* (only the first pass asks: a material that gave it nothing
+				 * isn't wanted again) */
+				if (first && !s1fetch_pools(address, raw, stride, count, scratch))
+					continue;
+				ground_add_material(k, raw, stride, count, lit);
+			}
+			first = 0;
+		}
+		if (ground_stream_spans((int)bsp_index, &index, &index_bytes, &entry_bytes, &refused) && s1pack_ahead_end())
+		{
+			s1cells.bsp_at = bsp_index + 1;
+			s1cells.entries_at = at;
+			index_leaves = (long)(index_bytes - 16) / 6;
+			platform_log("s1fetch: bsp %d cells streamed ms %u leaves %ld entries KB %u", (int)bsp_index,
+				(sceKernelGetSystemTimeLow() - start) / 1000, index_leaves, (entry_bytes + 1023) / 1024);
+		}
+	}
+	DRAWBOX_FREE(raw);
+	DRAWBOX_FREE(scratch);
+}
+
+/* the sum line's: over the index's leaves, then the entries read back from the
+ * pack; 0 when they can't be */
+static unsigned int s1fetch_sum(void const *index, unsigned int index_bytes, unsigned int at, unsigned int bytes)
+{
+	unsigned int h = ground_sum(GROUND_SUM_START, index, index_bytes - 16);
+	void *piece = malloc(4096);
+
+	if (!piece)
+		return 0;
+	while (bytes)
+	{
+		unsigned int n = bytes < 4096 ? bytes : 4096;
+
+		if (!s1pack_read(at, n, piece))
+		{
+			h = 0;
+			break;
+		}
+		h = ground_sum(h, piece, n);
+		at += n;
+		bytes -= n;
+	}
+	free(piece);
+	return h;
+}
+
 static int s1form_bake(short bsp_index, unsigned int bake_start)
 {
 	unsigned int c, count = (unsigned int)level.cluster_count, offset, bytes, written = 0, span_ms = 0;
 	unsigned int bsp = (unsigned int)bsp_index;
 	int hit;
-	/* s1f-fetch (1), keep word "s1fetch" (with s1pack, s1ground): the ground's
-	 * index and entries spans after the clusters; a slot of the other count
-	 * is rebaked */
-	unsigned int extra = psp_keep("s1fetch") && psp_keep("s1pack") && psp_keep("s1ground") ? 2 : 0;
+	/* s1f-fetch (1): the ground's index and entries spans after the clusters;
+	 * a slot of the other count is rebaked */
+	unsigned int extra = s1fetch_extra(bsp_index, level.cluster_count) ? 2 : 0;
 
 	if (!psp_s1form_on() || !psp_keep("s1draw") || !psp_keep("s1step") || level.cluster_count <= 0 ||
 		bsp >= S1PACK_BSPS)
@@ -3600,19 +3773,29 @@ static int s1form_bake(short bsp_index, unsigned int bake_start)
 		{
 			if (extra)
 			{
-				/* ground_end ran in the pool loop, before this */
+				/* s1fetch_cells_bake ran before the block: the entries are
+				 * in the pack already, the index in the heap */
 				unsigned long refused = 0;
-				unsigned int sum = 0;
+				unsigned int index_bytes = 0, entry_bytes = 0;
+				void const *index = NULL;
 
 				spans[count] = spans[count + 1] = NULL;
 				sizes[count] = sizes[count + 1] = 0;
-				if (ground_pack_spans((int)bsp_index, &spans[count], &sizes[count], &spans[count + 1],
-					&sizes[count + 1], &refused, &sum))
+				if (s1cells.bsp_at == bsp_index + 1 &&
+					ground_stream_spans((int)bsp_index, &index, &index_bytes, &entry_bytes, &refused))
+				{
+					spans[count] = index;
+					sizes[count] = index_bytes;
+					sizes[count + 1] = entry_bytes;
 					platform_log("s1fetch: bsp %d written index KB %u entries KB %u leaves %u refused %lu sum %08x",
-						(int)bsp_index, (sizes[count] + 1023) / 1024, (sizes[count + 1] + 1023) / 1024,
-						(sizes[count] - 16) / 6, refused, sum); /* (16: the codes' frame) */
+						(int)bsp_index, (index_bytes + 1023) / 1024, (entry_bytes + 1023) / 1024,
+						(index_bytes - 16) / 6, refused, /* (16: the codes' frame) */
+						s1fetch_sum(index, index_bytes, s1cells.entries_at, entry_bytes));
+					s1pack_place(count + 1, s1cells.entries_at, entry_bytes);
+				}
 				else
 					platform_log("s1fetch: bsp %d no cells", (int)bsp_index);
+				s1cells.bsp_at = 0;
 			}
 			for (c = 0; c < count; c++)
 			{
@@ -3930,6 +4113,10 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 			s1step.owner = NULL;
 			platform_log("s1step: bsp %d: pool freed before the block", (int)bsp_index);
 		}
+		/* s1f-fetch (5): the ground cells first, their scratch given back
+		 * before the block is placed */
+		if (s1fetch_extra(bsp_index, bsp->clusters.count))
+			s1fetch_cells_bake(bsp, bsp_index, materials, most, most_all);
 		if (!level.allocated)
 		{
 			level.allocated = malloc(bytes + 15);
@@ -4014,7 +4201,8 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 	at += DRAWBOX_ALIGN(list_room * 4);
 	if (psp_keep("groundcount"))
 		groundcount_begin(bsp, materials);
-	if (psp_keep("s1ground"))
+	/* (with s1fetch the cells were streamed above) */
+	if (psp_keep("s1ground") && !s1fetch_extra(bsp_index, bsp->clusters.count))
 	{
 		ground_begin((int)bsp_index, materials);
 		if (psp_keep("s1notup"))
@@ -4181,26 +4369,9 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 				if (n[2] >= 0.7f)
 					groundcount.flags[groundcount.offset[k] + i] |= DRAWBOX_GROUNDCOUNT_UP;
 			}
-		/* s1-ground: the raw vertex's world x, y (word 0, 1). s1f-cells: every
-		 * vertex with the light lookups' words, from this pack read at their
-		 * offsets (vertex_words: the normal at 12, radiosity at the lightmap
-		 * part's 0; drawbox_level_get_texcoords: base uv at stride - 8,
-		 * lightmap uv shorts at the lightmap part's 4; unlit 0s); ground_add
-		 * keeps the class */
+		/* s1-ground: the raw vertex's world x, y (word 0, 1) */
 		if (ground_on)
-			for (i = 0; i < count; i++)
-			{
-				float n[3];
-				float const *vertex = (float const *)(raw + stride * i);
-				unsigned int lightmap_words[2] = {0u, 0u};
-
-				unpack_normal(((unsigned int const *)vertex)[3], n);
-				if (lit)
-					memcpy(lightmap_words, raw + stride * count + 8 * i, 8);
-				ground_add(k, i, vertex[0], vertex[1], n[2], ((unsigned int const *)vertex)[3], lightmap_words[0],
-					vertex + uv_at, lightmap_words[1]);
-				ground_bake_normal(k, n[2], lit); /* s1-notup: returns at once without its word */
-			}
+			ground_add_material(k, raw, stride, count, lit);
 		for (i = 0; i < added; i++)
 			((unsigned short *)(level.block + at))[count + i] =
 				normal_encode(((unsigned int const *)(added_vertices + 8 * i))[7]);
