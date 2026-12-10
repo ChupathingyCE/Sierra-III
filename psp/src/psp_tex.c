@@ -4111,6 +4111,22 @@ void psp_tex_screen_free(void)
 		preload_vram();
 }
 
+/* "stickwho" (psp_trace.c): the two arenas' size, what they hold and the
+textures they have evicted */
+void psp_tex_cache_state(unsigned int *cap_kb, unsigned int *resident_kb, unsigned long *evicted)
+{
+	unsigned int resident_bytes = 0;
+	int index;
+
+	if (entries && resident_at)
+		for (index = 0; index < entry_count; index++)
+			if (resident_at[index])
+				resident_bytes += alignment(entries[index].size);
+	*cap_kb = ((arenas[0].end - arenas[0].start) + (arenas[1].end - arenas[1].start)) / 1024;
+	*resident_kb = resident_bytes / 1024;
+	*evicted = evictions;
+}
+
 void psp_tex_frame_end(void)
 {
 	me_book_merge();
