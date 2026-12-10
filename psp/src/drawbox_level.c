@@ -905,6 +905,15 @@ static struct { unsigned long frames, clusters, calls, skipped, binds, unbound, 
  * record's word 3) */
 static unsigned long prepares;
 
+/* d1-heldset (bspform S1's held-set count), "heldset": prints only. The bake
+ * puts each cluster's piece bytes (its drawn chunks' indices, and each chunk's
+ * own distinct vertices re-cut from the pool) in heldset_kb, in bytes; prepare
+ * sums them over the frame's clusters. heldset_on: this bsp's table is filled */
+#define DRAWBOX_HELDSET_CLUSTERS 1024
+static unsigned int heldset_kb[DRAWBOX_HELDSET_CLUSTERS];
+static int heldset_on;
+static struct { unsigned long clusters, kb; } heldset_most;
+
 /* a bind slot (its offset into the block) brought up to date, once a frame:
  * its texture asked for (psp_tex_slot_words: brought in, counted used this
  * frame) and, when the address it sits at isn't the one the slot binds, the
@@ -1411,6 +1420,7 @@ void drawbox_level_pass_prepare(short const *clusters, long cluster_count)
 {
 	long i;
 	unsigned long crossing = 0;
+	unsigned long held_clusters = 0, held_bytes = 0;
 
 	if (!level.chunks || !clusters)
 		return;
@@ -1437,6 +1447,11 @@ void drawbox_level_pass_prepare(short const *clusters, long cluster_count)
 			continue;
 		}
 		pass_counts.clusters++;
+		if (heldset_on)
+		{
+			held_clusters++;
+			held_bytes += heldset_kb[clusters[i]];
+		}
 		cluster = &level.clusters[clusters[i]];
 		chunk = level.chunks + cluster->first_chunk;
 		end = chunk + cluster->chunk_count;
@@ -1470,6 +1485,17 @@ void drawbox_level_pass_prepare(short const *clusters, long cluster_count)
 	pass_counts.crossing += crossing;
 	if (crossing > pass_counts.crossing_most)
 		pass_counts.crossing_most = crossing;
+	if (heldset_on)
+	{
+		if (held_clusters > heldset_most.clusters)
+			heldset_most.clusters = held_clusters;
+		if (held_bytes / 1024 > heldset_most.kb)
+		{
+			heldset_most.kb = held_bytes / 1024;
+			platform_log("heldset: bsp %d frame %lu: clusters %lu, %lu KB (most clusters %lu)", (int)level.bsp_index,
+				pass_counts.frames, held_clusters, heldset_most.kb, heldset_most.clusters);
+		}
+	}
 }
 
 /* d1-detail (b): whether a chunk's box reaches within the detail fade's far end
@@ -2251,6 +2277,7 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 		platform_log("bakesteps: stride %u; releasing", stride);
 	/* d1-bspbake: the last bsp's contents go, its block is held for this one */
 	drawbox_level_release();
+	heldset_on = 0;
 	memset(&list_parts, 0, sizeof(list_parts));
 	if (steps)
 		platform_log("bakesteps: bsp %d at %08x: %ld lightmaps, %ld surfaces, %ld clusters, %ld leaves, %ld refs, stride %u",
@@ -2830,6 +2857,70 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 			undrawn_materials++;
 			undrawn_bytes += DRAWBOX_ALIGN(pool->count * DRAWBOX_COMPACT_BYTES) * (pool->lightmap_at != DRAWBOX_NONE ? 2 : 1) +
 				DRAWBOX_ALIGN(pool->count * DRAWBOX_NORMAL_BYTES);
+		}
+	}
+	/* d1-heldset: a drawn chunk's piece, were it held alone: its indices (16
+	 * bits each) and one copy of each vertex they name, so a vertex two chunks
+	 * share is counted in both */
+	if (psp_keep("heldset"))
+	{
+		if (level.cluster_count > DRAWBOX_HELDSET_CLUSTERS)
+			platform_log("heldset: bsp %d: clusters %ld past %d, skipped", (int)bsp_index, level.cluster_count,
+				DRAWBOX_HELDSET_CLUSTERS);
+		else
+		{
+			unsigned int most = 0, sum = 0, largest = 0;
+			unsigned char *seen;
+			long c;
+
+			for (k = 0; k < level.material_count; k++)
+				if (level.materials[k].base_at != DRAWBOX_NONE && (unsigned int)level.materials[k].count > most)
+					most = (unsigned int)level.materials[k].count;
+			seen = (unsigned char *)malloc(most / 8 + 1);
+			if (!seen)
+				platform_log("heldset: bsp %d: no memory for %u vertex bits, skipped", (int)bsp_index, most);
+			else
+			{
+				for (c = 0; c < level.cluster_count; c++)
+				{
+					struct drawbox_cluster const *cluster = &level.clusters[c];
+					unsigned int bytes = 0, n;
+
+					for (n = 0; n < cluster->chunk_count && cluster->first_chunk + n < (unsigned int)level.chunk_count; n++)
+					{
+						struct drawbox_chunk const *chunk = &level.chunks[cluster->first_chunk + n];
+						struct drawbox_material const *pool;
+						unsigned short const *index;
+						unsigned int j, count, distinct = 0;
+
+						if (chunk->material >= level.material_count)
+							continue;
+						pool = &level.materials[chunk->material];
+						if (!pool->drawn || pool->base_at == DRAWBOX_NONE)
+							continue;
+						count = (unsigned int)pool->count;
+						index = (unsigned short const *)(level.block + chunk->index_at);
+						memset(seen, 0, most / 8 + 1);
+						for (j = 0; j < chunk->index_count; j++)
+							if (index[j] < count && !(seen[index[j] / 8] & (1 << (index[j] % 8))))
+							{
+								seen[index[j] / 8] |= 1 << (index[j] % 8);
+								distinct++;
+							}
+						bytes += chunk->index_count * 2 + distinct *
+							(DRAWBOX_COMPACT_BYTES * (pool->lightmap_at != DRAWBOX_NONE ? 2 : 1) + DRAWBOX_NORMAL_BYTES);
+					}
+					heldset_kb[c] = bytes;
+					sum += bytes;
+					if (bytes > largest)
+						largest = bytes;
+				}
+				DRAWBOX_FREE(seen);
+				heldset_most.clusters = heldset_most.kb = 0;
+				heldset_on = 1;
+				platform_log("heldset: bsp %d: clusters %ld, sum %u KB, largest cluster %u KB", (int)bsp_index,
+					level.cluster_count, sum / 1024, largest / 1024);
+			}
 		}
 	}
 	if (psp_keep("d1matlog"))
