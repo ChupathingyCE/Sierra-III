@@ -2130,7 +2130,8 @@ static void s1bdp_frame(short const *clusters, long cluster_count)
 
 	if (on < 0)
 		on = psp_keep("seedwho") ? 1 : 0;
-	if (!on || !level.span_list || !level.span_parts)
+	/* (not span_parts: a side without s1block has none, and it must print) */
+	if (!on || !level.span_list)
 		return;
 	s1bdp_since++;
 	if (s1bdp_since > 300 || (s1bdp_since > 3 && s1bdp_since % 10 != 0))
@@ -2149,7 +2150,7 @@ static void s1bdp_frame(short const *clusters, long cluster_count)
 		{
 			struct drawbox_material const *material = &level.materials[chunk->material];
 			unsigned int n = (unsigned int)(chunk - level.chunks);
-			unsigned int const *list, *parts;
+			unsigned int const *list;
 			unsigned int j;
 
 			if (chunk->pass != DRAWBOX_PASS_OPAQUE || chunk->list_at == DRAWBOX_NONE || chunk->list_words == 0 ||
@@ -2206,6 +2207,8 @@ static void s1bdp_frame(short const *clusters, long cluster_count)
 								to == ((unsigned int)level.fog_slot & 0x0fffffffu) ? 4 : 0;
 							call_bad += !value;
 						}
+						else if (op == GE_VADDR) /* its first six vertices */
+							vertices = s1bdp_sum(vertices, (void const *)to, 60);
 						lists = s1bdp_word(lists, (op << 24) | (value & 0xffffffu));
 						j++;
 						continue;
@@ -2213,9 +2216,6 @@ static void s1bdp_frame(short const *clusters, long cluster_count)
 				}
 				lists = s1bdp_word(lists, word);
 			}
-			parts = level.span_parts + 2 * n;
-			if (parts[1] > parts[0] && parts[1] - parts[0] <= 0x40000)
-				vertices = s1bdp_sum(vertices, (void const *)parts[0], parts[1] - parts[0]);
 		}
 	}
 	platform_log("s1bdp: bsp %d at %u calls %u cut %u nospan %u rec %08x mat %08x list %08x vtx %08x badcall %u",
@@ -7009,6 +7009,19 @@ void drawbox_level_origin(float origin[3])
  * or the index is past its pool. d1-heapB: decoded from its 2 B */
 unsigned int drawbox_level_normal(struct drawbox_material const *material, int index)
 {
+	/* s1bd-parting (probe, never for play; keep s1bdnorm): with the block
+	 * gone, an up normal instead of none. The black walls lit again would
+	 * place them on this reader's 0 */
+	static int up_on = -1;
+
+	if (up_on < 0)
+		up_on = psp_keep("s1bdnorm") ? 1 : 0;
+	if (up_on && material && !level.block)
+	{
+		static float const up[3] = {0.0f, 0.0f, 1.0f};
+
+		return pack_normal(up);
+	}
 	if (!material || !level.block || material->normals_at == DRAWBOX_NONE || index < 0 || index >= material->count)
 		return 0; /* (!level.block: s1f-blockdel, spans carry no normals) */
 	return normal_decode(((unsigned short const *)(level.block + material->normals_at))[index]);
