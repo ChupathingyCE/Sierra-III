@@ -10211,10 +10211,6 @@ static void level_copy_follow(struct level_stream *stream, const float *origin)
 	level_vertices_moved += (unsigned long)stream->count;
 }
 
-#if defined(PSP_DRAWBOX)
-static void drawboxcmp_normals(const void *key, const struct level_stream *stream);
-#endif
-
 static struct level_stream *level_stream_get(const void *vertices, const void *lightmap_vertices, int count)
 {
 	const void *key = stream_key(vertices);
@@ -24566,6 +24562,10 @@ static unsigned int lookup_seen[LEVEL_STREAMS], lookup_window = 0;
 static unsigned long lookup_finds, lookup_missing, lookup_vertices, lookup_undecoded;
 static float lookup_position_worst, lookup_uv_worst, lookup_uv_steps_worst;
 
+/* d1-delete 5: the prototype sat in the copies' block level_stream_get went with
+(d1delete-emu build 2, 48437535216); drawboxcmp_find and the copies' build call it */
+static void drawboxcmp_normals(const void *key, const struct level_stream *stream);
+
 static void drawboxcmp_find(const void *vertices, const struct level_stream *stream)
 {
 	const struct drawbox_material *material;
@@ -30232,15 +30232,15 @@ static void frame_end_show(void)
 			platform_log("GE: model14: %lu parts (%lu vertices, %lu KB less than 24-byte records); see-through asks refused %lu; skinned parts at full size %lu (%lu vertices; 10 bytes less a vertex would free %lu KB)",
 				model14_parts, model14_vertices, model14_vertices * 10 / 1024, model14_refused,
 				model14_skinned_parts, model14_skinned_vertices, model14_skinned_vertices * 10 / 1024);
+#if !defined(PSP_DRAWBOX) /* d1-delete: the arena and the carve go (drawbox_d1.list); d1delete-emu build 2 (48437535216) found this log's statics gone */
 		if (arena_state > 0)
 		{
 			platform_log("GE: the copies' arena: %lu of %u KB used, largest free %u KB; let go for room %lu; pieces to the heap %lu (%lu there now), kept off the heap's reserve %lu (tables %lu); compacted %lu times, %lu KB; brought back %lu",
 				ARENA_ROOM->used / 1024, ARENA_ROOM->bytes / 1024, arena_largest / 1024, arena_let_go, arena_from_heap, arena_heap_live,
 				copy_reserve_refused, heap_reserve_refused, arena_compactions, arena_moved_kb, arena_migrated);
-#if !defined(PSP_DRAWBOX) /* d1-delete: the carve goes (drawbox_d1.list) */
 			carve_report();
-#endif
 		}
+#endif
 		platform_log("GE: widget sprites %lu (%lu begun, %lu untextured; %lu of %lu flare answers clear, %lu rays cast, %lu answers kept); change colour passes %lu (%lu left out, the map not resident), self-illumination %lu (%lu with glow maps, %lu clamped, %lu without a glow map: unlit); meter palettes %lu worked out, %lu reused; HUD quads %lu us a frame (with the see-through flush inside), characters %lu (picture changed %lu times)",
 			widget_sprites, widget_begins, widget_untextured, occlusion_visible, occlusion_tests, psp_occlusion_rays_cast, psp_occlusion_rays_kept, change_passes, change_unbound, glow_passes, glow_mapped, glow_clamped, glow_unmapped, meter_worked, meter_reused, hud_quad_us / (frames ? frames : 1), text_us / (frames ? frames : 1), text_changes);
 		platform_log("GE: flares hidden by the level alone %lu (their objects not tested); flarescheck: %lu answers compared, %lu differed",
