@@ -3892,32 +3892,6 @@ static int s1fetch_pools(unsigned int address, char const *raw, unsigned int str
 	return fitted;
 }
 
-/* the sum lines': over the index's leaves, then the entries read back from the
- * pack; 0 when they can't be */
-static unsigned int s1fetch_sum(void const *index, unsigned int index_bytes, unsigned int at, unsigned int bytes)
-{
-	unsigned int h = ground_sum(GROUND_SUM_START, index, index_bytes - 16);
-	void *piece = malloc(4096);
-
-	if (!piece)
-		return 0;
-	while (bytes)
-	{
-		unsigned int n = bytes < 4096 ? bytes : 4096;
-
-		if (!s1pack_read(at, n, piece))
-		{
-			h = 0;
-			break;
-		}
-		h = ground_sum(h, piece, n);
-		at += n;
-		bytes -= n;
-	}
-	free(piece);
-	return h;
-}
-
 /* s1f-fetch (5) (lead 2026-12-10 04:5x): the bsp's cells, before its block is
  * placed, from scratch off the heap that is given back before it: a pass over
  * the pooled materials' pack vertices for the box, one for the ranges, then one
@@ -3983,14 +3957,36 @@ static void s1fetch_cells_bake(struct structure_bsp *bsp, short bsp_index, long 
 			index_leaves = (long)(index_bytes - 16) / 6;
 			platform_log("s1fetch: bsp %d cells streamed ms %u leaves %ld entries KB %u", (int)bsp_index,
 				(sceKernelGetSystemTimeLow() - start) / 1000, index_leaves, (entry_bytes + 1023) / 1024);
-			/* here too: the "written" line comes after the block, which a
-			 * 32 MB model can't place yet (s1block-emu 48552340808) */
-			platform_log("s1fetch: bsp %d streamed refused %lu sum %08x", (int)bsp_index, refused,
-				s1fetch_sum(index, index_bytes, at, entry_bytes));
 		}
 	}
 	DRAWBOX_FREE(raw);
 	DRAWBOX_FREE(scratch);
+}
+
+/* the sum line's: over the index's leaves, then the entries read back from the
+ * pack; 0 when they can't be */
+static unsigned int s1fetch_sum(void const *index, unsigned int index_bytes, unsigned int at, unsigned int bytes)
+{
+	unsigned int h = ground_sum(GROUND_SUM_START, index, index_bytes - 16);
+	void *piece = malloc(4096);
+
+	if (!piece)
+		return 0;
+	while (bytes)
+	{
+		unsigned int n = bytes < 4096 ? bytes : 4096;
+
+		if (!s1pack_read(at, n, piece))
+		{
+			h = 0;
+			break;
+		}
+		h = ground_sum(h, piece, n);
+		at += n;
+		bytes -= n;
+	}
+	free(piece);
+	return h;
 }
 
 static int s1form_bake(short bsp_index, unsigned int bake_start)
