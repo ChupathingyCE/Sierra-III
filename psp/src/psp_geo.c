@@ -33,6 +33,7 @@ psp_geo_generation(), which changes with every load into the block. */
 #include "psp_me.h" /* psp_on_me */
 #include "psp_paths.h"   /* ms0:/halo or ms0:/halomp, and the maps */
 #include "psp_metrics.h"
+#include "s1pack.h"      /* "s1pack": S1's pack, written and read back */
 
 void platform_log(const char *format, ...);
 int psp_keep(const char *name);
@@ -1434,6 +1435,8 @@ static volatile unsigned int s1reader_done, s1reader_done_class[2], s1reader_rea
 static unsigned int s1probe_pieces[STICKPROBE_READS];
 static int s1probe_slot[1 + S1PROBE_GROUND], s1probe_slots = 0;
 static unsigned int s1probe_ground_k, s1probe_unequal;
+/* "s1pack" on at this map's open: its probe (below) takes the place of this one */
+static int s1pack_probe_on = 0;
 
 /* where piece k of a request starts in the pack */
 static unsigned int s1reader_piece_at(const struct s1reader_request *request, unsigned int k)
@@ -1645,9 +1648,10 @@ static __attribute__((noinline)) void s1reader_open(const char *path)
 	if (file_bytes > S1READER_PIECE)
 	{
 		s1reader_ring = calloc(S1READER_SLOTS, sizeof(*s1reader_ring));
-		s1probe_buffer = memalign(64, S1PROBE_BUFFER);
+		if (!s1pack_probe_on)
+			s1probe_buffer = memalign(64, S1PROBE_BUFFER);
 	}
-	if (s1reader_ring && s1probe_buffer)
+	if (s1reader_ring && (s1probe_buffer || s1pack_probe_on))
 	{
 		s1reader_file_bytes = (unsigned int)file_bytes;
 		for (k = 0; k < STICKPROBE_READS; k++)
@@ -1680,6 +1684,102 @@ static __attribute__((noinline)) void s1reader_open(const char *path)
 		s1reader_file_bytes / 1024);
 }
 
+/* "s1pack"'s probe, in place of s1reader's: at map open bsp 0, if the pack
+hasn't it, is written as 24 made-up spans of 1, 7, 64, 130 and 497 KB in turn
+(497 KB is s1span_largest's), each built in turn in one 497 KB buffer; word w
+of span c is (w*4) ^ (c*0x9e3779b9) ^ map_crc. A second open of the same map
+finds it kept. Then every 150 frames one span, in turn, is asked through
+s1reader as a delta into the same buffer, and on done its words are checked.
+The counts run on across loads */
+#define S1PACKPROBE_SPANS 24
+#define S1PACKPROBE_LARGEST (497 * 1024)
+static const unsigned short s1packprobe_kb[5] = {1, 7, 64, 130, 497};
+static unsigned int *s1packprobe_buffer = NULL;
+static unsigned int s1packprobe_crc, s1packprobe_next, s1packprobe_cluster;
+static int s1packprobe_slot = -1;
+static unsigned int s1packprobe_read, s1packprobe_unequal, s1packprobe_written, s1packprobe_kept;
+
+static unsigned int s1packprobe_word(unsigned int cluster, unsigned int w)
+{
+	return (w * 4) ^ (cluster * 0x9e3779b9u) ^ s1packprobe_crc;
+}
+
+static __attribute__((noinline)) void s1packprobe_close(void)
+{
+	/* (after s1reader_close: the thread reads into the buffer) */
+	if (s1packprobe_buffer)
+		free(s1packprobe_buffer);
+	s1packprobe_buffer = NULL;
+	s1packprobe_slot = -1;
+}
+
+static __attribute__((noinline)) void s1packprobe_open(unsigned int map_crc)
+{
+	unsigned int bytes[S1PACKPROBE_SPANS], c, w;
+
+	s1packprobe_close();
+	s1packprobe_crc = map_crc;
+	s1packprobe_next = 0;
+	s1packprobe_buffer = memalign(64, S1PACKPROBE_LARGEST);
+	if (!s1packprobe_buffer)
+	{
+		platform_log("s1pack: no room for the probe's %d KB", S1PACKPROBE_LARGEST / 1024);
+		return;
+	}
+	if (s1pack_has(0))
+	{
+		s1packprobe_kept++;
+		platform_log("s1pack: bsp 0 kept");
+		return;
+	}
+	for (c = 0; c < S1PACKPROBE_SPANS; c++)
+		bytes[c] = s1packprobe_kb[c % 5] * 1024u;
+	if (s1pack_begin(0, S1PACKPROBE_SPANS, bytes))
+		for (c = 0; c < S1PACKPROBE_SPANS; c++)
+		{
+			for (w = 0; w < bytes[c] / 4; w++)
+				s1packprobe_buffer[w] = s1packprobe_word(c, w);
+			if (!s1pack_put(c, s1packprobe_buffer))
+				break;
+		}
+	if (s1pack_end())
+		s1packprobe_written += S1PACKPROBE_SPANS;
+}
+
+static __attribute__((noinline)) void s1packprobe_frame_end(void)
+{
+	if (!s1packprobe_buffer)
+		return;
+	if (s1packprobe_slot >= 0 && s1reader_ring[s1packprobe_slot].done)
+	{
+		const struct s1reader_request *request = &s1reader_ring[s1packprobe_slot];
+		unsigned int w, words = request->bytes / 4, same = request->got == request->bytes;
+
+		for (w = 0; same && w < words; w++)
+			same = s1packprobe_buffer[w] == s1packprobe_word(s1packprobe_cluster, w);
+		s1packprobe_read++;
+		s1packprobe_unequal += !same;
+		s1packprobe_slot = -1;
+	}
+	if (frame && frame % 300 == 0)
+		platform_log("s1pack: frame %d: spans read %u unequal %u written %u kept %u", (int)frame, s1packprobe_read,
+			s1packprobe_unequal, s1packprobe_written, s1packprobe_kept);
+	if (s1packprobe_slot < 0 && frame && frame % STICKPROBE_FRAMES == 0)
+	{
+		unsigned int cluster = s1packprobe_next % S1PACKPROBE_SPANS, offset, bytes;
+
+		if (s1pack_span(0, cluster, &offset, &bytes))
+		{
+			s1packprobe_slot = s1reader_ask(offset, bytes, s1packprobe_buffer, S1READER_DELTA, NULL);
+			if (s1packprobe_slot >= 0)
+			{
+				s1packprobe_cluster = cluster;
+				s1packprobe_next++;
+			}
+		}
+	}
+}
+
 static __attribute__((noinline)) void s1reader_frame_end(void)
 {
 	int k;
@@ -1698,7 +1798,9 @@ static __attribute__((noinline)) void s1reader_frame_end(void)
 	if (frame && frame % 300 == 0)
 		s1reader_report("frame");
 	/* (a batch still being read is left to finish) */
-	if (!s1probe_slots && frame && frame % STICKPROBE_FRAMES == 0)
+	if (s1pack_probe_on)
+		s1packprobe_frame_end();
+	else if (!s1probe_slots && frame && frame % STICKPROBE_FRAMES == 0)
 		s1probe_ask();
 	/* (a ground request held by the frame's cap can start now) */
 	if (s1reader_done != s1reader_asks)
@@ -1812,6 +1914,8 @@ void psp_geo_close(void)
 {
 	stickprobe_close();
 	s1reader_close();
+	s1packprobe_close();
+	s1pack_close();
 	psp_anim_close();
 	if (pack >= 0)
 	{
@@ -2305,7 +2409,19 @@ pack that fits (Blood Gulch's) keeps the heap's, for the reason above */
 		psp_ge_stencils_open(name, map_crc);
 	}
 	stickprobe_open(path);
-	s1reader_open(path);
+	/* "s1pack": the pack beside the .pgeo is opened (made, or rebuilt on a
+	mismatch) and its probe writes bsp 0 before the reader opens it */
+	s1pack_probe_on = s1pack_open(path, map_crc);
+	if (s1pack_probe_on)
+	{
+		char s1p[128];
+
+		s1packprobe_open(map_crc);
+		s1pack_path(path, s1p, sizeof(s1p));
+		s1reader_open(s1p);
+	}
+	else
+		s1reader_open(path);
 }
 
 /* the PSP is about to sleep: the volatile partition goes back to the system
@@ -2327,6 +2443,8 @@ void psp_geo_suspend(void)
 	/* (the probes stay off until the next map opens) */
 	stickprobe_close();
 	s1reader_close();
+	s1packprobe_close();
+	s1pack_close();
 	/* the arena is in the heap, which sleep keeps: only a read in flight is
 	finished first */
 	psp_geo_settle();
