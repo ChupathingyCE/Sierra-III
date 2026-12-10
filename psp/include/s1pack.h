@@ -14,10 +14,11 @@ starting on 64 bytes. */
 /* bumped by any change to the span form: a pack of another version is rebuilt */
 /* 2 (s1f-src): s1pack's probe wrote made-up spans as bsp 0 under 1 */
 /* 3 (s1f-src): a list's GE_CALLs are offsets into the block, not its address */
-/* 4 (s1f-fetch; the task's "3", which s1f-src took first): under "s1fetch" a
+/* 4 (s1f-src): a CALL to the fog slot is a mark (S1SPAN_FOG_MARK), not an offset */
+/* 5 (s1f-fetch; the task's "3", which s1f-src took first): under "s1fetch" a
 bsp's section holds two more spans after its clusters, the ground index and
 entries (cluster_count + 2) */
-#define S1PACK_VERSION 4
+#define S1PACK_VERSION 5
 #define S1PACK_BSPS 32
 #define S1PACK_ALIGN 64
 
