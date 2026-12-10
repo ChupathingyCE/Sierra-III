@@ -26,6 +26,9 @@ other */
 /* s1-readers (1): or'd in under "s1block3b" too, where a pooled chunk's span
 carries its pool-number part after the indices */
 #define S1PACK_POOL_NUMBERS 0x200
+/* s1-undrawn: or'd in under "s1undrawn" too, where every pooled material's
+chunk has its parts, drawn or not, and a normals part follows the pool numbers */
+#define S1PACK_UNDRAWN 0x400
 #define S1PACK_BSPS 32
 #define S1PACK_ALIGN 64
 

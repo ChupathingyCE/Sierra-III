@@ -1060,6 +1060,7 @@ static void material_state(struct structure_bsp const *bsp, struct structure_lig
 #define S1STEP_PAGE 4096u
 #define S1STEP_PAGES (S1STEP_POOL_KB * 1024u / S1STEP_PAGE)
 #define S1STEP_PACE 6 /* neighbours' spans copied a frame (lead 02:0x rule 1) */
+static unsigned int s1step_high; /* the most pages held at once in this bsp */
 /* "s1form" (task s1f-src, S1's PSP form): the spans live in the pack, not in
  * RAM. The bake writes them there (or finds them) and keeps only each
  * cluster's {offset, bytes} (span_at); the step reserves a page run as before
@@ -1130,6 +1131,7 @@ static void s1draw_free(void)
 	if (s1step.on)
 	{
 		s1step_line();
+		s1step_high = 0;
 		for (c = 0; c < (long)S1STEP_PAGES; c++)
 			if (s1step.owner[c] == 1)
 				s1step.owner[c] = 2;
@@ -3089,6 +3091,23 @@ static int s1readers_on(void)
 }
 static unsigned int s1readers_home(unsigned int n, int set); /* s1-readers (2), below */
 
+/* s1-undrawn (lead 12-10 11:5x, fix ii), keep word "s1undrawn" (with
+ * s1readers_on): with the block freed the readers lost what no span held, the
+ * drawn-0 materials' vertices and every material's normals. Under it every
+ * pooled material's chunk gets its parts and homes, drawn or not (drawing still
+ * skips drawn 0), and a normals part follows the pool-number part, its size:
+ * slot k's 2 B octahedral word, the block's, 0 with no normals. s1pack's
+ * version takes 0x400. Set in s1readers_homes_take and written back for the ME */
+static int s1undrawn = -1;
+static unsigned int s1undrawn_chunks, s1undrawn_normal_bytes; /* this bake's */
+
+static int s1undrawn_on(void)
+{
+	if (s1undrawn < 0)
+		s1undrawn = s1readers_on() && psp_keep("s1undrawn") ? 1 : 0;
+	return s1undrawn;
+}
+
 /* the part's bytes for a vertex part (one half when lit) of half bytes */
 static unsigned int s1span_numbers_bytes(unsigned int half)
 {
@@ -3103,7 +3122,7 @@ static struct drawbox_material const *s1span_pool(struct drawbox_chunk const *ch
 	if (chunk->material >= level.material_count)
 		return NULL;
 	pool = &level.materials[chunk->material];
-	return pool->drawn && pool->base_at != DRAWBOX_NONE ? pool : NULL;
+	return (pool->drawn || s1undrawn_on()) && pool->base_at != DRAWBOX_NONE ? pool : NULL;
 }
 
 /* the chunk's distinct vertices numbered in first-use order, in remap by pool
@@ -3211,8 +3230,8 @@ static unsigned int s1span_place(char *span, unsigned int base, unsigned int *sp
 
 			narrow = (record.index_at - next) / (lit ? 2 : 1) <= 256 * DRAWBOX_COMPACT_BYTES;
 			next = DRAWBOX_ALIGN(record.index_at + record.index_count * (narrow ? 1 : 2));
-			if (s1readers_on()) /* s1-readers (1): past the pool-number part */
-				next += s1span_numbers_bytes((record.index_at - vertex_at) / (lit ? 2 : 1));
+			if (s1readers_on()) /* s1-readers (1): past the pool-number part (and s1-undrawn's normals) */
+				next += s1span_numbers_bytes((record.index_at - vertex_at) / (lit ? 2 : 1)) * (s1undrawn_on() ? 2 : 1);
 		}
 		if (record.list_at != DRAWBOX_NONE)
 		{
@@ -3241,18 +3260,19 @@ static unsigned int s1span_place(char *span, unsigned int base, unsigned int *sp
 				}
 			}
 			if (span_list && record.list_words != 0)
-			{
 				span_list[n] = (base + record.list_at) | (narrow ? S1DRAW_NARROW : 0);
-				if (level.span_parts)
-				{
-					unsigned int *parts = level.span_parts + 2 * (span_list - level.span_list + n);
+		}
+		/* s1-block (1): a listed chunk's parts and homes; s1-undrawn: every
+		 * chunk with an index part, listed or not */
+		if (span_list && level.span_parts && ((record.list_at != DRAWBOX_NONE && record.list_words != 0) ||
+			(s1undrawn_on() && record.index_at != DRAWBOX_NONE)))
+		{
+			unsigned int *parts = level.span_parts + 2 * (span_list - level.span_list + n);
 
-					parts[0] = base + vertex_at;
-					parts[1] = record.index_at != DRAWBOX_NONE ? base + record.index_at : 0;
-					sceKernelDcacheWritebackRange(parts, 2 * sizeof(unsigned int));
-					s1readers_home((unsigned int)(span_list - level.span_list + n), 1);
-				}
-			}
+			parts[0] = base + vertex_at;
+			parts[1] = record.index_at != DRAWBOX_NONE ? base + record.index_at : 0;
+			sceKernelDcacheWritebackRange(parts, 2 * sizeof(unsigned int));
+			s1readers_home((unsigned int)(span_list - level.span_list + n), 1);
 		}
 		at = next;
 	}
@@ -3292,7 +3312,7 @@ static void s1readers_homes_take(short bsp_index)
 		struct drawbox_material *material = &level.materials[k];
 
 		material->home_at = DRAWBOX_NONE;
-		if (material->drawn && material->base_at != DRAWBOX_NONE && material->count > 0)
+		if ((material->drawn || s1undrawn_on()) && material->base_at != DRAWBOX_NONE && material->count > 0)
 		{
 			material->home_at = total;
 			total += (unsigned int)material->count;
@@ -3318,6 +3338,9 @@ static void s1readers_homes_take(short bsp_index)
 	}
 	sceKernelDcacheWritebackRange(level.materials, (unsigned int)level.material_count * sizeof *level.materials);
 	sceKernelDcacheWritebackRange(&s1readers, sizeof(s1readers)); /* s1-readers (4): set for the ME */
+	if (s1undrawn_on()) /* its normal reader reads the chunks' index_count uncached */
+		sceKernelDcacheWritebackRange(level.chunks, (unsigned int)level.chunk_count * sizeof *level.chunks);
+	sceKernelDcacheWritebackRange(&s1undrawn, sizeof(s1undrawn));
 	s1seeblock = psp_keep("s1seeblock"); /* s1-readers (9) */
 	sceKernelDcacheWritebackRange(&s1seeblock, sizeof(s1seeblock));
 	if (s1seeblock)
@@ -3650,7 +3673,7 @@ static unsigned int s1span_size(long c, unsigned char *seen, unsigned int most, 
 			bytes += DRAWBOX_ALIGN(distinct * DRAWBOX_COMPACT_BYTES) * (pool->lightmap_at != DRAWBOX_NONE ? 2 : 1) +
 				DRAWBOX_ALIGN(chunk->index_count * (distinct <= 256 ? 1 : 2));
 			if (s1readers_on())
-				bytes += s1span_numbers_bytes(DRAWBOX_ALIGN(distinct * DRAWBOX_COMPACT_BYTES));
+				bytes += s1span_numbers_bytes(DRAWBOX_ALIGN(distinct * DRAWBOX_COMPACT_BYTES)) * (s1undrawn_on() ? 2 : 1);
 		}
 	}
 	return bytes;
@@ -3684,7 +3707,9 @@ static char *s1span_build_one(long c, struct s1span_one *one, int pad, unsigned 
 		struct drawbox_material const *pool = s1span_pool(chunk);
 		struct drawbox_chunk copy = *chunk;
 		unsigned int record_at = at, list_at = DRAWBOX_NONE, index_at = DRAWBOX_NONE;
-		unsigned int vertex_at = 0, lightmap_at = 0, distinct = 0, wide = 0, j, numbers_at = 0;
+		unsigned int vertex_at = 0, lightmap_at = 0, distinct = 0, wide = 0, j, numbers_at = 0, normals_part = 0;
+		unsigned short const *normals = pool && pool->normals_at != DRAWBOX_NONE ?
+			(unsigned short const *)(level.block + pool->normals_at) : NULL;
 		unsigned short const *index = (unsigned short const *)(level.block + chunk->index_at);
 		int lit = pool && pool->lightmap_at != DRAWBOX_NONE;
 
@@ -3719,6 +3744,14 @@ static char *s1span_build_one(long c, struct s1span_one *one, int pad, unsigned 
 				memset(span + numbers_at, 0xff, part);
 				at += part;
 				s1readers_number_bytes += part;
+				if (s1undrawn_on()) /* the normals part, zero already */
+				{
+					normals_part = at;
+					at += part;
+					s1undrawn_normal_bytes += part;
+					if (!pool->drawn)
+						s1undrawn_chunks++;
+				}
 			}
 			for (j = 0; j < chunk->index_count; j++)
 			{
@@ -3734,6 +3767,8 @@ static char *s1span_build_one(long c, struct s1span_one *one, int pad, unsigned 
 						level.block + pool->lightmap_at + v * DRAWBOX_COMPACT_BYTES, DRAWBOX_COMPACT_BYTES);
 				if (numbers_at)
 					((unsigned short *)(span + numbers_at))[to] = (unsigned short)v;
+				if (normals_part && normals)
+					((unsigned short *)(span + normals_part))[to] = normals[v];
 				if (wide)
 					((unsigned short *)(span + index_at))[j] = (unsigned short)to;
 				else
@@ -3763,7 +3798,8 @@ static char *s1span_build_one(long c, struct s1span_one *one, int pad, unsigned 
 						level.block + pool->base_at + v * DRAWBOX_COMPACT_BYTES, DRAWBOX_COMPACT_BYTES) ||
 					(lit && memcmp(span + lightmap_at + to * DRAWBOX_COMPACT_BYTES,
 						level.block + pool->lightmap_at + v * DRAWBOX_COMPACT_BYTES, DRAWBOX_COMPACT_BYTES)) ||
-					(numbers_at && ((unsigned short const *)(span + numbers_at))[to] != v))
+					(numbers_at && ((unsigned short const *)(span + numbers_at))[to] != v) ||
+					(normals_part && ((unsigned short const *)(span + normals_part))[to] != (normals ? normals[v] : 0)))
 					one->mismatches++;
 			}
 	}
@@ -3799,6 +3835,9 @@ static void s1span_report(short bsp_index, struct s1span_tally const *t)
 		"indices %u B; all spans' normal bytes %u KB, spans with no memory %u", (int)bsp_index, t->largest_at,
 		t->big_chunks, t->big_records, t->big_vertices, t->big_vertex_bytes, t->big_index_bytes, t->normals / 1024,
 		t->failed);
+	if (s1undrawn_on())
+		platform_log("s1undrawn: bsp %d spans KB %u undrawn chunks %u normals KB %u", (int)bsp_index, t->sum / 1024,
+			s1undrawn_chunks, s1undrawn_normal_bytes / 1024);
 }
 
 /* the most vertices a drawn material's pool holds, and the scratch for that
@@ -3838,6 +3877,7 @@ static void s1span_print(short bsp_index)
 
 	s1draw_counts.kept = s1draw_counts.no_memory = 0;
 	s1readers_number_bytes = 0;
+	s1undrawn_chunks = s1undrawn_normal_bytes = 0;
 	if (draw)
 	{
 		level.spans = (char **)malloc((unsigned int)level.cluster_count * sizeof(char *));
@@ -3927,6 +3967,7 @@ static int s1span_stream(short bsp_index, unsigned int bsp, unsigned int count, 
 	char const *why = NULL;
 
 	s1readers_number_bytes = 0;
+	s1undrawn_chunks = s1undrawn_normal_bytes = 0;
 	if (!s1span_scratch(bsp_index, &most, &seen, &remap))
 	{
 		platform_log("s1blockdel: bsp %d stream failed at cluster 0 (no scratch)", (int)bsp_index);
@@ -4183,6 +4224,13 @@ static long s1step_run(unsigned int pages)
 	return -1;
 }
 
+/* chunk n of a held span may have homes: it's listed, or (s1-undrawn) it has
+ * parts without a list */
+static int s1step_homed(unsigned int n)
+{
+	return level.span_list[n] || (s1undrawn_on() && level.span_parts && level.span_parts[2 * n + 1]);
+}
+
 /* cluster c let go: its chunks' span_list entries to 0 first, written back
  * (the pass may be the ME's replay), then its pages freed, owed a quiet */
 static void s1step_evict(long c)
@@ -4195,7 +4243,7 @@ static void s1step_evict(long c)
 		end = (unsigned int)level.chunk_count;
 	if (level.homes) /* s1-readers (2): while span_parts and its pages still hold it */
 		for (n = cluster->first_chunk; n < end; n++)
-			if (level.span_list[n])
+			if (s1step_homed(n))
 				cleared += s1readers_home(n, 0);
 	for (n = cluster->first_chunk; n < end; n++)
 		level.span_list[n] = 0;
@@ -4230,7 +4278,7 @@ static void s1step_evict(long c)
 				b_end = (unsigned int)level.chunk_count;
 			for (m = level.clusters[b].first_chunk; m < b_end; m++)
 			{
-				if (!level.span_list[m])
+				if (!s1step_homed(m))
 					continue;
 				for (k = cluster->first_chunk; k < end; k++)
 					if (level.chunks[k].material == level.chunks[m].material)
@@ -4333,6 +4381,8 @@ static int s1step_copy(long c)
 		s1step.used += pages;
 		if (s1step.used > s1step.most)
 			s1step.most = s1step.used;
+		if (s1step.used > s1step_high)
+			s1step_high = s1step.used;
 		return 1;
 	}
 	memcpy(to, span, header.bytes);
@@ -4349,6 +4399,8 @@ static int s1step_copy(long c)
 	s1step.used += pages;
 	if (s1step.used > s1step.most)
 		s1step.most = s1step.used;
+	if (s1step.used > s1step_high)
+		s1step_high = s1step.used;
 	s1step.copied++;
 	s1step.copied_bytes += header.bytes;
 	return 1;
@@ -4551,6 +4603,10 @@ static void s1step_line(void)
 		s1step.steps, s1step.held, s1step.used * (S1STEP_PAGE / 1024), (unsigned int)S1STEP_PAGES - s1step.used,
 		largest, s1step.copied, s1step.copied_bytes / 1024, s1step.evicted, s1step.quiet, s1step.late, s1step.no_room,
 		s1step.most * (S1STEP_PAGE / 1024));
+	/* s1-undrawn: this bsp's own most (pool most is the map's so far); the
+	 * last of these lines is the one at the bsp's leave */
+	platform_log("s1step: bsp %d pool high water KB %u of %u", (int)level.bsp_index,
+		s1step_high * (S1STEP_PAGE / 1024), (unsigned int)S1STEP_POOL_KB);
 	if (psp_s1form_on())
 	{
 		unsigned int opens, refused, us, worst;
@@ -6749,10 +6805,12 @@ int drawbox_level_s1readers(void)
 /* s1-readers (8): 1 when this material's vertices live in held spans: under
  * s1block3b, a drawn material (s1readers_homes_take homes only those). A
  * drawn-0 one the see and answer readers are handed (s1readers-emu4) keeps
- * the engine's path, its block pool, as before s1block3b */
+ * the engine's path, its block pool, as before s1block3b. s1-undrawn: every
+ * pooled material, drawn or not */
 int drawbox_level_s1readers_for(struct drawbox_material const *material)
 {
-	return s1readers_on() && material && material->drawn && !s1seeblock;
+	return s1readers_on() && material && (s1undrawn_on() ? material->base_at != DRAWBOX_NONE : material->drawn) &&
+		!s1seeblock;
 }
 
 int drawbox_level_material_drawn(struct drawbox_material const *material)
@@ -6767,7 +6825,8 @@ int drawbox_level_decode(struct drawbox_material const *material, int index, flo
 
 	if (!material || material->base_at == DRAWBOX_NONE || index < 0 || index >= material->count)
 		return 0;
-	if (s1readers_on() && material->drawn && !s1seeblock) /* s1-readers (8): drawn 0 reads its block pool; (9) */
+	/* s1-readers (8): drawn 0 reads its block pool, but under s1-undrawn; (9) */
+	if (s1readers_on() && (material->drawn || s1undrawn_on()) && !s1seeblock)
 	{
 		/* s1-readers (3): from its home in a held span, never the block */
 		c = (short const *)s1readers_home_vertex(material, (unsigned int)index);
@@ -6857,12 +6916,51 @@ void drawbox_level_origin(float origin[3])
 	origin[2] = level.origin[2];
 }
 
+/* s1-undrawn: pool vertex index's 2 B normal in a held span's normals part,
+ * found by its home as s1readers_home_vertex finds the vertex, all uncached.
+ * The part follows the pool-number part, its size. NULL when no held span has
+ * the vertex */
+static unsigned short const *s1readers_home_normal(struct drawbox_material const *material, unsigned int index)
+{
+	unsigned int word, chunk, vertices, indices, slots, at;
+	unsigned int const *parts;
+
+	if (!level.homes || !level.span_parts || material->home_at == DRAWBOX_NONE ||
+		index >= (unsigned int)material->count)
+		return NULL;
+	word = ((unsigned int const *)((unsigned int)level.homes | 0x40000000u))[material->home_at + index];
+	if (word == DRAWBOX_NONE)
+		return NULL;
+	chunk = word >> 16;
+	if (chunk >= (unsigned int)level.chunk_count)
+		return NULL;
+	parts = (unsigned int const *)((unsigned int)level.span_parts | 0x40000000u);
+	vertices = parts[2 * chunk];
+	indices = parts[2 * chunk + 1];
+	if (!vertices || !indices)
+		return NULL;
+	slots = (indices - vertices) / (material->lightmap_at != DRAWBOX_NONE ? 2 : 1) / DRAWBOX_COMPACT_BYTES;
+	at = DRAWBOX_ALIGN(indices +
+		((struct drawbox_chunk const *)((unsigned int)level.chunks | 0x40000000u))[chunk].index_count *
+		(slots <= 256 ? 1 : 2)) + DRAWBOX_ALIGN(slots * 2);
+	return (unsigned short const *)(at | 0x40000000u) + (word & 0xffffu);
+}
+
 /* d1-normals: a pooled vertex's normal word; 0 when the material isn't pooled
- * or the index is past its pool. d1-heapB: decoded from its 2 B */
+ * or the index is past its pool. d1-heapB: decoded from its 2 B. s1-undrawn:
+ * from its home in a held span, never the block; 0 when unhomed */
 unsigned int drawbox_level_normal(struct drawbox_material const *material, int index)
 {
-	if (!material || !level.block || material->normals_at == DRAWBOX_NONE || index < 0 || index >= material->count)
-		return 0; /* (!level.block: s1f-blockdel, spans carry no normals) */
+	if (!material || material->normals_at == DRAWBOX_NONE || index < 0 || index >= material->count)
+		return 0;
+	if (s1undrawn_on())
+	{
+		unsigned short const *home = s1readers_home_normal(material, (unsigned int)index);
+
+		return home ? normal_decode(*home) : 0;
+	}
+	if (!level.block) /* s1f-blockdel: without s1undrawn, spans carry no normals */
+		return 0;
 	return normal_decode(((unsigned short const *)(level.block + material->normals_at))[index]);
 }
 
