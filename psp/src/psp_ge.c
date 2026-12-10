@@ -3452,6 +3452,12 @@ enum { LTC_BASE, LTC_DETAIL, LTC_DETAIL_CHUNKS, LTC_GLOW, LTC_LIGHTS, LTC_SEE_LE
 	/* d1-lightwhy: the lights layer's work and the base's materials, a frame
 	(drawbox_level.c's LTC_BASE_MATERIALS is the same number) */
 	LTC_WHY_PAIRS, LTC_WHY_LIGHTS, LTC_WHY_VERTICES, LTC_WHY_LOOKED, LTC_WHY_LIT, LTC_WHY_KEPT, LTC_BASE_MATERIALS,
+	/* d1-lightfix-keep item 9: the keep's hits, misses, vertices decoded into
+	it, wraps, generation clears, live evictions, other-side calls, unheld
+	copies, the window's working set (bytes; net over a window, so a slot may
+	be added a wrapped negative), and litkeepcmp's vertices compared and wrong */
+	LTC_KEEP_HITS, LTC_KEEP_MISSES, LTC_KEEP_DECODED, LTC_KEEP_WRAPS, LTC_KEEP_CLEARS, LTC_KEEP_EVICTIONS,
+	LTC_KEEP_OTHER_SIDE, LTC_KEEP_UNHELD, LTC_KEEP_SET, LTC_KEEP_CMP, LTC_KEEP_CMP_BAD,
 	LTC_COUNTS };
 _Static_assert(LTC_BASE_MATERIALS == 15, "drawbox_level.c's LTC_BASE_MATERIALS");
 /* d1-lightwhy: the lights layer's time by part, in the side's clock (setup is
@@ -3748,11 +3754,17 @@ static void layertrace_report(unsigned int frames)
 		}
 		platform_log("GE: layerwhy: us a frame main/ME: fetch %.0f/%.0f (see-fill %.0f/%.0f normals %.0f/%.0f) "
 			"setup %.0f/%.0f light %.0f/%.0f list %.0f/%.0f; a frame: pairs %.1f lights %.1f vertices %.0f "
-			"triangles looked %.0f lit %.0f kept %.0f; base draws %.1f materials %.1f",
+			"triangles looked %.0f lit %.0f kept %.0f; base draws %.1f materials %.1f; "
+			"keep: hits %.1f misses %.1f decoded %.0f wraps %.2f clears %.2f evicted %.1f other-side %.1f unheld %.1f "
+			"set %.0f KB cmp %.0f bad %.0f",
 			w[0][LW_FETCH], w[1][LW_FETCH], w[0][LW_SEE_FILL], w[1][LW_SEE_FILL], w[0][LW_NORMALS], w[1][LW_NORMALS],
 			w[0][LW_SETUP], w[1][LW_SETUP], w[0][LW_LIGHT], w[1][LW_LIGHT], w[0][LW_LIST], w[1][LW_LIST],
 			n[LTC_WHY_PAIRS], n[LTC_WHY_LIGHTS], n[LTC_WHY_VERTICES], n[LTC_WHY_LOOKED], n[LTC_WHY_LIT], n[LTC_WHY_KEPT],
-			n[LTC_BASE], n[LTC_BASE_MATERIALS]);
+			n[LTC_BASE], n[LTC_BASE_MATERIALS],
+			/* the set is a window's (the report's frames are one window), not a frame's */
+			n[LTC_KEEP_HITS], n[LTC_KEEP_MISSES], n[LTC_KEEP_DECODED], n[LTC_KEEP_WRAPS], n[LTC_KEEP_CLEARS],
+			n[LTC_KEEP_EVICTIONS], n[LTC_KEEP_OTHER_SIDE], n[LTC_KEEP_UNHELD], n[LTC_KEEP_SET] * (float)frames / 1024.0f,
+			n[LTC_KEEP_CMP], n[LTC_KEEP_CMP_BAD]);
 	}
 	layertrace_job_report(rate);
 }
@@ -3797,12 +3809,14 @@ struct litkeep
 _Static_assert(sizeof(void *) != 4 || sizeof(struct litkeep) == 64 + 16384, "the keep's head and table");
 /* the block for whichever side lights, and that side plus 1 (0: none yet):
 written and read only through the uncached view, on a line of their own */
-static struct { struct litkeep *block; int side; unsigned int ring; } __attribute__((aligned(64))) litkeep_published;
+static struct { struct litkeep *block; int side; unsigned int ring; int cmp; } __attribute__((aligned(64))) litkeep_published;
 #define LITKEEP_BLOCK (*(struct litkeep *volatile *)(0x40000000u | (unsigned int)&litkeep_published.block))
 #define LITKEEP_SIDE (*(volatile int *)(0x40000000u | (unsigned int)&litkeep_published.side))
 /* the ring's bytes, for item 6's test of a pointer from either side without
 reading the block's head (only the keep's side caches the block) */
 #define LITKEEP_RING_BYTES (*(volatile unsigned int *)(0x40000000u | (unsigned int)&litkeep_published.ring))
+/* item 9's check word litkeepcmp, read once on the main CPU */
+#define LITKEEP_CMP (*(volatile int *)(0x40000000u | (unsigned int)&litkeep_published.cmp))
 static int litkeep_tried = 0; /* the main CPU's: the first frame's take done */
 
 /* item 1: on the main CPU, once: the block taken, its head and table zeroed,
@@ -3833,9 +3847,10 @@ static void __attribute__((noinline)) litkeep_take_block(void)
 	keep->head.generation = drawbox_level_bake_count();
 	sceKernelDcacheWritebackInvalidateRange(keep, bytes);
 	LITKEEP_RING_BYTES = ring;
+	LITKEEP_CMP = psp_keep("litkeepcmp") != 0;
 	LITKEEP_BLOCK = keep;
-	platform_log("GE: litkeep on: %u bytes (table %u, ring %u)", (unsigned int)bytes,
-		(unsigned int)sizeof(keep->table), ring);
+	platform_log("GE: litkeep on: %u bytes (table %u, ring %u)%s", (unsigned int)bytes,
+		(unsigned int)sizeof(keep->table), ring, LITKEEP_CMP ? "; litkeepcmp: every hit decoded afresh and compared" : "");
 }
 #endif
 
@@ -27135,7 +27150,10 @@ static struct litkeep *litkeep_for_side(void)
 	side = LITKEEP_SIDE;
 	if (!side)
 		LITKEEP_SIDE = side = psp_on_me() + 1;
-	return side == psp_on_me() + 1 ? keep : NULL;
+	if (side == psp_on_me() + 1)
+		return keep;
+	psp_ge_layer_count(LTC_KEEP_OTHER_SIDE, 1); /* item 9 */
+	return NULL;
 }
 
 /* an entry's ring bytes: its vertices, then its normals, 16-aligned */
@@ -27175,14 +27193,28 @@ static inline struct litkeep_entry *litkeep_set(struct litkeep *keep, const void
 	return keep->table[(key ^ (key >> 7) ^ (key >> 17)) & (LITKEEP_SETS - 1)];
 }
 
+/* item 9: the window's working set, LTC_KEEP_SET: an entry's bytes added the
+first time a window uses it, and taken back (a wrapped add) when an entry this
+window used leaves the table, so a window's net is its entries' bytes at its end */
+static inline void litkeep_set_count(const struct litkeep_entry *entry, int sign)
+{
+	unsigned long bytes = litkeep_bytes(entry->lowest, entry->highest);
+
+	psp_ge_layer_count(LTC_KEEP_SET, sign > 0 ? bytes : 0ul - bytes);
+}
+
 /* item 4: the table emptied when LEVEL has baked or freed since; 1 if it was
 (item 9 counts it) */
 static int litkeep_generation(struct litkeep *keep)
 {
-	unsigned int generation = drawbox_level_bake_count();
+	unsigned int generation = drawbox_level_bake_count(), window = LAYERTRACE_WINDOW, s, k;
 
 	if (generation == keep->head.generation)
 		return 0;
+	for (s = 0; s < LITKEEP_SETS; s++)
+		for (k = 0; k < LITKEEP_WAYS; k++)
+			if (keep->table[s][k].material && keep->table[s][k].window == window)
+				litkeep_set_count(&keep->table[s][k], -1);
 	memset(keep->table, 0, sizeof(keep->table));
 	keep->head.generation = generation;
 	return 1;
@@ -27200,7 +27232,11 @@ static struct litkeep_entry *litkeep_find(struct litkeep *keep, const void *mate
 		if (way->material == material && way->lowest == lowest && way->highest == highest && litkeep_live(keep, way)
 			&& way->origin[0] == origin[0] && way->origin[1] == origin[1] && way->origin[2] == origin[2])
 		{
-			way->window = LAYERTRACE_WINDOW;
+			unsigned int window = LAYERTRACE_WINDOW;
+
+			if (way->window != window)
+				litkeep_set_count(way, 1); /* item 9 */
+			way->window = window;
 			return way;
 		}
 	return NULL;
@@ -27250,6 +27286,8 @@ static struct litkeep_entry *litkeep_claim(struct litkeep *keep, const void *mat
 	head->head_pos += bytes;
 	if (head->head_pos == head->ring)
 		head->head_pos = 0;
+	if (pick->material && pick->window == window)
+		litkeep_set_count(pick, -1); /* item 9: this window's, leaving */
 	pick->material = material;
 	pick->lowest = lowest;
 	pick->highest = highest;
@@ -27258,7 +27296,37 @@ static struct litkeep_entry *litkeep_claim(struct litkeep *keep, const void *mat
 	pick->origin[2] = origin[2];
 	pick->total = head->head_total;
 	pick->window = window;
+	litkeep_set_count(pick, 1);
 	return pick;
+}
+
+/* d1-lightfix-keep item 9, check word litkeepcmp: a hit's cluster decoded
+afresh into list room and compared word for word with the keep's copy, vertices
+and normals; LTC_KEEP_CMP the vertices compared, LTC_KEEP_CMP_BAD those with any
+word unequal. No list room: none compared */
+static void __attribute__((noinline)) litkeep_compare(struct litkeep *keep, const struct litkeep_entry *entry,
+	struct drawbox_material const *material)
+{
+	const unsigned int *kept = (const unsigned int *)litkeep_vertices(keep, entry);
+	const unsigned int *kept_normals = litkeep_normals(keep, entry);
+	unsigned int count = entry->highest - entry->lowest + 1, i, bad = 0, w;
+	unsigned int *room = (unsigned int *)list_take((int)((count * LITKEEP_VERTEX_BYTES + 15) & ~15u));
+
+	if (!room)
+		return;
+	for (i = 0; i < count; i++)
+	{
+		float *v = (float *)(room + 6 * i);
+
+		if (!drawbox_level_decode(material, (int)(entry->lowest + i), v))
+			memset(v, 0xff, 5 * sizeof(float)); /* past the material: never equal */
+		room[6 * i + 5] = drawbox_level_normal(material, (int)(entry->lowest + i));
+		for (w = 0; w < 5 && room[6 * i + w] == kept[5 * i + w]; w++)
+			;
+		bad += w < 5 || room[6 * i + 5] != kept_normals[i];
+	}
+	psp_ge_layer_count(LTC_KEEP_CMP, count);
+	psp_ge_layer_count(LTC_KEEP_CMP_BAD, bad);
 }
 
 /* d1-lightfix-keep item 5: a light call's vertices and normals from the keep:
@@ -27274,18 +27342,28 @@ static struct level_stream *litkeep_stream(struct litkeep *keep, struct drawbox_
 	float origin[3];
 
 	*served = 0;
-	litkeep_generation(keep); /* item 9 counts a clear */
+	if (litkeep_generation(keep))
+		psp_ge_layer_count(LTC_KEEP_CLEARS, 1); /* item 9 */
 	drawbox_level_origin(origin);
 	entry = litkeep_find(keep, material, lowest, highest, origin);
-	if (!entry)
+	if (entry)
+	{
+		psp_ge_layer_count(LTC_KEEP_HITS, 1); /* item 9 */
+		if (LITKEEP_CMP)
+			litkeep_compare(keep, entry, material);
+	}
+	else
 	{
 		struct ge_vertex *room;
 		unsigned int *normals, i, why_at;
-		int evicted, wrapped; /* item 9 counts them */
+		int evicted, wrapped;
 
+		psp_ge_layer_count(LTC_KEEP_MISSES, 1); /* item 9 */
 		entry = litkeep_claim(keep, material, lowest, highest, origin, &evicted, &wrapped);
 		if (!entry)
 			return NULL;
+		psp_ge_layer_count(LTC_KEEP_EVICTIONS, (unsigned long)evicted);
+		psp_ge_layer_count(LTC_KEEP_WRAPS, (unsigned long)wrapped);
 		room = litkeep_vertices(keep, entry);
 		normals = litkeep_normals(keep, entry);
 		why_at = lightwhy_clock();
@@ -27295,7 +27373,9 @@ static struct level_stream *litkeep_stream(struct litkeep *keep, struct drawbox_
 
 			if (!drawbox_level_decode(material, (int)i, v))
 			{
+				litkeep_set_count(entry, -1); /* item 9: it leaves */
 				entry->material = NULL; /* never a hit half decoded */
+				psp_ge_layer_count(LTC_KEEP_DECODED, i - lowest);
 				drawbox_light_past++;
 				*served = 1;
 				return NULL;
@@ -27311,6 +27391,7 @@ static struct level_stream *litkeep_stream(struct litkeep *keep, struct drawbox_
 		for (i = lowest; i <= highest; i++)
 			normals[i - lowest] = drawbox_level_normal(material, (int)i);
 		lightwhy_add(LW_NORMALS, why_at);
+		psp_ge_layer_count(LTC_KEEP_DECODED, highest - lowest + 1); /* item 9 */
 	}
 	*served = 1;
 	copy = (struct level_stream *)list_take((int)(sizeof(struct level_stream) + 15) & ~15);
@@ -27359,6 +27440,7 @@ static void litkeep_draw_array(const struct level_stream *stream, const unsigned
 			}
 			memcpy(room, &base[lowest], bytes);
 			base = room - lowest;
+			psp_ge_layer_count(LTC_KEEP_UNHELD, 1); /* item 9 */
 		}
 	}
 	sceGumDrawArray(GU_TRIANGLES, GU_TEXTURE_32BITF | GU_VERTEX_32BITF | GU_INDEX_16BIT | GU_TRANSFORM_3D,
