@@ -2871,16 +2871,9 @@ static void s1step_begin(short bsp_index)
 		return;
 	if (!s1step.pool_raw)
 	{
-		s1step.pool_raw = (char *)malloc(S1STEP_PAGES * S1STEP_PAGE + 15 + S1STEP_PAGES);
-		if (!s1step.pool_raw)
-		{
-			platform_log("s1step: bsp %d: no memory for the %u KB pool, drawn from the block", (int)bsp_index,
-				(unsigned int)S1STEP_POOL_KB);
-			return;
-		}
-		s1step.pool = (char *)DRAWBOX_ALIGN((unsigned int)s1step.pool_raw);
-		s1step.owner = (unsigned char *)(s1step.pool + S1STEP_PAGES * S1STEP_PAGE);
-		memset(s1step.owner, 0, S1STEP_PAGES);
+		platform_log("s1step: bsp %d: no %u KB pool, drawn from the block", (int)bsp_index,
+			(unsigned int)S1STEP_POOL_KB);
+		return;
 	}
 	s1step.clusters = (struct s1step_cluster *)malloc(bytes);
 	if (!s1step.clusters)
@@ -2895,6 +2888,28 @@ static void s1step_begin(short bsp_index)
 	s1step.on = 1;
 	platform_log("s1step: bsp %d: pool %u KB in %u pages at %08x, clusters' table %u B", (int)bsp_index,
 		(unsigned int)S1STEP_POOL_KB, (unsigned int)S1STEP_PAGES, (unsigned int)s1step.pool, bytes);
+}
+
+/* s1-step round 4 (s1step_heap: a10 bsp 6's 2.6 MB grow failed on a hole split
+ * by placement order): the pool is taken straight after the level block's
+ * malloc and freed straight before the block is freed or grown, so the two
+ * always leave one hole; a held block keeps its pool */
+static void s1step_pool_take(short bsp_index)
+{
+	if (s1step.pool_raw || !level.allocated)
+		return;
+	s1step.pool_raw = (char *)malloc(S1STEP_PAGES * S1STEP_PAGE + 15 + S1STEP_PAGES);
+	if (!s1step.pool_raw)
+	{
+		platform_log("s1step: bsp %d: no memory for the %u KB pool after the block", (int)bsp_index,
+			(unsigned int)S1STEP_POOL_KB);
+		return;
+	}
+	s1step.pool = (char *)DRAWBOX_ALIGN((unsigned int)s1step.pool_raw);
+	s1step.owner = (unsigned char *)(s1step.pool + S1STEP_PAGES * S1STEP_PAGE);
+	memset(s1step.owner, 0, S1STEP_PAGES);
+	platform_log("s1step: bsp %d: pool %u KB taken at %08x, block at %08x", (int)bsp_index,
+		(unsigned int)S1STEP_POOL_KB, (unsigned int)s1step.pool_raw, (unsigned int)level.allocated);
 }
 
 /* the first run of pages free (a page freed this step counts free), first fit;
@@ -3103,6 +3118,8 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 	 * The entry line comes before any other call (47943475588: every build
 	 * stopped before the stage line, so it may never have been entered) */
 	int steps = psp_keep("bakesteps");
+	/* s1-step round 4: the pool after the block, the walk's scratch after both */
+	int step_on = psp_keep("s1span") && psp_keep("s1step");
 	/* fault 6: "walkleaf" walks the leaves' references as before, for an A/B
 	 * side; else the subclusters' lists, the old draw's */
 	int walk_leaves = psp_keep("walkleaf");
@@ -3284,6 +3301,17 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 		const char *how = "new";
 		int waited = 0;
 
+		/* s1-step round 4 (s1step_heap): the walk's scratch (material_of,
+		 * bits) is let go before the block and taken again after it and the
+		 * pool, so it never sits between them; bits is cleared per cluster
+		 * (cluster_bits), material_of is refilled below */
+		if (step_on)
+		{
+			DRAWBOX_FREE(material_of);
+			DRAWBOX_FREE(bits);
+			material_of = NULL;
+			bits = NULL;
+		}
 		if (level.allocated || s1step.pool_raw)
 			waited = psp_ge_level_quiet();
 		if (level.allocated)
@@ -3300,8 +3328,9 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 		}
 		/* s1-step fix (s1step_emu, a10 bsp 6: the 1440 KB pool from bsp 0
 		 * stayed on the heap through the 2.6 MB grow): the pool goes before a
-		 * block is made or grown, past the GE's quiet above, and s1step_begin
-		 * takes it again after the bake; its counts stay the map's */
+		 * block is made or grown, past the GE's quiet above, and
+		 * s1step_pool_take takes it again straight after the block (round
+		 * 4), so the two free as one hole; its counts stay the map's */
 		if (s1step.pool_raw && !level.allocated)
 		{
 			DRAWBOX_FREE(s1step.pool_raw);
@@ -3317,6 +3346,18 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 		level.block = level.allocated ? (char *)(((unsigned int)level.allocated + 15u) & ~15u) : NULL;
 		platform_log("drawbox level: bsp %d: block %s %u of %u%s", (int)bsp_index, how, bytes + 15u, level.capacity,
 			waited ? " (GE waited)" : "");
+		if (step_on)
+		{
+			s1step_pool_take(bsp_index);
+			material_of = materials > 0 ? (struct structure_material **)malloc(materials * sizeof(*material_of)) : NULL;
+			bits = (unsigned char *)malloc(bsp->surfaces.count / 8 + 1);
+			if (material_of)
+			{
+				memset(material_of, 0, materials * sizeof(*material_of));
+				FOR_EACH_MATERIAL(bsp, k, material)
+					material_of[k] = material;
+			}
+		}
 	}
 	scratch = most_all > 0 ? (float *)malloc(most_all * 2 * DRAWBOX_GE_VERTEX_BYTES) : NULL;
 	/* d1-pool: the pack's bytes come in by a synchronous read into one reusable
@@ -3328,7 +3369,7 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 	if (steps)
 		platform_log("bakesteps: block %u bytes at %08x, scratch %ld vertices at %08x, pack bytes %08x", bytes,
 			(unsigned int)level.block, most_all, (unsigned int)scratch, (unsigned int)pack_bytes);
-	if (!level.block || (most > 0 && (!scratch || !pack_bytes)))
+	if (!level.block || (most > 0 && (!scratch || !pack_bytes)) || (step_on && ((materials > 0 && !material_of) || !bits)))
 	{
 		platform_log("drawbox level: bsp %d: no memory for %u bytes (block %s, scratch %s, pack %s)", (int)bsp_index, bytes,
 			level.block ? "ok" : "FAILED", most > 0 && !scratch ? "FAILED" : "ok", most > 0 && !pack_bytes ? "FAILED" : "ok");
