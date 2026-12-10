@@ -942,6 +942,37 @@ static void s1draw_free(void)
 }
 static void groundcount_end(void); /* d1-groundcount, below */
 
+/* d1-ramlight option C: the words the two lookup readers ask, kept by vertex,
+ * so a vertex asked again costs no stick read (2048 entries, 4-way LRU, 64 KB
+ * since d1-ramlight-2048, 512 entries missed the 1 ms bar;
+ * a set is kept most recent first). Hashed as ramsim_feed hashed, which sized
+ * it (ramsim-emu2). Emptied with the level and on a lookup with no material */
+#define LIGHTCACHE_WAYS 4
+#define LIGHTCACHE_SETS 512
+
+struct lightcache_entry
+{
+	unsigned int vertex_address;
+	unsigned int vertex_index;
+	float base_uv[2];
+	unsigned int normal;
+	unsigned int radiosity; /* 0 when the material isn't vertex lit */
+	short lightmap_uv[2];
+	unsigned int valid;
+};
+
+typedef char lightcache_entry_is_32_bytes[sizeof(struct lightcache_entry) == 32 ? 1 : -1];
+
+static struct lightcache_entry lightcache[LIGHTCACHE_SETS][LIGHTCACHE_WAYS];
+static int lightcache_used = 0;
+
+static void lightcache_clear(void)
+{
+	if (lightcache_used)
+		memset(lightcache, 0, sizeof(lightcache));
+	lightcache_used = 0;
+}
+
 void drawbox_level_free(void)
 {
 	/* bakesteps: each free, from the bake or an engine unload site (d1bake-boot
@@ -951,6 +982,7 @@ void drawbox_level_free(void)
 	 * through DRAWBOX_FREE */
 	int steps = psp_keep("bakesteps");
 
+	lightcache_clear();
 	if (steps)
 		platform_log("bakesteps: free, allocated %08x, level at %08x, %u bytes", (unsigned int)level.allocated,
 			(unsigned int)&level, (unsigned int)sizeof(level));
@@ -4602,58 +4634,188 @@ static int vertex_words(struct drawbox_material const *material, int vertex_inde
 	}
 }
 
-int drawbox_level_get_texcoords(unsigned int key, int vertex_index, float *uv, float *lightmap_uv)
+/* a miss reads everything either reader asks: the base record's normal (at 12)
+ * and uv (its last 8 bytes) in one read where they're 20 bytes apart or less,
+ * and a vertex-lit material's 8-byte lightmap record (radiosity, then uv) */
+static int lightcache_fill(struct drawbox_material const *material, int vertex_index, struct lightcache_entry *entry)
 {
-	struct drawbox_material const *material = material_of_key(key, vertex_index);
-	float base[2];
-	short texcoord[2];
+	unsigned int stride = psp_geo_level_stride();
+	unsigned int base[5]; /* bytes 12 to stride: 12 of them at stride 24, 20 at 32 */
+	unsigned int light[2];
 
-	if (!material || !vertex_words(material, vertex_index, psp_geo_level_stride() - 8, base, 8, 0))
+	memset(entry, 0, sizeof(*entry));
+	if (stride >= 20)
+	{
+		if (!vertex_words(material, vertex_index, 12, base, stride - 12, 0))
+			return 0;
+		entry->normal = base[0];
+		memcpy(entry->base_uv, (char const *)base + (stride - 20), 8);
+	}
+	else if (!vertex_words(material, vertex_index, 12, &entry->normal, 4, 0) ||
+		!vertex_words(material, vertex_index, stride - 8, entry->base_uv, 8, 0))
 		return 0;
 	if (material->vertex_lit)
 	{
-		if (!vertex_words(material, vertex_index, 4, texcoord, 4, 1))
+		if (!vertex_words(material, vertex_index, 0, light, 8, 1))
 			return 0;
-		lightmap_uv[0] = (texcoord[0] * 2.0f + 1.0f) * (1.0f / 65535.0f);
-		lightmap_uv[1] = (texcoord[1] * 2.0f + 1.0f) * (1.0f / 65535.0f);
+		entry->radiosity = light[0];
+		memcpy(entry->lightmap_uv, &light[1], 4);
+	}
+	entry->vertex_address = material->vertex_address;
+	entry->vertex_index = (unsigned int)vertex_index;
+	entry->valid = 1;
+	return 1;
+}
+
+/* "lightcachecheck": a hit also reads the stick as the readers did before the
+ * cache and counts the words apart; a line every 300 frames */
+unsigned int psp_ge_stream_frame_now(void);
+
+static int lightcache_check = -1;
+static unsigned int lightcache_window = 0;
+static struct
+{
+	unsigned long lookups, hits, fills, mismatches;
+} lightcache_counts;
+
+static int lightcache_checking(void)
+{
+	if (lightcache_check < 0)
+		lightcache_check = psp_keep("lightcachecheck") != 0;
+	return lightcache_check;
+}
+
+/* every call of either reader, found or not */
+static void lightcache_count(void)
+{
+	unsigned int frame;
+
+	if (!lightcache_checking())
+		return;
+	lightcache_counts.lookups++;
+	frame = psp_ge_stream_frame_now();
+	if (frame - lightcache_window < 300)
+		return;
+	platform_log("lightcache: frame %u: lookups %lu hits %lu fills %lu mismatches %lu", frame, lightcache_counts.lookups,
+		lightcache_counts.hits, lightcache_counts.fills, lightcache_counts.mismatches);
+	memset(&lightcache_counts, 0, sizeof(lightcache_counts));
+	lightcache_window = frame;
+}
+
+/* the vertex's entry, filled on a miss; NULL where there's no material or a
+ * read failed. *material and *hit are set when it isn't NULL */
+static struct lightcache_entry const *lightcache_get(unsigned int key, int vertex_index,
+	struct drawbox_material const **material, int *hit)
+{
+	struct lightcache_entry *set, entry;
+	unsigned int address, index = (unsigned int)vertex_index, hash;
+	int way;
+
+	*material = material_of_key(key, vertex_index);
+	if (!*material)
+	{
+		lightcache_clear();
+		return NULL;
+	}
+	address = (*material)->vertex_address;
+	hash = address ^ index * 2654435761u;
+	hash ^= hash >> 16;
+	hash *= 0x7FEB352Du;
+	hash ^= hash >> 15;
+	set = lightcache[hash % LIGHTCACHE_SETS];
+	for (way = 0; way < LIGHTCACHE_WAYS; way++)
+		if (set[way].valid && set[way].vertex_address == address && set[way].vertex_index == index)
+			break;
+	*hit = way < LIGHTCACHE_WAYS;
+	if (*hit)
+	{
+		lightcache_counts.hits++;
+		if (way == 0)
+			return set;
+		entry = set[way];
+	}
+	else
+	{
+		if (!lightcache_fill(*material, vertex_index, &entry))
+			return NULL;
+		lightcache_counts.fills++;
+		lightcache_used = 1;
+		way = LIGHTCACHE_WAYS - 1;
+	}
+	for (; way > 0; way--)
+		set[way] = set[way - 1];
+	set[0] = entry;
+	return set;
+}
+
+int drawbox_level_get_texcoords(unsigned int key, int vertex_index, float *uv, float *lightmap_uv)
+{
+	struct drawbox_material const *material;
+	int hit;
+	struct lightcache_entry const *entry = lightcache_get(key, vertex_index, &material, &hit);
+
+	if (entry && hit && lightcache_checking())
+	{
+		float base[2];
+		short texcoord[2];
+
+		if (!vertex_words(material, vertex_index, psp_geo_level_stride() - 8, base, 8, 0) ||
+			memcmp(base, entry->base_uv, 8) != 0 ||
+			(material->vertex_lit && (!vertex_words(material, vertex_index, 4, texcoord, 4, 1) ||
+			memcmp(texcoord, entry->lightmap_uv, 4) != 0)))
+			lightcache_counts.mismatches++;
+	}
+	lightcache_count();
+	if (!entry)
+		return 0;
+	if (material->vertex_lit)
+	{
+		lightmap_uv[0] = (entry->lightmap_uv[0] * 2.0f + 1.0f) * (1.0f / 65535.0f);
+		lightmap_uv[1] = (entry->lightmap_uv[1] * 2.0f + 1.0f) * (1.0f / 65535.0f);
 	}
 	else
 		lightmap_uv[0] = lightmap_uv[1] = 0.0f;
-	uv[0] = base[0];
-	uv[1] = base[1];
+	uv[0] = entry->base_uv[0];
+	uv[1] = entry->base_uv[1];
 	return 1;
 }
 
 int drawbox_level_get_vertex_lighting(unsigned int key, int vertex_index, unsigned int *normal, unsigned int *radiosity)
 {
-	struct drawbox_material const *material = material_of_key(key, vertex_index);
-	unsigned int word[1];
-	int have, ok;
+	struct drawbox_material const *material;
+	int hit;
+	struct lightcache_entry const *entry = lightcache_get(key, vertex_index, &material, &hit);
 
 	if (groundcount.block && material)
 		groundcount_ask((long)(material - level.materials), vertex_index);
-	/* s1f-cells: the reads first, so the cells' hook sees this answer's words
-	 * (no second read); what the caller gets is as before */
-	have = material && vertex_words(material, vertex_index, 12, word, 4, 0);
-	ok = have;
-	if (have)
+	if (entry && hit && lightcache_checking())
 	{
-		*normal = word[0];
-		*radiosity = 0;
-		if (material->vertex_lit && !vertex_words(material, vertex_index, 0, radiosity, 4, 1))
-			ok = 0;
+		unsigned int word, light = 0;
+
+		if (!vertex_words(material, vertex_index, 12, &word, 4, 0) || word != entry->normal ||
+			(material->vertex_lit && !vertex_words(material, vertex_index, 0, &light, 4, 1)) ||
+			light != entry->radiosity)
+			lightcache_counts.mismatches++;
 	}
-	if (ground_on && material && ground_ask((long)(material - level.materials), vertex_index, pass_counts.frames, ok,
-		have ? word[0] : 0u, ok ? *radiosity : 0u) && ground_notup_on)
+	lightcache_count();
+	/* s1f-fetch base (merge of s1f-cells and ramlight2048): the cells' hook
+	 * sees the cache's answer words (a fill read them, a hit kept them; no
+	 * second read), as s1f-cells passed the reads' words */
+	if (ground_on && material && ground_ask((long)(material - level.materials), vertex_index, pass_counts.frames,
+		entry != NULL, entry ? entry->normal : 0u, entry ? entry->radiosity : 0u) && ground_notup_on)
 	{
 		/* s1-notup: the asked vertex's n.z, from the answer's normal */
 		float n[3] = {0.0f, 0.0f, 0.0f};
 
-		if (have)
-			unpack_normal(word[0], n);
-		ground_notup((long)(material - level.materials), have, n[2]);
+		if (entry)
+			unpack_normal(entry->normal, n);
+		ground_notup((long)(material - level.materials), entry != NULL, n[2]);
 	}
-	return ok;
+	if (!entry)
+		return 0;
+	*normal = entry->normal;
+	*radiosity = entry->radiosity;
+	return 1;
 }
 
 /* d1-lookup: the copy's pointer readers' lookup (level_stream_find's key:

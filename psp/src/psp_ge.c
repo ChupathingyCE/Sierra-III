@@ -24856,6 +24856,12 @@ static int drawboxcmp_on = -1;
 static unsigned int drawboxcmp_window = 0;
 static unsigned long drawboxcmp_calls[2], drawboxcmp_mismatches[2], drawboxcmp_nocopy[2];
 
+/* "lightcachecheck" (drawbox_level.c): its windows are drawboxcmp's frame clock */
+unsigned int psp_ge_stream_frame_now(void)
+{
+	return ge_hot.stream_frame;
+}
+
 static const struct level_stream *drawboxcmp_copy(unsigned int key, int vertex_index)
 {
 	unsigned int slot = (key >> 5) % LEVEL_STREAMS, tries = 0;

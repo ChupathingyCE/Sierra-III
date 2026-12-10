@@ -4781,7 +4781,16 @@ static int heartbeat_thread(SceSize args, void *argp)
 			/* build 100: the Memory Stick lock's waits (psp_trace.c) */
 			extern void psp_stick_report(void);
 			extern void psp_threads_report(void); /* build 106 */
+			/* d1-ramlight-2048: "stickwho" ends its first window at the map
+			load, the first beat with game time, so the load's stick time is
+			billed apart and the next window starts at play */
+			static int stickwho_load_reported = 0;
 
+			if (!stickwho_load_reported && ticks >= 1 && psp_keep("stickwho"))
+			{
+				stickwho_load_reported = 1;
+				psp_stick_report();
+			}
 			if (ticks >= 0 && beat > 20 && (beat % 6) == 0)
 			{
 				/* the collision log by user (collision_usage.c; recon builds
