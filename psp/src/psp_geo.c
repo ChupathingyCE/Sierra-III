@@ -1252,7 +1252,7 @@ void psp_geo_cache_state(unsigned int *cap_kb, unsigned int *resident_kb, unsign
 }
 
 /* "stickprobe" (bspform S1's risk r1): how fast the Memory Stick reads while
-the game plays. Every 150 frames a low-priority thread makes the worst portal
+the game plays. Every 150 frames a thread of its own makes the worst portal
 step's reads, 38 of 64 KB spread across the pack, on its own handle, and
 psp_geo_frame_end prints how long the burst took. The bytes are thrown away:
 no game state is touched. Without the word nothing here is made */
@@ -1322,7 +1322,10 @@ static __attribute__((noinline)) void stickprobe_close(void)
 		sceIoClose(stickprobe_file);
 		stickprobe_file = -1;
 	}
-	free(stickprobe_buffer);
+	/* (every map close comes here, word or no word, and the drawbox heap stops
+	on free(NULL)) */
+	if (stickprobe_buffer)
+		free(stickprobe_buffer);
 	stickprobe_buffer = NULL;
 	stickprobe_go = stickprobe_done = 0;
 }
@@ -1344,7 +1347,9 @@ static __attribute__((noinline)) void stickprobe_open(const char *path)
 		stickprobe_file_bytes = (unsigned int)file_bytes;
 		sceIoChangeAsyncPriority(stickprobe_file, ASYNC_PRIORITY);
 		stickprobe_stop = 0;
-		stickprobe_thread = sceKernelCreateThread("stickprobe", stickprobe_run, 0x30, 0x2000, 0, NULL);
+		/* (0x1f, above the game's 0x20: a finished read wakes the probe at once,
+		so its time is the stick's and not the game's CPU slices) */
+		stickprobe_thread = sceKernelCreateThread("stickprobe", stickprobe_run, 0x1f, 0x2000, 0, NULL);
 		if (stickprobe_thread >= 0 && sceKernelStartThread(stickprobe_thread, 0, NULL) < 0)
 		{
 			sceKernelDeleteThread(stickprobe_thread);
