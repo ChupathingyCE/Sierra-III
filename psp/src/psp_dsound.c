@@ -2007,6 +2007,7 @@ static unsigned char *me_lo = NULL, *me_hi = NULL;
 /* mode 2 with the tier where the PSP's is: the emulator maps that part of the
 eDRAM, so the heap gives the sound block only what a PSP's takes */
 static int tier_mapped = 0;
+static int part_mapped = 0; /* sndpart's window, the same */
 static unsigned long tier_bytes = 0, tier_main_bytes = 0;
 static unsigned char *cache_base = NULL, *tier_base = NULL;
 static int tier_check = 0, tier_fails = 0, tier_left = -1, tier_dma = 0;
@@ -2107,6 +2108,10 @@ int psp_sound_tier_mode(void)
 					else
 					{
 						part_bytes = SNDPART_MOST;
+						/* the emulator's window off the heap too, at the PSP's own
+						address, when it names that range; only with the tier off
+						the heap, so nothing of the heap lies between the two */
+						part_mapped = tier_mapped && psp_me_sim_part_holds(SNDPART_ME_BASE & 0x1FFFFFFFu, (unsigned int)part_bytes);
 						tier_check = 1;
 					}
 				}
@@ -2298,7 +2303,7 @@ unsigned long psp_sound_block_bytes(void)
 			tier_bytes = cache > 512 * 1024 ? (cache - 256 * 1024) & ~0xFFFul : 0;
 		tier_main_bytes = cache - tier_bytes - part_bytes;
 		want = stage_bytes + tier_main_bytes + (tier_mode == 2 && !tier_mapped ? tier_bytes : 0) +
-			(tier_mode == 2 ? part_bytes : 0);
+			(tier_mode == 2 && !part_mapped ? part_bytes : 0);
 	}
 	else switch (psp_sound_edram_mode())
 	{
@@ -2340,12 +2345,13 @@ void *psp_sound_cache_place(void *block)
 	{
 		base = sound_block + stage_bytes;
 		used = stage_bytes + tier_main_bytes + (tier_mode == 2 && !tier_mapped ? tier_bytes : 0) +
-			(tier_mode == 2 ? part_bytes : 0);
+			(tier_mode == 2 && !part_mapped ? part_bytes : 0);
 		tier_base = tier_mode == 1 || tier_mapped ? (unsigned char *)(ME_EDRAM + ME_EDRAM_SNDTIER) : base + tier_main_bytes;
-		/* the emulator's window stands in on the heap, after the main tier
-		(and after the tier, when the emulator doesn't map the eDRAM): the
-		heap then takes what the PSP's does with the tier and window off it */
-		part_base = !part_bytes ? NULL : tier_mode == 1 ? (unsigned char *)SNDPART_ME_BASE :
+		/* the emulator's window is at the PSP's address when it names that
+		range, so the heap takes what the PSP's does. Without it, the window
+		stands in on the heap, after the main tier (and after the tier, when
+		the emulator doesn't map the eDRAM) */
+		part_base = !part_bytes ? NULL : tier_mode == 1 || part_mapped ? (unsigned char *)SNDPART_ME_BASE :
 			base + tier_main_bytes + (tier_mapped ? 0 : tier_bytes);
 		for (k = 0; k < STAGE_SLOTS; k++)
 			stage[k].buffer = sound_block + k * STAGE_SLOT_BYTES;
@@ -2361,7 +2367,8 @@ void *psp_sound_cache_place(void *block)
 		if (part_bytes)
 			platform_log("sound tier: sndpart: %lu KB more of the tier in the ME partition at %08x (%s), the main tier %lu KB smaller; every piece hashed as copied and as held",
 				part_bytes / 1024, (unsigned int)part_base,
-				tier_mode == 2 ? "SIMULATED: the emulator's window is main RAM" : "from 4 KB, the ME's cached view", part_bytes / 1024);
+				part_mapped ? "SIMULATED: the emulator's window is its mapped range, off the heap" :
+					tier_mode == 2 ? "SIMULATED: the emulator's window is main RAM" : "from 4 KB, the ME's cached view", part_bytes / 1024);
 		stops_at_start = psp_me_stops;
 		platform_log("sound tier: on (%s): the cache's %lu KB as %lu KB of main RAM at %08x and %lu KB at %08x (eDRAM %lu-%lu KB), %lu KB staging; %lu KB taken from the heap%s",
 			tier_mode == 2 ? (tier_mapped ? "SIMULATED: the emulator's tier is its mapped eDRAM" : "SIMULATED: the emulator's tier is main RAM") :

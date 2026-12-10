@@ -2473,6 +2473,16 @@ int psp_me_sim_edram_holds(unsigned int offset, unsigned int bytes)
 	return me_state == 2 && offset >= sim_edram_lo && offset < sim_edram_hi && bytes <= sim_edram_hi - offset;
 }
 
+/* sndpart's window the same way, as physical addresses [lo, hi): the emulator's
+kernel RAM where the PSP has the ME partition, outside the user RAM the game's
+heap is in */
+static unsigned int sim_part_lo = 0, sim_part_hi = 0;
+
+int psp_me_sim_part_holds(unsigned int address, unsigned int bytes)
+{
+	return me_state == 2 && address >= sim_part_lo && address < sim_part_hi && bytes <= sim_part_hi - address;
+}
+
 /* psp_ge.c's mechunk: the frame's job reads its records as the main CPU
 publishes them. On the ME, before each piece, what it has cached written back
 and dropped (the line the last piece ended in held words written since);
@@ -2934,6 +2944,12 @@ int psp_me_start(void)
 		{
 			sim_edram_lo = span[0];
 			sim_edram_hi = span[1];
+		}
+		span[0] = span[1] = 0;
+		if (sceIoDevctl("kemulator:", 0x4D46, NULL, 0, span, sizeof(span)) == 0 && span[0] < span[1])
+		{
+			sim_part_lo = span[0];
+			sim_part_hi = span[1];
 		}
 		me_state = 2;
 		me_restartable = 2;

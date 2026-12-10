@@ -161,7 +161,7 @@ index 8d4b05a..80db818 100644
  	u32 error;
  	__IoFreeFd(id, error);
  	// Timing is not accurate, aiming low for now.
-@@ -2172,6 +2192,16 @@
+@@ -2172,6 +2192,27 @@
  				Memory::WriteUnchecked_U8(HLEPlugins::GetKey(argAddr), outPtr);
  			}
  			return hleLogDebug(Log::sceIo, 0);
@@ -173,6 +173,17 @@ index 8d4b05a..80db818 100644
 +			if (Memory::IsValidRange(outPtr, 8)) {
 +				Memory::WriteUnchecked_U32(Memory::ME_EDRAM_MAP_START, outPtr);
 +				Memory::WriteUnchecked_U32(Memory::ME_EDRAM_MAP_START + Memory::ME_EDRAM_MAP_SIZE, outPtr + 4);
++			}
++			return hleLogDebug(Log::sceIo, 0);
++		case 0x4D46:
++			// local patch (Halo PSP port, emu-sndpart): the stand-in for sndpart's
++			// sound window, as physical addresses (first byte, end): the 956 KB the
++			// PSP has it at in the ME's partition. It is kernel RAM here, mapped
++			// already and outside the user partition, so the window costs the
++			// game's heap nothing. Without the patch this writes nothing.
++			if (Memory::IsValidRange(outPtr, 8)) {
++				Memory::WriteUnchecked_U32(0x08301000, outPtr);
++				Memory::WriteUnchecked_U32(0x083F0000, outPtr + 4);
 +			}
 +			return hleLogDebug(Log::sceIo, 0);
  		}
@@ -220,7 +231,7 @@ index 723b566..9baa426 100644
  // Copyright (c) 2012- PPSSPP Project.
  
  // This program is free software: you can redistribute it and/or modify
-@@ -170,6 +172,48 @@ void WriteMMIO_U32(MIPSState *mips, u32 addr, u32 value) {
+@@ -170,6 +172,52 @@ void WriteMMIO_U32(MIPSState *mips, u32 addr, u32 value) {
  	WARN_LOG(Log::CPU, "Unhandled MMIO Write32 at %08x = %08x", addr, value);
  }
  
@@ -243,6 +254,10 @@ index 723b566..9baa426 100644
 +	if (pc < 0x08804000 || pc >= 0x08C00000)
 +		return;
 +	u32 a = addr & 0x3FFFFFFF;
++	// sndpart's window (emu-sndpart; devctl 0x4D46 names it) is the ME's too,
++	// reached through the kernel segment.
++	if ((addr & 0x80000000) != 0 && a >= 0x08301000 && a < 0x083F0000)
++		return;
 +	// The mapped eDRAM (B58) is the ME's: the game's simulated ME work reaches
 +	// it from this CPU through the kernel segment, as the ME does on a PSP.
 +	if (Memory::IsMeEdramAddress(addr))
