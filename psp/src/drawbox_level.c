@@ -68,6 +68,7 @@ int drawbox_level_compact_origin(struct drawbox_material const *material, float 
 #include <string.h>
 
 #include "drawbox_level.h"
+#include "drawbox_ground.h"
 #include "drawbox_poison.h"
 #include "psp_geo.h" /* "s1form": the pack reader's ask (psp/include) */
 #include "s1pack.h"  /* "s1form": the bake's writer */
@@ -939,6 +940,7 @@ static void s1draw_free(void)
 	}
 	DRAWBOX_FREE(level.span_list);
 }
+static void groundcount_end(void); /* d1-groundcount, below */
 
 void drawbox_level_free(void)
 {
@@ -956,6 +958,8 @@ void drawbox_level_free(void)
 	/* s1-step (3): the pool is the map's, its counts with it */
 	DRAWBOX_FREE(s1step.pool_raw);
 	memset(&s1step, 0, sizeof(s1step));
+	groundcount_end();
+	ground_free();
 	DRAWBOX_FREE(level.allocated);
 	DRAWBOX_FREE(level.runs);
 	if (steps)
@@ -982,6 +986,8 @@ void drawbox_level_release(void)
 
 	if (psp_keep("bakesteps"))
 		platform_log("bakesteps: release, allocated %08x, capacity %u", (unsigned int)allocated, capacity);
+	groundcount_end();
+	ground_free();
 	DRAWBOX_FREE(level.runs);
 	s1draw_free();
 	memset(&level, 0, sizeof(level));
@@ -1055,6 +1061,178 @@ static unsigned int stepunion_bytes(long a, long n, unsigned int *records)
 			*records += heldset_records[b];
 		}
 	return bytes;
+}
+
+/* d1-groundcount (bspform S1's count c, the ground answer's span and the light
+ * cache's size), "groundcount": prints only. One heap block, outside level (its
+ * memset would lose it): a material's first vertex (offset), then 5 B a vertex
+ * of every material's own: its owner (the first cluster whose chunks name it,
+ * -1 none), flags (1: up, normal z >= 0.7; 2: ever asked by the light lookup)
+ * and the frame that last asked it. A cluster has its own frame stamp and four
+ * longs for the dump */
+#define DRAWBOX_GROUNDCOUNT_UP 1
+#define DRAWBOX_GROUNDCOUNT_ASKED 2
+static struct
+{
+	void *block; /* NULL: off */
+	long *offset;
+	unsigned long *tally;
+	short *owner;
+	unsigned short *stamp, *cluster_stamp;
+	unsigned char *flags;
+	long vertices, clusters;
+	/* this frame's asks, and the most distinct a frame of this bsp so far */
+	unsigned long asked, in_pvs, out_pvs, none, asked_clusters, most;
+} groundcount;
+
+/* after the chunks are filled: each cluster's distinct vertices, those an
+ * earlier cluster owns (shared), and the up ones, its ground span at 20 B each.
+ * The stamps mark a vertex counted for this cluster, and are cleared after */
+static void groundcount_own(void)
+{
+	unsigned long owned = 0, up = 0, worst = 0;
+	long c, worst_at = -1;
+
+	for (c = 0; c < level.cluster_count; c++)
+	{
+		struct drawbox_cluster const *cluster = &level.clusters[c];
+		unsigned long named = 0, shared = 0, floors = 0;
+		unsigned int n, j;
+
+		for (n = 0; n < cluster->chunk_count && cluster->first_chunk + n < (unsigned int)level.chunk_count; n++)
+		{
+			struct drawbox_chunk const *chunk = &level.chunks[cluster->first_chunk + n];
+			unsigned short const *index = (unsigned short const *)(level.block + chunk->index_at);
+			unsigned int count;
+			long first;
+
+			if (chunk->material >= level.material_count)
+				continue;
+			count = (unsigned int)level.materials[chunk->material].vertex_count;
+			first = groundcount.offset[chunk->material];
+			for (j = 0; j < chunk->index_count; j++)
+			{
+				long v = first + index[j];
+				int floor_one;
+
+				if (index[j] >= count || groundcount.stamp[v] == (unsigned short)(c + 1))
+					continue;
+				groundcount.stamp[v] = (unsigned short)(c + 1);
+				floor_one = groundcount.flags[v] & DRAWBOX_GROUNDCOUNT_UP;
+				named++;
+				if (floor_one)
+					floors++;
+				if (groundcount.owner[v] >= 0)
+					shared++;
+				else
+				{
+					groundcount.owner[v] = (short)c;
+					owned++;
+					if (floor_one)
+						up++;
+				}
+			}
+		}
+		platform_log("groundcount: bsp %d cluster %ld: verts %lu (shared %lu), up %lu (%lu KB)", (int)level.bsp_index, c,
+			named, shared, floors, floors * 20 / 1024);
+		if (floors > worst)
+		{
+			worst = floors;
+			worst_at = c;
+		}
+	}
+	memset(groundcount.stamp, 0, groundcount.vertices * 2);
+	platform_log("groundcount: bsp %d: verts %ld, owned %lu, up %lu, worst cluster up %lu at %ld", (int)level.bsp_index,
+		groundcount.vertices, owned, up, worst, worst_at);
+}
+
+/* the light lookup asks material k's vertex: counted once a frame, in or out of
+ * the camera cluster's PVS by its owner */
+static void groundcount_ask(long k, int vertex_index)
+{
+	long v = groundcount.offset[k] + vertex_index;
+	unsigned short now = (unsigned short)(pass_counts.frames % 65535 + 1);
+	long owner, camera;
+
+	groundcount.flags[v] |= DRAWBOX_GROUNDCOUNT_ASKED;
+	if (groundcount.stamp[v] == now)
+		return;
+	groundcount.stamp[v] = now;
+	groundcount.asked++;
+	owner = groundcount.owner[v];
+	if (owner < 0)
+	{
+		groundcount.none++;
+		return;
+	}
+	camera = psp_stepunion_cluster();
+	if (camera >= 0 && camera < groundcount.clusters && scenario_test_pvs((short)camera, (short)owner))
+		groundcount.in_pvs++;
+	else
+		groundcount.out_pvs++;
+	if (groundcount.cluster_stamp[owner] != now)
+	{
+		groundcount.cluster_stamp[owner] = now;
+		groundcount.asked_clusters++;
+	}
+}
+
+/* a line a cluster with any vertex ever asked, by owner */
+static void groundcount_clusters(void)
+{
+	long c, v;
+
+	memset(groundcount.tally, 0, groundcount.clusters * 16);
+	for (v = 0; v < groundcount.vertices; v++)
+	{
+		unsigned long *t;
+		int flags = groundcount.flags[v];
+
+		if (groundcount.owner[v] < 0)
+			continue;
+		t = groundcount.tally + 4 * groundcount.owner[v];
+		if (flags & DRAWBOX_GROUNDCOUNT_ASKED)
+			t[0]++;
+		if (flags & DRAWBOX_GROUNDCOUNT_UP)
+			t[1]++;
+		t[2]++;
+		if (flags == (DRAWBOX_GROUNDCOUNT_UP | DRAWBOX_GROUNDCOUNT_ASKED))
+			t[3]++;
+	}
+	for (c = 0; c < groundcount.clusters; c++)
+	{
+		unsigned long const *t = groundcount.tally + 4 * c;
+
+		if (t[0])
+			platform_log("groundcount: bsp %d cluster %ld: asked ever %lu of up %lu, verts %lu (asked up %lu)",
+				(int)level.bsp_index, c, t[0], t[1], t[2], t[3]);
+	}
+}
+
+/* the next frame's prepare: the last frame's asks */
+static void groundcount_frame(void)
+{
+	unsigned long frame = pass_counts.frames;
+
+	if (groundcount.asked > groundcount.most || frame % 30 == 0)
+		platform_log("groundcount: bsp %d frame %lu: asked %lu distinct (in pvs %lu, out %lu, none %lu), clusters %lu, camera %ld",
+			(int)level.bsp_index, frame, groundcount.asked, groundcount.in_pvs, groundcount.out_pvs, groundcount.none,
+			groundcount.asked_clusters, psp_stepunion_cluster());
+	if (groundcount.asked > groundcount.most)
+		groundcount.most = groundcount.asked;
+	groundcount.asked = groundcount.in_pvs = groundcount.out_pvs = groundcount.none = groundcount.asked_clusters = 0;
+	if (frame && frame % 300 == 0)
+		groundcount_clusters();
+}
+
+/* the bsp goes (free or release): its last cluster lines, then the block */
+static void groundcount_end(void)
+{
+	if (!groundcount.block)
+		return;
+	groundcount_clusters();
+	DRAWBOX_FREE(groundcount.block);
+	memset(&groundcount, 0, sizeof(groundcount));
 }
 
 /* a bind slot (its offset into the block) brought up to date, once a frame:
@@ -1595,6 +1773,8 @@ void drawbox_level_pass_prepare(short const *clusters, long cluster_count)
 	if (!level.chunks || !clusters)
 		return;
 	prepares++;
+	if (groundcount.block)
+		groundcount_frame();
 	pass_counts.frames++;
 	detail_on = psp_ge_detail_frame(&detail_frame);
 	/* the pass may be the ME's replay: it reads these two through the uncached view */
@@ -2107,6 +2287,50 @@ static unsigned int material_address(struct structure_material const *material, 
 		for (lightmap = TAG_BLOCK_GET_ELEMENT(&(bsp)->lightmaps, lightmap_index, struct structure_lightmap), \
 			material_index = 0; material_index < lightmap->materials.count; material_index++, k++) \
 			if ((material = TAG_BLOCK_GET_ELEMENT(&lightmap->materials, material_index, struct structure_material)) != NULL)
+
+/* d1-groundcount: the block (see groundcount, above), sized by every
+ * material's own vertices, before the pool loop; materials is their count */
+static void groundcount_begin(struct structure_bsp *bsp, long materials)
+{
+	long lightmap_index, material_index, k, total = 0;
+	struct structure_lightmap *lightmap;
+	struct structure_material *material;
+	long clusters = level.cluster_count;
+	unsigned int bytes;
+	char *at;
+
+	FOR_EACH_MATERIAL(bsp, k, material)
+		total += material->vertices.count;
+	bytes = materials * 4 + clusters * (16 + 2) + total * 5;
+	at = (char *)malloc(bytes);
+	if (!at)
+	{
+		platform_log("groundcount: bsp %d: no memory for %u bytes, skipped", (int)level.bsp_index, bytes);
+		return;
+	}
+	memset(at, 0, bytes);
+	groundcount.block = at;
+	groundcount.vertices = total;
+	groundcount.clusters = clusters;
+	groundcount.offset = (long *)at;
+	at += materials * 4;
+	groundcount.tally = (unsigned long *)at;
+	at += clusters * 16;
+	groundcount.owner = (short *)at;
+	at += total * 2;
+	groundcount.stamp = (unsigned short *)at;
+	at += total * 2;
+	groundcount.cluster_stamp = (unsigned short *)at;
+	at += clusters * 2;
+	groundcount.flags = (unsigned char *)at;
+	memset(groundcount.owner, 0xff, total * 2);
+	total = 0;
+	FOR_EACH_MATERIAL(bsp, k, material)
+	{
+		groundcount.offset[k] = total;
+		total += material->vertices.count;
+	}
+}
 
 /* a material's pass (see DRAWBOX_PASS_OPAQUE) */
 static int material_pass(struct structure_material const *material)
@@ -3713,6 +3937,14 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 	level.lists = (unsigned int *)(level.block + at);
 	level.list_room = list_room;
 	at += DRAWBOX_ALIGN(list_room * 4);
+	if (psp_keep("groundcount"))
+		groundcount_begin(bsp, materials);
+	if (psp_keep("s1ground"))
+	{
+		ground_begin((int)bsp_index, materials);
+		if (psp_keep("s1notup"))
+			ground_notup_begin();
+	}
 	FOR_EACH_MATERIAL(bsp, k, material)
 	{
 		struct drawbox_material *pool = &level.materials[k];
@@ -3865,6 +4097,35 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 		pool->normals_at = at;
 		for (i = 0; i < count; i++)
 			((unsigned short *)(level.block + at))[i] = normal_encode(((unsigned int const *)(raw + stride * i))[3]);
+		if (groundcount.block)
+			for (i = 0; i < count; i++)
+			{
+				float n[3];
+
+				unpack_normal(((unsigned int const *)(raw + stride * i))[3], n);
+				if (n[2] >= 0.7f)
+					groundcount.flags[groundcount.offset[k] + i] |= DRAWBOX_GROUNDCOUNT_UP;
+			}
+		/* s1-ground: the raw vertex's world x, y (word 0, 1). s1f-cells: every
+		 * vertex with the light lookups' words, from this pack read at their
+		 * offsets (vertex_words: the normal at 12, radiosity at the lightmap
+		 * part's 0; drawbox_level_get_texcoords: base uv at stride - 8,
+		 * lightmap uv shorts at the lightmap part's 4; unlit 0s); ground_add
+		 * keeps the class */
+		if (ground_on)
+			for (i = 0; i < count; i++)
+			{
+				float n[3];
+				float const *vertex = (float const *)(raw + stride * i);
+				unsigned int lightmap_words[2] = {0u, 0u};
+
+				unpack_normal(((unsigned int const *)vertex)[3], n);
+				if (lit)
+					memcpy(lightmap_words, raw + stride * count + 8 * i, 8);
+				ground_add(k, i, vertex[0], vertex[1], n[2], ((unsigned int const *)vertex)[3], lightmap_words[0],
+					vertex + uv_at, lightmap_words[1]);
+				ground_bake_normal(k, n[2], lit); /* s1-notup: returns at once without its word */
+			}
 		for (i = 0; i < added; i++)
 			((unsigned short *)(level.block + at))[count + i] =
 				normal_encode(((unsigned int const *)(added_vertices + 8 * i))[7]);
@@ -3880,6 +4141,7 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 		}
 		pooled++;
 	}
+	ground_end();
 	if (d1freelog)
 		platform_log("d1detail: free a: pack_bytes %08x, scratch %08x", (unsigned int)pack_bytes, (unsigned int)scratch);
 	if (!d1nofreea)
@@ -4223,6 +4485,8 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 			}
 		}
 	}
+	if (groundcount.block)
+		groundcount_own();
 	if (psp_keep("d1matlog"))
 		FOR_EACH_MATERIAL(bsp, k, material)
 		{
@@ -4364,14 +4628,32 @@ int drawbox_level_get_vertex_lighting(unsigned int key, int vertex_index, unsign
 {
 	struct drawbox_material const *material = material_of_key(key, vertex_index);
 	unsigned int word[1];
+	int have, ok;
 
-	if (!material || !vertex_words(material, vertex_index, 12, word, 4, 0))
-		return 0;
-	*normal = word[0];
-	*radiosity = 0;
-	if (material->vertex_lit && !vertex_words(material, vertex_index, 0, radiosity, 4, 1))
-		return 0;
-	return 1;
+	if (groundcount.block && material)
+		groundcount_ask((long)(material - level.materials), vertex_index);
+	/* s1f-cells: the reads first, so the cells' hook sees this answer's words
+	 * (no second read); what the caller gets is as before */
+	have = material && vertex_words(material, vertex_index, 12, word, 4, 0);
+	ok = have;
+	if (have)
+	{
+		*normal = word[0];
+		*radiosity = 0;
+		if (material->vertex_lit && !vertex_words(material, vertex_index, 0, radiosity, 4, 1))
+			ok = 0;
+	}
+	if (ground_on && material && ground_ask((long)(material - level.materials), vertex_index, pass_counts.frames, ok,
+		have ? word[0] : 0u, ok ? *radiosity : 0u) && ground_notup_on)
+	{
+		/* s1-notup: the asked vertex's n.z, from the answer's normal */
+		float n[3] = {0.0f, 0.0f, 0.0f};
+
+		if (have)
+			unpack_normal(word[0], n);
+		ground_notup((long)(material - level.materials), have, n[2]);
+	}
+	return ok;
 }
 
 /* d1-lookup: the copy's pointer readers' lookup (level_stream_find's key:

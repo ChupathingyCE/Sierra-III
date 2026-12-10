@@ -632,6 +632,9 @@ def units():
         items.append((os.path.join(HERE, "psp/src/drawbox_level.c"),
                       ninja_flags("build/linux/obj/port/linux/game/pal_tags.o"),
                       ["-DPSP_DRAWBOX_EMPTY=1"] if os.environ.get("PSP_DRAWBOX_EMPTY", "") == "1" else []))
+        # s1-ground: the ground cells (keep word s1ground), beside the level unit
+        items.append((os.path.join(HERE, "psp/src/drawbox_ground.c"),
+                      ninja_flags("build/linux/obj/port/linux/game/pal_tags.o"), []))
     return items
 
 # build 69: the game's cold code at -Os (menus, saved games and films, the

@@ -25118,10 +25118,15 @@ int psp_ge_level_vertex_texcoords(unsigned int key, int vertex_index, float *uv,
 	return answer;
 }
 
+/* s1-notup: the engine's caller, for drawbox_ground.c's not-up asks (one store) */
+extern unsigned int ground_caller;
+
 int psp_ge_level_vertex_lighting(unsigned int key, int vertex_index, unsigned int *normal, unsigned int *radiosity)
 {
-	int answer = drawbox_level_get_vertex_lighting(key, vertex_index, normal, radiosity);
+	int answer;
 
+	ground_caller = (unsigned int)__builtin_return_address(0);
+	answer = drawbox_level_get_vertex_lighting(key, vertex_index, normal, radiosity);
 	if (drawboxcmp_on < 0)
 		drawboxcmp_on = psp_keep("drawboxcmp") != 0;
 	if (drawboxcmp_on)
