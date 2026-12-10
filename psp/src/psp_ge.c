@@ -5227,6 +5227,7 @@ static float planar_far = 0.0f;
 static unsigned int planar_color = 0;
 static int planar_fog_off = -1;
 static unsigned long planar_fog_windows = 0;
+static void shot_state_log(long now); /* "shotstate", below the screen flash */
 
 /* build 114: "drawdistN" (B9): the far clip at N world units outside
 cutscenes, the fog closing at it (render.c, psp_fixups.py FIXES_114); 0 off */
@@ -7004,6 +7005,7 @@ static float window_begin_main(const float *position, float z_near, float z_far)
 			if (shot_run_left > 0)
 			{
 				psp_screenshot_requested = 1;
+				shot_state_log(now);
 				shots_asked++;
 				shot_run_left--;
 			}
@@ -27729,6 +27731,28 @@ where the Xbox's only lifts what is darker than it. Keep word
 
 static unsigned long flashes_drawn = 0;
 static int flash_nearest = -1;
+static short flash_last_type;
+static float flash_last_intensity, flash_last_argb[4];
+
+/* "shotstate" (s1f-src round 7: a10 after a reload draws the whole view
+lighter on one side): the frame-wide draw state as each shot is asked for, the
+last frame's. Fog as the GE has it, the planar and below-the-plane fog, the
+clear colour, the last model's ambient, and the last screen flash drawn (the
+game's fades come through it) with how many have been drawn */
+static void __attribute__((noinline, cold)) shot_state_log(long now)
+{
+	static int on = -1;
+
+	if (on < 0)
+		on = psp_keep("shotstate");
+	if (!on)
+		return;
+	platform_log("shotstate: game %ld fog %.2f %.2f %06x changes %lu planar %.2f %06x clear %06x sub %06x %.3f "
+		"ambient %08x flashes %lu last %d %.3f argb %.3f %.3f %.3f %.3f", now, fog_near, fog_far, fog_color & 0xFFFFFF,
+		fog_changes, planar_far, planar_color & 0xFFFFFF, window_clear_color & 0xFFFFFF, submerged_color,
+		submerged_density, model_ambient, flashes_drawn, (int)flash_last_type, flash_last_intensity, flash_last_argb[0],
+		flash_last_argb[1], flash_last_argb[2], flash_last_argb[3]);
+}
 
 /* a flash colour channel as a byte, clamped */
 static unsigned int flash_byte(float value)
@@ -27746,6 +27770,9 @@ void psp_ge_screen_flash(short type, float intensity, float const *argb)
 	if (!frame_open || type <= 0 || intensity <= 0.0f || list_full())
 		return;
 	transparent_flush();
+	flash_last_type = type;
+	flash_last_intensity = intensity;
+	memcpy(flash_last_argb, argb, sizeof(flash_last_argb));
 	a = argb[0] * intensity; r = argb[1] * intensity; g = argb[2] * intensity; b = argb[3] * intensity;
 	color = ((unsigned int)PSP_CLAMP_255((int)(a * 255.0f)) << 24) | (PSP_CLAMP_255((int)(b * 255.0f)) << 16) |
 		(PSP_CLAMP_255((int)(g * 255.0f)) << 8) | PSP_CLAMP_255((int)(r * 255.0f));

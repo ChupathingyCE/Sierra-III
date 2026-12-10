@@ -3428,6 +3428,14 @@ static int s1form_bake(short bsp_index, unsigned int bake_start)
 		sceKernelDcacheWritebackRange(&level, sizeof(level));
 		for (c = 0; c < count; c++)
 			total += s1step.span_at[2 * c + 1];
+		/* round 7 (H11): the hit gives the main thread up once, no wait */
+		if (psp_keep("s1formyield"))
+		{
+			extern int sceKernelDelayThread(unsigned int us);
+
+			sceKernelDelayThread(0);
+			platform_log("s1form: bsp %d yielded once (s1formyield)", (int)bsp_index);
+		}
 		if (psp_keep("s1formwait"))
 		{
 			extern int sceKernelDelayThread(unsigned int us);
