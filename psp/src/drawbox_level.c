@@ -54,8 +54,9 @@ int drawbox_level_draw_words(struct drawbox_material const *material, const void
 { (void)material; (void)pool; (void)uv_scale; (void)matrix_words; return 0; }
 int drawbox_level_compact_copy(struct drawbox_material const *material, int lowest, int highest, void *room)
 { (void)material; (void)room; return highest < lowest ? 0 : highest - lowest + 1; }
-int drawbox_level_unheld_used(struct drawbox_material const *material, const unsigned short *indices, long index_count)
-{ (void)material; (void)indices; return (int)index_count; }
+int drawbox_level_unheld_used(struct drawbox_material const *material, const unsigned short *indices, long index_count,
+	int reader)
+{ (void)material; (void)indices; (void)reader; return (int)index_count; }
 int drawbox_level_s1readers(void) { return 0; }
 void drawbox_level_origin(float origin[3]) { origin[0] = origin[1] = origin[2] = 0.0f; }
 unsigned int drawbox_level_normal(struct drawbox_material const *material, int index) { (void)material; (void)index; return 0; }
@@ -3293,9 +3294,15 @@ static int s1owners = -1;
 static unsigned int *s1owners_chunk;
 static unsigned short *s1owners_cluster;
 static unsigned long *s1owners_placed;
-static unsigned long s1owners_counts[7]; /* none nolist never evicted reading held me */
+/* s1-readers (7): none split in three: unhomed (the material has no home:
+ * home_at DRAWBOX_NONE, or no material), past (v past its count), table (homed,
+ * in range, yet no chunk names v); each unhomed material a reader is handed
+ * gets one 's1owners: unhomed' line (its fields and the reader) */
+static unsigned long s1owners_counts[9]; /* unhomed past table nolist never evicted reading held me */
 static long s1owners_seen[12];
 static unsigned int s1owners_seen_count;
+static long s1owners_unhomed_seen[16]; /* material index * 4 + reader */
+static unsigned int s1owners_unhomed_count;
 
 static int s1owners_on(void)
 {
@@ -3317,6 +3324,7 @@ static void s1owners_free(void)
 	s1owners_placed = NULL;
 	memset(s1owners_counts, 0, sizeof s1owners_counts);
 	s1owners_seen_count = 0;
+	s1owners_unhomed_count = 0;
 }
 
 static void s1owners_take(short bsp_index, unsigned int total)
@@ -3387,35 +3395,65 @@ static __inline__ __attribute__((always_inline)) int s1owners_cpu_is_me(void)
 	return (sp & 0x1FFFFFFFu) < 0x01000000u;
 }
 
-static void s1owners_sort(struct drawbox_material const *material, unsigned int v)
+static void s1owners_sort(struct drawbox_material const *material, unsigned int v, int reader)
 {
-	static char const *const kinds[] = {"none", "nolist", "never", "evicted", "reading", "held"};
+	static char const *const kinds[] = {"unhomed", "past", "table", "nolist", "never", "evicted", "reading", "held"};
+	static char const *const readers[] = {"see", "answer", "shadow", "light"};
 	struct s1step_cluster const *held = NULL;
 	unsigned int n = DRAWBOX_NONE, k;
 	long c = -1;
-	int kind = 0;
+	int kind = 2;
 
 	if (!s1owners_chunk)
 		return;
 	if (s1owners_cpu_is_me())
 	{
-		s1owners_counts[6]++; /* the ME's cache: read as it is, a lead */
+		s1owners_counts[8]++; /* the ME's cache: read as it is, a lead */
 		return;
 	}
-	if (material && material->home_at != DRAWBOX_NONE && v < (unsigned int)material->count)
+	if (reader < 0 || reader > 3)
+		reader = 0;
+	if (!material || material->home_at == DRAWBOX_NONE)
+	{
+		/* s1-readers (7): once per material and reader a bsp */
+		long key = material ? (long)(material - level.materials) * 4 + reader : -4 + reader;
+
+		s1owners_counts[0]++;
+		for (k = 0; k < s1owners_unhomed_count; k++)
+			if (s1owners_unhomed_seen[k] == key)
+				return;
+		if (s1owners_unhomed_count >= sizeof s1owners_unhomed_seen / sizeof s1owners_unhomed_seen[0])
+			return;
+		s1owners_unhomed_seen[s1owners_unhomed_count++] = key;
+		if (material)
+			platform_log("s1owners: unhomed bsp %d frame %lu reader %s mat %d v %u drawn %u base_at %d count %ld "
+				"alpha_tested %u color %08x base_key %08x vertex_address %08x vertex_count %ld lit %u normals_at %d "
+				"glow %d", (int)level.bsp_index, pass_counts.frames, readers[reader], (int)(material - level.materials), v,
+				material->drawn, material->base_at == DRAWBOX_NONE ? -1 : (int)material->base_at, material->count,
+				material->alpha_tested, material->color, material->base_key, material->vertex_address,
+				material->vertex_count, material->vertex_lit,
+				material->normals_at == DRAWBOX_NONE ? -1 : (int)material->normals_at, material->glow_shader ? 1 : 0);
+		else
+			platform_log("s1owners: unhomed bsp %d frame %lu reader %s mat none v %u", (int)level.bsp_index,
+				pass_counts.frames, readers[reader], v);
+		return;
+	}
+	if (v >= (unsigned int)material->count)
+		kind = 1;
+	else
 		n = s1owners_chunk[material->home_at + v];
 	if (n != DRAWBOX_NONE && s1owners_cluster[n] != 0xffff)
 	{
 		c = s1owners_cluster[n];
 		held = s1step.clusters ? &s1step.clusters[c] : NULL;
 		if (level.chunks[n].list_at == DRAWBOX_NONE || !level.chunks[n].list_words)
-			kind = 1;
+			kind = 3;
 		else if (held && held->held)
-			kind = 5;
+			kind = 7;
 		else if (held && held->reading)
-			kind = 4;
+			kind = 6;
 		else
-			kind = s1owners_placed[c] ? 3 : 2;
+			kind = s1owners_placed[c] ? 5 : 4;
 	}
 	s1owners_counts[kind]++;
 	for (k = 0; k < s1owners_seen_count; k++)
@@ -3436,9 +3474,10 @@ static void s1owners_sort(struct drawbox_material const *material, unsigned int 
 static void s1owners_line(void)
 {
 	if (s1owners_chunk)
-		platform_log("s1owners: bsp %d unheld by owner none %lu nolist %lu never %lu evicted %lu reading %lu held %lu "
-			"me %lu", (int)level.bsp_index, s1owners_counts[0], s1owners_counts[1], s1owners_counts[2],
-			s1owners_counts[3], s1owners_counts[4], s1owners_counts[5], s1owners_counts[6]);
+		platform_log("s1owners: bsp %d unheld by owner unhomed %lu past %lu table %lu nolist %lu never %lu evicted %lu "
+			"reading %lu held %lu me %lu", (int)level.bsp_index, s1owners_counts[0], s1owners_counts[1],
+			s1owners_counts[2], s1owners_counts[3], s1owners_counts[4], s1owners_counts[5], s1owners_counts[6],
+			s1owners_counts[7], s1owners_counts[8]);
 	s1owners_free();
 }
 
@@ -6240,7 +6279,8 @@ int drawbox_level_compact_copy(struct drawbox_material const *material, int lowe
 /* s1-readers (5): a range copy's unheld vertices may be gaps no index names
  * (a chunk's vertices are sparse in its material's range): only those the
  * stream's indices name stop it */
-int drawbox_level_unheld_used(struct drawbox_material const *material, const unsigned short *indices, long index_count)
+int drawbox_level_unheld_used(struct drawbox_material const *material, const unsigned short *indices, long index_count,
+	int reader)
 {
 	long i;
 	int unheld = 0;
@@ -6249,7 +6289,7 @@ int drawbox_level_unheld_used(struct drawbox_material const *material, const uns
 		if (!material || !s1readers_home_vertex(material, indices[i]))
 		{
 			unheld++;
-			s1owners_sort(material, indices[i]); /* s1-readers (6) */
+			s1owners_sort(material, indices[i], reader); /* s1-readers (6), (7): reader 0 see 1 answer 2 shadow 3 light */
 		}
 	return unheld;
 }

@@ -21942,7 +21942,7 @@ static unsigned long drawbox_see_gaps;
 
 static struct level_stream *drawbox_see_fill(struct drawbox_material const *material, unsigned int lowest,
 	unsigned int highest, struct ge_vertex *room, struct level_stream *copy, unsigned long *past, void *compact,
-	unsigned long *unheld, const unsigned short *indices, long index_count)
+	unsigned long *unheld, const unsigned short *indices, long index_count, int reader)
 {
 	unsigned int i;
 	int s1readers = drawbox_level_s1readers(), gaps = 0;
@@ -21957,7 +21957,7 @@ static struct level_stream *drawbox_see_fill(struct drawbox_material const *mate
 	}
 	if (s1readers && (compact ? drawbox_level_compact_copy(material, (int)lowest, (int)highest, compact) > 0 : 1))
 	{
-		if (drawbox_level_unheld_used(material, indices, index_count) > 0)
+		if (drawbox_level_unheld_used(material, indices, index_count, reader) > 0) /* s1-readers (7): reader for s1owners */
 		{
 			(*unheld)++;
 			return NULL;
@@ -22053,7 +22053,7 @@ static struct level_stream *drawbox_see_stream(const void *vertices, const unsig
 		return NULL;
 	}
 	return drawbox_see_fill(material, lowest, highest, room, copy, &drawbox_see_past, compact, &drawbox_see_unheld,
-		indices, triangle_count * 3);
+		indices, triangle_count * 3, 0);
 }
 
 /* a level-1 draw of such a copy: its material's compact vertices, texture
@@ -22152,7 +22152,7 @@ static struct level_stream *drawbox_see_answer_stream(const void *vertices, cons
 		return NULL;
 	}
 	return drawbox_see_fill(material, lowest, highest, drawbox_see_answer_room, copy, &drawbox_see_answer_past, NULL,
-		&drawbox_answer_unheld, indices, triangle_count * 3);
+		&drawbox_answer_unheld, indices, triangle_count * 3, 1);
 }
 #endif
 
@@ -26114,7 +26114,7 @@ static struct level_stream *drawbox_shadow_stream(const void *vertices, const un
 		return NULL;
 	}
 	copy = drawbox_see_fill(material, lowest, highest, room, copy, &drawbox_shadow_past, compact,
-		&drawbox_shadow_unheld_s1, *indices, *triangle_count * 3);
+		&drawbox_shadow_unheld_s1, *indices, *triangle_count * 3, 2);
 	if (drawboxcmp_on < 0)
 		drawboxcmp_on = psp_keep("drawboxcmp") != 0;
 	if (copy && drawboxcmp_on && !drawbox_level_s1readers()) /* s1-readers (4): no block to compare */
@@ -27661,7 +27661,7 @@ static struct level_stream *drawbox_light_stream(const void *vertices, const uns
 		return NULL;
 	}
 	copy = drawbox_see_fill(material, lowest, highest, room, copy, &drawbox_light_past, compact,
-		&drawbox_light_unheld_s1, *indices, *triangle_count * 3);
+		&drawbox_light_unheld_s1, *indices, *triangle_count * 3, 3);
 	if (!copy)
 		return NULL;
 	nonzero = 0;

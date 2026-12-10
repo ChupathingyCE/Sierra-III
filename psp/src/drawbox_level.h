@@ -94,8 +94,10 @@ int drawbox_level_draw_words(struct drawbox_material const *material, const void
  * DRAWBOX_COMPACT_BYTES); returns how many no held span had (left zero) */
 int drawbox_level_compact_copy(struct drawbox_material const *material, int lowest, int highest, void *room);
 /* s1-readers (5): how many of a stream's index_count indices name a vertex no
- * held span has (a range's gaps, which no triangle draws, don't count) */
-int drawbox_level_unheld_used(struct drawbox_material const *material, const unsigned short *indices, long index_count);
+ * held span has (a range's gaps, which no triangle draws, don't count);
+ * s1-readers (7): reader, for s1owners' lines: 0 see 1 answer 2 shadow 3 light */
+int drawbox_level_unheld_used(struct drawbox_material const *material, const unsigned short *indices, long index_count,
+	int reader);
 /* s1-readers (4): 1 under "s1block3b" (with "s1block"): psp_ge.c's readers
  * take their pool from such a copy, and skip the bake swap and drawboxcmp */
 int drawbox_level_s1readers(void);
