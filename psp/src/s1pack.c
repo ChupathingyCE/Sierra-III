@@ -304,10 +304,11 @@ int s1pack_end(void)
 	struct s1pack_slot *slot;
 	unsigned int ms;
 
+	/* (a begin that failed before writing still ends here) */
+	s1pack_placed = 0;
 	if (!s1pack_writing)
 		return 0;
 	s1pack_writing = 0;
-	s1pack_placed = 0;
 	slot = &s1pack_head.slot[s1pack_bsp];
 	if (!s1pack_failed && s1pack_next == s1pack_clusters)
 	{
