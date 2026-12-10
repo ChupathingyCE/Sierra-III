@@ -12,7 +12,8 @@ starting on 64 bytes. */
 #define S1PACK_H
 
 /* bumped by any change to the span form: a pack of another version is rebuilt */
-#define S1PACK_VERSION 1
+/* 2 (s1f-src): s1pack's probe wrote made-up spans as bsp 0 under 1 */
+#define S1PACK_VERSION 2
 #define S1PACK_BSPS 32
 #define S1PACK_ALIGN 64
 
