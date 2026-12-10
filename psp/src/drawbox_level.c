@@ -787,6 +787,20 @@ struct chunk_source
 	int narrow, from_span;
 };
 
+/* s1f-blockdel (1): a pack hit makes no block. While its bake runs, the
+ * indices are in this buffer of their own (NULL: they are in the block); at
+ * and lists_at are where the block would have had the indices and the lists,
+ * so the chunks' records come out as with one */
+static struct { unsigned short *indices; unsigned int at, lists_at; } s1noblock;
+
+/* a chunk's indices while the bake runs */
+static unsigned short const *bake_indices(struct drawbox_chunk const *chunk)
+{
+	if (s1noblock.indices)
+		return s1noblock.indices + (chunk->index_at - s1noblock.at) / 2;
+	return (unsigned short const *)(level.block + chunk->index_at);
+}
+
 static struct chunk_source chunk_source(struct drawbox_chunk const *chunk, struct drawbox_material const *material)
 {
 	struct chunk_source from;
@@ -904,7 +918,12 @@ static unsigned int bake_list(struct drawbox_chunk *chunk, unsigned int *w, unsi
 	w = emit_address(w, GE_CALL, level.records + material->base_slot_at);
 	*w++ = GE_CMD(GE_TEX_SCALE_U, ge_float(material->uv_scale[0]));
 	*w++ = GE_CMD(GE_TEX_SCALE_V, ge_float(material->uv_scale[1]));
-	chunk_uv_offset(chunk, material, uv_offset);
+	/* s1f-blockdel: with no block the list is a scratch one, written only for
+	 * its length and its switch's place; no vertex is there to read */
+	if (s1noblock.indices)
+		uv_offset[0] = uv_offset[1] = 0.0f;
+	else
+		chunk_uv_offset(chunk, material, uv_offset);
 	*w++ = GE_CMD(GE_TEX_OFFSET_U, ge_float(uv_offset[0]));
 	*w++ = GE_CMD(GE_TEX_OFFSET_V, ge_float(uv_offset[1]));
 	*w++ = GE_CMD(GE_VTYPE, GE_COMPACT_VTYPE);
@@ -1794,16 +1813,17 @@ static void pass_model_restore(void)
  * uv_scale; positions in lattice steps, a constant factor off the world's by
  * COMPACT_STEP), the chunks' triangles in chunk order. A lead, not the old
  * path's number: its triangles are a stream's kept ones in the draw's order */
-static void materials_uv_density(int filled)
+/* (in three parts so a bake with no block can add a material's chunks while
+ * its pool is in the one buffer: s1f-blockdel) */
+static float *uv_density_begin(int filled)
 {
-	float *uv_area, *world_area;
-	unsigned short *seen;
-	long k, c;
+	float *uv_area;
+	long k;
 
 	for (k = 0; k < level.material_count; k++)
 		level.materials[k].uv_per_unit = 0.0f; /* the block is malloc's */
 	if (level.material_count <= 0 || !filled)
-		return;
+		return NULL;
 	/* one block, so one free: d1detail-emu3 (48343331152) took the unguarded
 	 * free(NULL) of a failed calloc at bake+0x1d28; the heap is short (A48) */
 	/* malloc + memset, not calloc: the engine maps malloc/free to debug_malloc/
@@ -1815,55 +1835,80 @@ static void materials_uv_density(int filled)
 		platform_log("d1detail: uv density: no heap for %ld materials, uv_per_unit stays 0 (detail off)",
 			level.material_count);
 	else
-	{
 		memset(uv_area, 0, (size_t)level.material_count * (2 * sizeof(float) + sizeof(unsigned short)));
-		world_area = uv_area + level.material_count;
-		seen = (unsigned short *)(world_area + level.material_count);
-		for (c = 0; c < level.chunk_count; c++)
+	return uv_area;
+}
+
+/* one chunk's triangles into its material's sums; pool: its material's */
+static void uv_density_chunk(float *uv_area, struct drawbox_chunk const *chunk, unsigned short const *index,
+	short const *pool)
+{
+	float *world_area = uv_area + level.material_count;
+	unsigned short *seen = (unsigned short *)(world_area + level.material_count);
+	struct drawbox_material const *material = &level.materials[chunk->material];
+	unsigned int t;
+
+	for (t = 0; t + 2 < chunk->index_count && seen[chunk->material] < 512; t += 3, seen[chunk->material]++)
+	{
+		short const *a = pool + 5 * index[t], *b = pool + 5 * index[t + 1], *d = pool + 5 * index[t + 2];
+		float e1[3], e2[3], n[3];
+		float du1 = (float)(b[0] - a[0]), dv1 = (float)(b[1] - a[1]), du2 = (float)(d[0] - a[0]), dv2 = (float)(d[1] - a[1]);
+		int axis;
+
+		for (axis = 0; axis < 3; axis++)
 		{
-			struct drawbox_chunk const *chunk = &level.chunks[c];
-			struct drawbox_material const *material;
-			unsigned short const *index;
-			short const *pool;
-			unsigned int t;
-
-			/* chunk_boxes' guards: a chunk's material in range, and pooled */
-			if (chunk->material >= level.material_count || chunk->index_count < 3)
-				continue;
-			material = &level.materials[chunk->material];
-			if (material->base_at == DRAWBOX_NONE)
-				continue;
-			index = (unsigned short const *)(level.block + chunk->index_at);
-			pool = (short const *)(level.block + material->base_at);
-			for (t = 0; t + 2 < chunk->index_count && seen[chunk->material] < 512; t += 3, seen[chunk->material]++)
-			{
-				short const *a = pool + 5 * index[t], *b = pool + 5 * index[t + 1], *d = pool + 5 * index[t + 2];
-				float e1[3], e2[3], n[3];
-				float du1 = (float)(b[0] - a[0]), dv1 = (float)(b[1] - a[1]), du2 = (float)(d[0] - a[0]), dv2 = (float)(d[1] - a[1]);
-				int axis;
-
-				for (axis = 0; axis < 3; axis++)
-				{
-					e1[axis] = (float)(b[2 + axis] - a[2 + axis]) * material->step;
-					e2[axis] = (float)(d[2 + axis] - a[2 + axis]) * material->step;
-				}
-				n[0] = e1[1] * e2[2] - e1[2] * e2[1];
-				n[1] = e1[2] * e2[0] - e1[0] * e2[2];
-				n[2] = e1[0] * e2[1] - e1[1] * e2[0];
-				world_area[chunk->material] += sqrtf(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
-				uv_area[chunk->material] += fabsf(du1 * dv2 - du2 * dv1);
-			}
+			e1[axis] = (float)(b[2 + axis] - a[2 + axis]) * material->step;
+			e2[axis] = (float)(d[2 + axis] - a[2 + axis]) * material->step;
 		}
-		for (k = 0; k < level.material_count; k++)
-		{
-			struct drawbox_material *material = &level.materials[k];
-			float su = material->uv_scale[0] * (1.0f / 32768.0f), sv = material->uv_scale[1] * (1.0f / 32768.0f);
+		n[0] = e1[1] * e2[2] - e1[2] * e2[1];
+		n[1] = e1[2] * e2[0] - e1[0] * e2[2];
+		n[2] = e1[0] * e2[1] - e1[1] * e2[0];
+		world_area[chunk->material] += sqrtf(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+		uv_area[chunk->material] += fabsf(du1 * dv2 - du2 * dv1);
+	}
+}
 
-			/* the uv area in 16-bit words, to texture coordinates by uv_scale's two */
-			material->uv_per_unit = world_area[k] > 0.0f ? sqrtf(uv_area[k] * fabsf(su * sv) / world_area[k]) : 0.0f;
-		}
+/* the sums to each material's uv_per_unit, and their room freed */
+static void uv_density_end(float *uv_area)
+{
+	float *world_area;
+	long k;
+
+	if (!uv_area)
+		return;
+	world_area = uv_area + level.material_count;
+	for (k = 0; k < level.material_count; k++)
+	{
+		struct drawbox_material *material = &level.materials[k];
+		float su = material->uv_scale[0] * (1.0f / 32768.0f), sv = material->uv_scale[1] * (1.0f / 32768.0f);
+
+		/* the uv area in 16-bit words, to texture coordinates by uv_scale's two */
+		material->uv_per_unit = world_area[k] > 0.0f ? sqrtf(uv_area[k] * fabsf(su * sv) / world_area[k]) : 0.0f;
 	}
 	DRAWBOX_FREE(uv_area);
+}
+
+static void materials_uv_density(int filled)
+{
+	float *uv_area = uv_density_begin(filled);
+	long c;
+
+	if (!uv_area)
+		return;
+	for (c = 0; c < level.chunk_count; c++)
+	{
+		struct drawbox_chunk const *chunk = &level.chunks[c];
+		struct drawbox_material const *material;
+
+		/* chunk_boxes' guards: a chunk's material in range, and pooled */
+		if (chunk->material >= level.material_count || chunk->index_count < 3)
+			continue;
+		material = &level.materials[chunk->material];
+		if (material->base_at == DRAWBOX_NONE)
+			continue;
+		uv_density_chunk(uv_area, chunk, bake_indices(chunk), (short const *)(level.block + material->base_at));
+	}
+	uv_density_end(uv_area);
 }
 
 /* d1-pass fault 1 (foreman 2026-12-07 23:39): the bind slots and lightmap
@@ -2850,7 +2895,8 @@ static void walk_chunks(struct structure_bsp *bsp, struct structure_material *co
 						chunk->base_key = level.materials[k].base_key;
 						chunk->lightmap_key = level.materials[k].lightmap_key;
 						chunk->color = level.materials[k].color;
-						chunk->index_at = (unsigned int)((char *)(level.indices + walk->indices) - level.block);
+						chunk->index_at = s1noblock.indices ? s1noblock.at + (unsigned int)walk->indices * 2u :
+							(unsigned int)((char *)(level.indices + walk->indices) - level.block);
 						level.clusters[cluster].chunk_count++;
 					}
 					walk->chunks++;
@@ -2879,6 +2925,35 @@ static void walk_chunks(struct structure_bsp *bsp, struct structure_material *co
  * x, y, z shorts), so pass_prepare tests the chunk as the old level draw tests
  * a material (build 66's box). Empty (low above high) for a chunk whose
  * material has no pool, or every chunk when the walk didn't fill them */
+static void chunk_box_empty(long k)
+{
+	short *box = level.boxes + DRAWBOX_BOX_SHORTS * k;
+
+	box[0] = box[1] = box[2] = 32767;
+	box[3] = box[4] = box[5] = -32768;
+}
+
+/* chunk k's box over the vertices its indices reach in pool, its material's */
+static void chunk_box_grow(long k, unsigned short const *index, short const *pool)
+{
+	short *box = level.boxes + DRAWBOX_BOX_SHORTS * k;
+	unsigned int i;
+	int axis;
+
+	for (i = 0; i < level.chunks[k].index_count; i++)
+	{
+		short const *q = pool + (DRAWBOX_COMPACT_BYTES / 2) * index[i] + 2;
+
+		for (axis = 0; axis < 3; axis++)
+		{
+			if (q[axis] < box[axis])
+				box[axis] = q[axis];
+			if (q[axis] > box[3 + axis])
+				box[3 + axis] = q[axis];
+		}
+	}
+}
+
 static void chunk_boxes(long filled)
 {
 	long k;
@@ -2886,31 +2961,40 @@ static void chunk_boxes(long filled)
 	for (k = 0; k < level.chunk_count; k++)
 	{
 		struct drawbox_chunk const *chunk = &level.chunks[k];
-		short *box = level.boxes + DRAWBOX_BOX_SHORTS * k;
-		unsigned short const *index;
-		short const *pool;
-		unsigned int i;
-		int axis;
 
-		box[0] = box[1] = box[2] = 32767;
-		box[3] = box[4] = box[5] = -32768;
+		chunk_box_empty(k);
 		if (!filled || chunk->material >= level.material_count || level.materials[chunk->material].base_at == DRAWBOX_NONE)
 			continue;
-		index = (unsigned short const *)(level.block + chunk->index_at);
-		pool = (short const *)(level.block + level.materials[chunk->material].base_at);
-		for (i = 0; i < chunk->index_count; i++)
-		{
-			short const *q = pool + (DRAWBOX_COMPACT_BYTES / 2) * index[i] + 2;
-
-			for (axis = 0; axis < 3; axis++)
-			{
-				if (q[axis] < box[axis])
-					box[axis] = q[axis];
-				if (q[axis] > box[3 + axis])
-					box[3 + axis] = q[axis];
-			}
-		}
+		chunk_box_grow(k, bake_indices(chunk), (short const *)(level.block + level.materials[chunk->material].base_at));
 	}
+}
+
+/* s1f-blockdel: with no block, material k's chunks take their boxes and uv
+ * sums while its pool is in the bake's one buffer */
+static void s1noblock_material(long k, short const *pool, float *uv_area)
+{
+	long c;
+
+	for (c = 0; c < level.chunk_count; c++)
+	{
+		struct drawbox_chunk const *chunk = &level.chunks[c];
+
+		if (chunk->material != k)
+			continue;
+		chunk_box_grow(c, bake_indices(chunk), pool);
+		if (uv_area && chunk->index_count >= 3)
+			uv_density_chunk(uv_area, chunk, bake_indices(chunk), pool);
+	}
+}
+
+/* the indices' buffer goes after their last read */
+static void s1noblock_drop(void)
+{
+	if (!s1noblock.indices)
+		return;
+	DRAWBOX_FREE(s1noblock.indices);
+	s1noblock.indices = NULL;
+	level.indices = NULL;
 }
 
 /* "d1pooldump" (d1-wide cause 3, a30's streak): a pool whose lattice step
@@ -4065,7 +4149,8 @@ static void s1blockdel_free(short bsp_index)
 	s1blockdel_room_sample(0);
 	if (s1step.form && level.span_parts && level.records_bytes)
 	{
-		unsigned int block_kb = (level.bytes + 1023u) / 1024;
+		/* (0: a pack hit made none) */
+		unsigned int block_kb = level.allocated ? (level.bytes + 1023u) / 1024 : 0;
 
 		DRAWBOX_FREE(level.allocated);
 		level.allocated = NULL;
@@ -4441,6 +4526,11 @@ static void s1block_line(void)
 	if (level.records_bytes)
 		platform_log("s1block: bsp %d records KB %u pool most KB %lu block KB %u", (int)level.bsp_index,
 			(level.records_bytes + 1023u) / 1024, s1step.most * (S1STEP_PAGE / 1024), (level.bytes + 1023u) / 1024);
+	/* s1f-blockdel: the three that must fit beside each other at 32 MB */
+	if (level.records_bytes && s1blockdel_on())
+		platform_log("s1blockdel: bsp %d home KB %u pool most KB %lu records KB %u", (int)level.bsp_index,
+			(unsigned int)((level.home_bytes + 1023u) / 1024), s1step.most * (S1STEP_PAGE / 1024),
+			(level.records_bytes + 1023u) / 1024);
 }
 
 /* s1-step (5): the line, every 300 pass frames and before the frees */
@@ -4927,8 +5017,33 @@ static int s1form_bake(short bsp_index, unsigned int bake_start)
 	return 1;
 }
 
+/* s1f-blockdel (1): whether this bake makes no block: s1form_bake will find
+ * the bsp in the pack and take it from there (inside heldset's walk), and no
+ * word asks for the spans or the pools to be built from one */
+static int s1blockdel_hit(short bsp_index, long clusters, unsigned int records_apart)
+{
+	unsigned int extra;
+
+	if (!s1blockdel_on() || !records_apart || !psp_keep("heldset") || clusters <= 0 ||
+		clusters > DRAWBOX_HELDSET_CLUSTERS || !psp_s1form_on() || !psp_keep("s1draw") ||
+		(unsigned int)bsp_index >= S1PACK_BSPS || psp_keep("s1formbake") || psp_keep("s1formprint") ||
+		psp_keep("d1pooldump"))
+		return 0;
+	psp_s1form_wait_idle();
+	if (!psp_s1form_open())
+		return 0;
+	extra = s1fetch_extra(bsp_index, clusters) ? 2 : 0;
+	return s1pack_spans((unsigned int)bsp_index) == (unsigned int)clusters + extra;
+}
+
 void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 {
+	/* s1f-blockdel (1): the one pool's buffer and the one list's, used in the
+	 * block's place on a pack hit, and the uv sums taken beside them */
+	short *noblock_pool = NULL;
+	unsigned int *noblock_list = NULL;
+	float *noblock_uv = NULL;
+	int no_block;
 	struct structure_lightmap *lightmap;
 	struct structure_material *material, **material_of = NULL;
 	long lightmap_index, material_index, k, materials = 0, pooled = 0, wide = 0, unpacked = 0, most = 0, sorted = 1, drawn;
@@ -5134,6 +5249,7 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 
 		psp_ge_display_list_take();
 	}
+	no_block = s1blockdel_hit(bsp_index, bsp->clusters.count, records_apart);
 	{
 		/* d1-bspbake (lead 21:5x): the held block reused when this bsp fits
 		 * it, else freed and asked again (a grow). Last frame's lists CALL
@@ -5167,7 +5283,15 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 			level.records_allocated = NULL;
 			level.records_capacity = 0;
 		}
-		if (level.allocated)
+		if (no_block)
+		{
+			/* s1f-blockdel: one held from the last bsp goes, past the quiet */
+			how = "none (pack hit)";
+			DRAWBOX_FREE(level.allocated);
+			level.allocated = NULL;
+			level.capacity = 0;
+		}
+		else if (level.allocated)
 		{
 			if (bytes + 15u <= level.capacity)
 				how = "held";
@@ -5195,14 +5319,14 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 		 * before the block is placed */
 		if (s1fetch_extra(bsp_index, bsp->clusters.count))
 			s1fetch_cells_bake(bsp, bsp_index, materials, most, most_all);
-		if (!level.allocated)
+		if (!level.allocated && !no_block)
 		{
 			level.allocated = malloc(bytes + 15);
 			level.capacity = level.allocated ? bytes + 15u : 0;
 		}
 		level.block = level.allocated ? (char *)(((unsigned int)level.allocated + 15u) & ~15u) : NULL;
-		platform_log("drawbox level: bsp %d: block %s %u of %u%s", (int)bsp_index, how, bytes + 15u, level.capacity,
-			waited ? " (GE waited)" : "");
+		platform_log("drawbox level: bsp %d: block %s %u of %u%s", (int)bsp_index, how, no_block ? 0u : bytes + 15u,
+			level.capacity, waited ? " (GE waited)" : "");
 		/* s1f-blockdel takes the pool once the block is gone (s1blockdel_free) */
 		if (step_on && !s1blockdel_on())
 			s1step_pool_take(bsp_index);
@@ -5230,6 +5354,12 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 	 * streaming cache, read at most SYNC_FRAME_BUDGET a frame and gave NULL on
 	 * a miss (b30 pooled 16 of 117 at d1bake-emu) */
 	pack_bytes = most > 0 ? (char *)malloc((unsigned int)most * (stride + 8u)) : NULL;
+	if (no_block)
+	{
+		/* (the largest pool, its lightmap's half after it) */
+		s1noblock.indices = (unsigned short *)malloc((unsigned int)walk.indices * 2u + 16u);
+		noblock_pool = (short *)malloc(DRAWBOX_ALIGN(most_all * DRAWBOX_COMPACT_BYTES) * 2 + 16u);
+	}
 	part_at[2] = sceKernelGetSystemTimeLow();
 	if (s1blockdel_on())
 		s1blockdel_room_sample(0);
@@ -5238,12 +5368,15 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 			(unsigned int)level.block, most_all, (unsigned int)scratch, (unsigned int)pack_bytes);
 	level.records = !records_apart ? level.block :
 		level.records_allocated ? (char *)(((unsigned int)level.records_allocated + 15u) & ~15u) : NULL;
-	if (!level.block || !level.records || (most > 0 && (!scratch || !pack_bytes)) ||
-		(step_on && ((materials > 0 && !material_of) || !bits)))
+	if ((!level.block && !no_block) || (no_block && (!s1noblock.indices || !noblock_pool)) || !level.records ||
+		(most > 0 && (!scratch || !pack_bytes)) || (step_on && ((materials > 0 && !material_of) || !bits)))
 	{
 		platform_log("drawbox level: bsp %d: no memory for %u bytes (block %s, records %u %s, scratch %s, pack %s)",
-			(int)bsp_index, bytes, level.block ? "ok" : "FAILED", records_apart, level.records ? "ok" : "FAILED",
+			(int)bsp_index, bytes, no_block ? (s1noblock.indices && noblock_pool ? "none" : "none, buffers FAILED") :
+			level.block ? "ok" : "FAILED", records_apart, level.records ? "ok" : "FAILED",
 			most > 0 && !scratch ? "FAILED" : "ok", most > 0 && !pack_bytes ? "FAILED" : "ok");
+		s1noblock_drop();
+		DRAWBOX_FREE(noblock_pool);
 		DRAWBOX_FREE(pack_bytes);
 		DRAWBOX_FREE(scratch);
 		DRAWBOX_FREE(material_of);
@@ -5269,7 +5402,8 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 	*record_at += DRAWBOX_ALIGN(walk.chunks * sizeof(struct drawbox_chunk));
 	level.boxes = (short *)(level.records + *record_at);
 	*record_at += DRAWBOX_ALIGN(walk.chunks * DRAWBOX_BOX_SHORTS * sizeof(short));
-	level.indices = (unsigned short *)(level.block + at);
+	s1noblock.at = at;
+	level.indices = no_block ? s1noblock.indices : (unsigned short *)(level.block + at);
 	level.index_count = walk.indices;
 	at += DRAWBOX_ALIGN(walk.indices * sizeof(unsigned short));
 	level.matrices = (unsigned int *)(level.records + *record_at);
@@ -5293,7 +5427,8 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 	*record_at += DRAWBOX_FOG_ROOM;
 	level.order = (unsigned short *)(level.records + *record_at);
 	*record_at += DRAWBOX_ALIGN(materials * sizeof(unsigned short));
-	level.lists = (unsigned int *)(level.block + at);
+	s1noblock.lists_at = at;
+	level.lists = no_block ? NULL : (unsigned int *)(level.block + at);
 	level.list_room = list_room;
 	at += DRAWBOX_ALIGN(list_room * 4);
 	if (psp_keep("groundcount"))
@@ -5304,6 +5439,20 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 		ground_begin((int)bsp_index, materials);
 		if (psp_keep("s1notup"))
 			ground_notup_begin();
+	}
+	if (no_block)
+	{
+		/* s1f-blockdel: the chunks before the pools, so each pool's boxes and
+		 * uv sums are taken while it is in the buffer (their materials' words
+		 * are copied in after the pools) */
+		if (sorted)
+			walk_chunks(bsp, material_of, materials, bits, 1, walk_leaves, &walk);
+		else
+			memset(level.clusters, 0, level.cluster_count * sizeof(struct drawbox_cluster));
+		for (k = 0; k < level.chunk_count; k++)
+			chunk_box_empty(k);
+		if (!d1uvoff)
+			noblock_uv = uv_density_begin(sorted);
 	}
 	FOR_EACH_MATERIAL(bsp, k, material)
 	{
@@ -5445,7 +5594,11 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 		/* world positions, origin 0: the held origin (spec section 4) is the
 		 * material matrix table's (drawbox_level_matrices) */
 		psp_ge_compact_encode(base, lit ? lightmap_uv : NULL, (int)all, origin, pool->compact_origin, pool->uv_scale,
-			pool->step, (short *)(level.block + pool->base_at), lit ? (short *)(level.block + pool->lightmap_at) : NULL);
+			pool->step, no_block ? noblock_pool : (short *)(level.block + pool->base_at), !lit ? NULL :
+			no_block ? (short *)((char *)noblock_pool + DRAWBOX_ALIGN(all * DRAWBOX_COMPACT_BYTES)) :
+			(short *)(level.block + pool->lightmap_at));
+		if (no_block && sorted)
+			s1noblock_material(k, noblock_pool, noblock_uv);
 		if (steps)
 			platform_log("bakesteps: pool %ld encoded", k);
 		if (d1pooldump && pool->step > DRAWBOX_COMPACT_STEP)
@@ -5455,7 +5608,8 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 		 * (psp_ge.c's level_stream_get: ((const unsigned int *)vertex)[3]; a
 		 * bake vertex's is its word 7). d1-heapB: 2 B a vertex, octahedral */
 		pool->normals_at = at;
-		for (i = 0; i < count; i++)
+		/* (no block, no normals: the spans carry none) */
+		for (i = 0; !no_block && i < count; i++)
 			((unsigned short *)(level.block + at))[i] = normal_encode(((unsigned int const *)(raw + stride * i))[3]);
 		if (groundcount.block)
 			for (i = 0; i < count; i++)
@@ -5469,7 +5623,7 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 		/* s1-ground: the raw vertex's world x, y (word 0, 1) */
 		if (ground_on)
 			ground_add_material(k, raw, stride, count, lit);
-		for (i = 0; i < added; i++)
+		for (i = 0; !no_block && i < added; i++)
 			((unsigned short *)(level.block + at))[count + i] =
 				normal_encode(((unsigned int const *)(added_vertices + 8 * i))[7]);
 		at += DRAWBOX_ALIGN(all * DRAWBOX_NORMAL_BYTES);
@@ -5485,6 +5639,7 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 		pooled++;
 	}
 	ground_end();
+	DRAWBOX_FREE(noblock_pool);
 	if (d1freelog)
 		platform_log("d1detail: free a: pack_bytes %08x, scratch %08x", (unsigned int)pack_bytes, (unsigned int)scratch);
 	if (!d1nofreea)
@@ -5519,14 +5674,30 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 		platform_log("bakesteps: pools done at %u: %ld pooled, %ld wide, %ld unpacked", at, pooled, wide, unpacked);
 	/* the chunks after the pools: each copies its material's keys, colour and
 	 * alpha test */
-	if (sorted)
-		walk_chunks(bsp, material_of, materials, bits, 1, walk_leaves, &walk);
+	if (no_block)
+		for (k = 0; k < level.chunk_count; k++)
+		{
+			struct drawbox_chunk *chunk = &level.chunks[k];
+			struct drawbox_material const *pool = &level.materials[chunk->material];
+
+			chunk->alpha_tested = (unsigned char)pool->alpha_tested;
+			chunk->base_key = pool->base_key;
+			chunk->lightmap_key = pool->lightmap_key;
+			chunk->color = pool->color;
+		}
 	else
-		memset(level.clusters, 0, level.cluster_count * sizeof(struct drawbox_cluster));
-	chunk_boxes(sorted);
+	{
+		if (sorted)
+			walk_chunks(bsp, material_of, materials, bits, 1, walk_leaves, &walk);
+		else
+			memset(level.clusters, 0, level.cluster_count * sizeof(struct drawbox_cluster));
+		chunk_boxes(sorted);
+	}
 	if (d1freelog)
 		platform_log("d1detail: uv density in");
-	if (!d1uvoff)
+	if (no_block)
+		uv_density_end(noblock_uv);
+	else if (!d1uvoff)
 		materials_uv_density(sorted);
 	part_at[4] = sceKernelGetSystemTimeLow();
 	if (steps)
@@ -5559,6 +5730,24 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 	pass_noslope = psp_keep("d1nobaseslope");
 	pass_dither_det = psp_keep("d1ditherdet");
 	pass_dither_sub = psp_keep("d1dithersub");
+	if (no_block)
+	{
+		/* s1f-blockdel: each list is written over this one, for its words'
+		 * count and its switch's place, which the records keep */
+		unsigned int most_words = 0;
+
+		for (k = 0; k < level.chunk_count; k++)
+		{
+			unsigned int words = list_words_exact(level.materials[level.chunks[k].material].lightmap_at != DRAWBOX_NONE,
+				level.chunks[k].index_count);
+
+			if (words > most_words)
+				most_words = words;
+		}
+		noblock_list = (unsigned int *)malloc(most_words * 4 + 16);
+		if (!noblock_list)
+			platform_log("s1blockdel: bsp %d: no memory for a %u word list, none listed", (int)bsp_index, most_words);
+	}
 	for (k = 0; k < level.chunk_count; k++)
 	{
 		struct drawbox_chunk *chunk = &level.chunks[k];
@@ -5570,17 +5759,19 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 			chunk->index_count);
 
 		chunk->list_at = DRAWBOX_NONE;
-		if (level.list_words + exact <= level.list_room)
-			words = bake_list(chunk, level.lists + level.list_words, cull, front);
+		if (level.list_words + exact <= level.list_room && (!no_block || noblock_list))
+			words = bake_list(chunk, no_block ? noblock_list : level.lists + level.list_words, cull, front);
 		if (words == 0)
 			continue;
 		if (steps && words != exact)
 			platform_log("bakesteps: chunk %ld wrote %u words, counted %u", k, words, exact);
-		chunk->list_at = (unsigned int)((char *)(level.lists + level.list_words) - level.block);
+		chunk->list_at = no_block ? s1noblock.lists_at + level.list_words * 4u :
+			(unsigned int)((char *)(level.lists + level.list_words) - level.block);
 		chunk->list_words = (unsigned short)words;
 		level.list_words += words;
 		listed++;
 	}
+	DRAWBOX_FREE(noblock_list);
 	part_at[5] = sceKernelGetSystemTimeLow();
 	if (steps)
 		platform_log("bakesteps: lists %u words of %u, %ld listed", level.list_words, level.list_room, listed);
@@ -5714,7 +5905,7 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 						if (!pool->drawn || pool->base_at == DRAWBOX_NONE)
 							continue;
 						count = (unsigned int)pool->count;
-						index = (unsigned short const *)(level.block + chunk->index_at);
+						index = bake_indices(chunk);
 						memset(seen, 0, most / 8 + 1);
 						for (j = 0; j < chunk->index_count; j++)
 							if (index[j] < count && !(seen[index[j] / 8] & (1 << (index[j] % 8))))
@@ -5735,10 +5926,12 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 						largest = bytes;
 				}
 				DRAWBOX_FREE(seen);
+				s1noblock_drop(); /* s1f-blockdel: heldset read them last */
 				if (psp_keep("s1span"))
 				{
-					/* s1form (1): from the pack, or baked and written there */
-					if (!s1form_bake(bsp_index, bake_start))
+					/* s1form (1): from the pack, or baked and written there
+					 * (never baked with no block to bake from) */
+					if (!s1form_bake(bsp_index, bake_start) && !no_block)
 						s1span_print(bsp_index);
 					/* s1-step (2): only over kept spans (s1draw's) */
 					if (level.spans && psp_keep("s1step"))
@@ -5829,6 +6022,13 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 				}
 			}
 		}
+	}
+	s1noblock_drop(); /* (heldset got no memory) */
+	if (no_block && !(level.spans && level.span_parts && s1step.form))
+	{
+		platform_log("s1blockdel: bsp %d: no block and no spans from the pack, level freed", (int)bsp_index);
+		drawbox_level_free();
+		return;
 	}
 	if (groundcount.block && level.block) /* s1f-blockdel: it reads the indices */
 		groundcount_own();
