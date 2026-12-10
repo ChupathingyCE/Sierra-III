@@ -58,6 +58,7 @@ int drawbox_level_unheld_used(struct drawbox_material const *material, const uns
 	int reader)
 { (void)material; (void)indices; (void)reader; return (int)index_count; }
 int drawbox_level_s1readers(void) { return 0; }
+int drawbox_level_s1readers_for(struct drawbox_material const *material) { (void)material; return 0; }
 void drawbox_level_origin(float origin[3]) { origin[0] = origin[1] = origin[2] = 0.0f; }
 unsigned int drawbox_level_normal(struct drawbox_material const *material, int index) { (void)material; (void)index; return 0; }
 int drawbox_level_compact_origin(struct drawbox_material const *material, float origin[3], float *step)
@@ -6211,6 +6212,15 @@ int drawbox_level_s1readers(void)
 	return s1readers_on();
 }
 
+/* s1-readers (8): 1 when this material's vertices live in held spans: under
+ * s1block3b, a drawn material (s1readers_homes_take homes only those). A
+ * drawn-0 one the see and answer readers are handed (s1readers-emu4) keeps
+ * the engine's path, its block pool, as before s1block3b */
+int drawbox_level_s1readers_for(struct drawbox_material const *material)
+{
+	return s1readers_on() && material && material->drawn;
+}
+
 int drawbox_level_decode(struct drawbox_material const *material, int index, float out[5])
 {
 	short const *c;
@@ -6218,7 +6228,7 @@ int drawbox_level_decode(struct drawbox_material const *material, int index, flo
 
 	if (!material || material->base_at == DRAWBOX_NONE || index < 0 || index >= material->count)
 		return 0;
-	if (s1readers_on())
+	if (s1readers_on() && material->drawn) /* s1-readers (8): drawn 0 reads its block pool */
 	{
 		/* s1-readers (3): from its home in a held span, never the block */
 		c = (short const *)s1readers_home_vertex(material, (unsigned int)index);

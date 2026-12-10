@@ -21938,7 +21938,7 @@ indices unchanged. A vertex no held span has: NULL, counted in *unheld (past
 the pool still in *past). s1-readers (5): only a vertex the stream's indices
 name; one in the range no index names (a gap) is left zero, the stream counted
 once in drawbox_see_gaps */
-static unsigned long drawbox_see_gaps;
+static unsigned long drawbox_see_gaps, drawbox_see_undrawn;
 
 static struct level_stream *drawbox_see_fill(struct drawbox_material const *material, unsigned int lowest,
 	unsigned int highest, struct ge_vertex *room, struct level_stream *copy, unsigned long *past, void *compact,
@@ -21950,6 +21950,14 @@ static struct level_stream *drawbox_see_fill(struct drawbox_material const *mate
 	const unsigned int *matrix_words;
 	float uv_scale[2];
 
+	/* s1-readers (8): a drawn-0 material the see (0) or answer (1) reader is
+	handed has no home (s1readers-emu4): the engine's path, its block pool, as
+	before s1block3b, counted 'undrawn' on the s1readers line */
+	if (s1readers && reader <= 1 && !drawbox_level_s1readers_for(material))
+	{
+		s1readers = 0;
+		drawbox_see_undrawn++;
+	}
 	if (s1readers && (int)highest >= drawbox_level_draw_words(material, &pool, uv_scale, &matrix_words))
 	{
 		(*past)++;
@@ -22016,11 +22024,12 @@ void psp_ge_s1readers_line(int bsp, unsigned long home_bytes, unsigned long numb
 	unsigned long rehomed)
 {
 	platform_log("s1readers: bsp %d home KB %lu pool numbers KB %lu (far %lu) unheld see %lu answer %lu shadow %lu "
-		"light %lu bake_skipped %lu normals %lu gaps %lu rehomed %lu", bsp, (home_bytes + 1023) / 1024,
+		"light %lu bake_skipped %lu normals %lu gaps %lu rehomed %lu undrawn %lu", bsp, (home_bytes + 1023) / 1024,
 		(number_bytes + 1023) / 1024, home_far, drawbox_see_unheld, drawbox_answer_unheld, drawbox_shadow_unheld_s1,
-		drawbox_light_unheld_s1, drawbox_bake_skipped, drawbox_light_normals_nonzero, drawbox_see_gaps, rehomed);
+		drawbox_light_unheld_s1, drawbox_bake_skipped, drawbox_light_normals_nonzero, drawbox_see_gaps, rehomed,
+		drawbox_see_undrawn);
 	drawbox_see_unheld = drawbox_answer_unheld = drawbox_shadow_unheld_s1 = drawbox_light_unheld_s1 = 0;
-	drawbox_see_gaps = 0;
+	drawbox_see_gaps = drawbox_see_undrawn = 0;
 	drawbox_bake_skipped = drawbox_light_normals_nonzero = 0;
 }
 
@@ -22063,8 +22072,9 @@ static void drawbox_see_draw(struct transparent_draw *draw, const struct level_s
 {
 	draw->drawbox_compact = drawbox_level_draw_words((struct drawbox_material const *)copy->source,
 		&draw->drawbox_pool, draw->drawbox_uv_scale, &draw->drawbox_matrix_words) > 0;
-	/* s1-readers (4): the copy's compact room, the block never */
-	if (drawbox_level_s1readers())
+	/* s1-readers (4): the copy's compact room, the block never. s1-readers (8):
+	a drawn-0 copy has none (drawbox_see_fill) and keeps the block pool */
+	if (drawbox_level_s1readers() && copy->compact_base)
 	{
 		draw->drawbox_pool = copy->compact_base;
 		draw->drawbox_compact = draw->drawbox_compact && copy->compact_base;
