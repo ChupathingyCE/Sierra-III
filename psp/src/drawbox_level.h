@@ -101,6 +101,8 @@ int drawbox_level_unheld_used(struct drawbox_material const *material, const uns
 /* s1-readers (4): 1 under "s1block3b" (with "s1block"): psp_ge.c's readers
  * take their pool from such a copy, and skip the bake swap and drawboxcmp */
 int drawbox_level_s1readers(void);
+/* "s1lightlist": the bsp the level holds, -1 none */
+int drawbox_level_bsp(void);
 /* s1-readers (8): 1 when that material reads held spans (s1block3b and drawn);
  * a drawn-0 material the see and answer readers get keeps its block pool */
 int drawbox_level_s1readers_for(struct drawbox_material const *material);

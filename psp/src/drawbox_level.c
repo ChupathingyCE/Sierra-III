@@ -58,6 +58,7 @@ int drawbox_level_unheld_used(struct drawbox_material const *material, const uns
 	int reader)
 { (void)material; (void)indices; (void)reader; return (int)index_count; }
 int drawbox_level_s1readers(void) { return 0; }
+int drawbox_level_bsp(void) { return -1; }
 int drawbox_level_s1readers_for(struct drawbox_material const *material) { (void)material; return 0; }
 int drawbox_level_material_drawn(struct drawbox_material const *material) { (void)material; return 0; }
 void drawbox_level_origin(float origin[3]) { origin[0] = origin[1] = origin[2] = 0.0f; }
@@ -6220,6 +6221,12 @@ static char const *s1readers_home_vertex(struct drawbox_material const *material
 int drawbox_level_s1readers(void)
 {
 	return s1readers_on();
+}
+
+/* "s1lightlist": the bsp the level holds, -1 none */
+int drawbox_level_bsp(void)
+{
+	return (int)level.bsp_index;
 }
 
 /* s1-readers (8): 1 when this material's vertices live in held spans: under

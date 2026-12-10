@@ -27628,8 +27628,104 @@ static unsigned long drawbox_light_calls, drawbox_light_found, drawbox_light_mis
 static float drawbox_light_position_worst, drawbox_light_uv_worst;
 static unsigned int drawbox_light_window;
 
+/* "s1lightlist" (d20 cone round 14, a probe, never for play): one entry a light
+call in frames 0-301 and 600-901, with what the call added to the counters. The
+ring is taken by the main CPU's first light call and written uncached, as the
+draw may be the ME's; drawbox_light_line prints and empties it */
+#define S1LL_ENTRIES 4096
+struct s1ll_entry
+{
+	unsigned int frame, ordinal, key, base;
+	long triangles;
+	int vertices, bsp;
+	float position[3];
+	unsigned int reach, missed, no_room, past, drawn;
+};
+static struct s1ll_entry *s1ll_ring;
+static int s1ll_on = -1;
+static unsigned int s1ll_count, s1ll_dropped, s1ll_frame = ~0u, s1ll_ordinal;
+
+static void s1ll_ready(void)
+{
+	void *room;
+
+	if (s1ll_on >= 0)
+		return;
+	s1ll_on = psp_keep("s1lightlist") != 0;
+	if (!s1ll_on)
+		return;
+	room = memalign(64, S1LL_ENTRIES * sizeof(struct s1ll_entry));
+	if (!room)
+	{
+		s1ll_on = 0;
+		platform_log("s1lightlist: no memory for the ring");
+		return;
+	}
+	sceKernelDcacheWritebackInvalidateRange(room, S1LL_ENTRIES * sizeof(struct s1ll_entry));
+	s1ll_ring = (struct s1ll_entry *)((unsigned int)room | 0x40000000u);
+}
+
+/* was: calls, not found, no room, past the pool, lights drawn, before the call */
+static void s1ll_note(const unsigned long was[5], const void *vertices, int vertex_count, long triangle_count,
+	unsigned int base_key, const float position[3])
+{
+	unsigned int frame = ge_hot.stream_frame;
+	struct s1ll_entry *e;
+
+	if (frame != s1ll_frame)
+	{
+		s1ll_frame = frame;
+		s1ll_ordinal = 0;
+	}
+	s1ll_ordinal++;
+	if (frame > 901 || (frame > 301 && frame < 600))
+		return;
+	if (s1ll_count >= S1LL_ENTRIES)
+	{
+		s1ll_dropped++;
+		return;
+	}
+	e = &s1ll_ring[s1ll_count++];
+	e->frame = frame;
+	e->ordinal = s1ll_ordinal - 1;
+	e->key = (unsigned int)stream_key(vertices);
+	e->base = base_key;
+	e->triangles = triangle_count;
+	e->vertices = vertex_count;
+	e->bsp = drawbox_level_bsp();
+	e->position[0] = position[0];
+	e->position[1] = position[1];
+	e->position[2] = position[2];
+	e->reach = (unsigned int)(drawbox_light_calls - was[0]);
+	e->missed = (unsigned int)(drawbox_light_missed - was[1]);
+	e->no_room = (unsigned int)(drawbox_light_no_room - was[2]);
+	e->past = (unsigned int)(drawbox_light_past - was[3]);
+	e->drawn = (unsigned int)(lights_drawn - was[4]);
+}
+
+static void s1ll_line(void)
+{
+	unsigned int i;
+
+	if (s1ll_on <= 0 || (!s1ll_count && !s1ll_dropped))
+		return;
+	for (i = 0; i < s1ll_count; i++)
+	{
+		const struct s1ll_entry *e = &s1ll_ring[i];
+
+		platform_log("s1lightlist: f %u n %u bsp %d key %08x base %08x tris %ld vc %d pos %.3f %.3f %.3f reach %u "
+			"miss %u noroom %u past %u drawn %u", e->frame, e->ordinal, e->bsp, e->key, e->base, e->triangles,
+			e->vertices, (double)e->position[0], (double)e->position[1], (double)e->position[2], e->reach, e->missed,
+			e->no_room, e->past, e->drawn);
+	}
+	platform_log("s1lightlist: window %u-%u entries %u dropped %u", drawbox_light_window, ge_hot.stream_frame,
+		s1ll_count, s1ll_dropped);
+	s1ll_count = s1ll_dropped = 0;
+}
+
 static void drawbox_light_line(void)
 {
+	s1ll_line();
 	if (!drawbox_light_calls)
 		return;
 	platform_log("drawbox light: frames %u-%u: %lu calls, %lu found on LEVEL, %lu not found, %lu past the pool, "
@@ -28536,7 +28632,10 @@ void psp_ge_light_draw(const void *vertices, int vertex_count, const unsigned sh
 	unsigned int base_key)
 {
 	GE_PRETOUCH(base_key, TXPT_LIGHT);
-	GE_DEFER(defer_words(DEFER_LIGHT_DRAW, 5, DEFER_P(vertices), (unsigned int)vertex_count, DEFER_P(indices),
+#if defined(PSP_DRAWBOX)
+	s1ll_ready(); /* "s1lightlist": before the draw is written down, so on the main CPU */
+#endif
+	GE_DEFER(defer_words(DEFER_LIGHT_DRAW, 5,DEFER_P(vertices), (unsigned int)vertex_count, DEFER_P(indices),
 		(unsigned int)triangle_count, base_key, 0, 0, 0)); /* build 112: gedefer */
 	GE_BENCH_SKIP();
 	ge_kind(KIND_LIGHT); /* build 103 */
@@ -28549,7 +28648,15 @@ void psp_ge_light_draw(const void *vertices, int vertex_count, const unsigned sh
 	memcpy(position, light.position, sizeof(position));
 	int layer = psp_ge_layer_kind(LT_LIGHTS);
 	unsigned long lit_before = lights_drawn;
+#if defined(PSP_DRAWBOX)
+	unsigned long s1ll_was[5] = { drawbox_light_calls, drawbox_light_missed, drawbox_light_no_room, drawbox_light_past,
+		lights_drawn };
+#endif
 	psp_ge_light_draw_body(vertices, vertex_count, indices, triangle_count, base_key);
+#if defined(PSP_DRAWBOX)
+	if (s1ll_on > 0)
+		s1ll_note(s1ll_was, vertices, vertex_count, triangle_count, base_key, position);
+#endif
 	psp_ge_layer_count(LTC_LIGHTS, lights_drawn - lit_before);
 	psp_ge_layer_kind(layer);
 	memcpy(light.position, position, sizeof(position));
