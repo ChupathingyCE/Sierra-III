@@ -52,7 +52,8 @@ static char s1pack_kept_path[128];
 /* the version this run writes and takes (s1pack.h) */
 static unsigned int s1pack_version(void)
 {
-	return S1PACK_VERSION | (psp_keep("s1block") ? S1PACK_RECORDS_APART : 0);
+	return S1PACK_VERSION | (psp_keep("s1block") ? S1PACK_RECORDS_APART : 0) |
+		(psp_keep("s1block") && psp_keep("s1block3b") ? S1PACK_POOL_NUMBERS : 0);
 }
 
 static unsigned int s1pack_round(unsigned int at)

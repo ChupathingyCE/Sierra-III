@@ -23,6 +23,9 @@ entries (cluster_count + 2) */
 offsets into the records' own area: a pack of either form is rebuilt by the
 other */
 #define S1PACK_RECORDS_APART 0x100
+/* s1-readers (1): or'd in under "s1block3b" too, where a pooled chunk's span
+carries its pool-number part after the indices */
+#define S1PACK_POOL_NUMBERS 0x200
 #define S1PACK_BSPS 32
 #define S1PACK_ALIGN 64
 

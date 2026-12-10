@@ -2944,6 +2944,28 @@ struct s1span_header
 	unsigned int chunk_count, bytes;
 };
 
+/* s1-readers (1): under "s1block3b" (with "s1block") a pooled chunk's span
+ * carries a pool-number part after its indices: the 2 B pool vertex number of
+ * each slot of its vertex part, 0xffff past distinct. Its slots are
+ * ALIGN(distinct x COMPACT_BYTES) / COMPACT_BYTES, so s1span_place sizes it
+ * from the vertex part alone (distinct itself isn't in the span). The home
+ * table (s1-readers (2)) is filled from it. s1pack's version takes 0x200 */
+static int s1readers = -1;
+static unsigned long s1readers_number_bytes;
+
+static int s1readers_on(void)
+{
+	if (s1readers < 0)
+		s1readers = psp_keep("s1block") && psp_keep("s1block3b") ? 1 : 0;
+	return s1readers;
+}
+
+/* the part's bytes for a vertex part (one half when lit) of half bytes */
+static unsigned int s1span_numbers_bytes(unsigned int half)
+{
+	return DRAWBOX_ALIGN(half / DRAWBOX_COMPACT_BYTES * 2);
+}
+
 /* a chunk's pool under heldset's guards, or NULL: no vertices go in its span */
 static struct drawbox_material const *s1span_pool(struct drawbox_chunk const *chunk)
 {
@@ -3060,6 +3082,8 @@ static unsigned int s1span_place(char *span, unsigned int base, unsigned int *sp
 
 			narrow = (record.index_at - next) / (lit ? 2 : 1) <= 256 * DRAWBOX_COMPACT_BYTES;
 			next = DRAWBOX_ALIGN(record.index_at + record.index_count * (narrow ? 1 : 2));
+			if (s1readers_on()) /* s1-readers (1): past the pool-number part */
+				next += s1span_numbers_bytes((record.index_at - vertex_at) / (lit ? 2 : 1));
 		}
 		if (record.list_at != DRAWBOX_NONE)
 		{
@@ -3142,6 +3166,7 @@ static void s1span_print(short bsp_index)
 	int step = psp_keep("s1step");
 
 	s1draw_counts.kept = s1draw_counts.no_memory = 0;
+	s1readers_number_bytes = 0;
 	if (draw)
 	{
 		level.spans = (char **)malloc((unsigned int)level.cluster_count * sizeof(char *));
@@ -3204,6 +3229,8 @@ static void s1span_print(short bsp_index)
 
 				bytes += DRAWBOX_ALIGN(distinct * DRAWBOX_COMPACT_BYTES) * (pool->lightmap_at != DRAWBOX_NONE ? 2 : 1) +
 					DRAWBOX_ALIGN(chunk->index_count * (distinct <= 256 ? 1 : 2));
+				if (s1readers_on())
+					bytes += s1span_numbers_bytes(DRAWBOX_ALIGN(distinct * DRAWBOX_COMPACT_BYTES));
 			}
 		}
 		raw = (char *)malloc(bytes + (draw ? 15 : 0));
@@ -3224,7 +3251,7 @@ static void s1span_print(short bsp_index)
 			struct drawbox_material const *pool = s1span_pool(chunk);
 			struct drawbox_chunk copy = *chunk;
 			unsigned int record_at = at, list_at = DRAWBOX_NONE, index_at = DRAWBOX_NONE;
-			unsigned int vertex_at = 0, lightmap_at = 0, distinct = 0, wide = 0, j;
+			unsigned int vertex_at = 0, lightmap_at = 0, distinct = 0, wide = 0, j, numbers_at = 0;
 			unsigned short const *index = (unsigned short const *)(level.block + chunk->index_at);
 			int lit = pool && pool->lightmap_at != DRAWBOX_NONE;
 
@@ -3251,6 +3278,15 @@ static void s1span_print(short bsp_index)
 				index_at = at;
 				at += DRAWBOX_ALIGN(chunk->index_count * (wide ? 2 : 1));
 				index_bytes += at - index_at;
+				if (s1readers_on())
+				{
+					unsigned int part = s1span_numbers_bytes(DRAWBOX_ALIGN(distinct * DRAWBOX_COMPACT_BYTES));
+
+					numbers_at = at;
+					memset(span + numbers_at, 0xff, part);
+					at += part;
+					s1readers_number_bytes += part;
+				}
 				for (j = 0; j < chunk->index_count; j++)
 				{
 					unsigned int v = index[j], to;
@@ -3263,6 +3299,8 @@ static void s1span_print(short bsp_index)
 					if (lit)
 						memcpy(span + lightmap_at + to * DRAWBOX_COMPACT_BYTES,
 							level.block + pool->lightmap_at + v * DRAWBOX_COMPACT_BYTES, DRAWBOX_COMPACT_BYTES);
+					if (numbers_at)
+						((unsigned short *)(span + numbers_at))[to] = (unsigned short)v;
 					if (wide)
 						((unsigned short *)(span + index_at))[j] = (unsigned short)to;
 					else
@@ -3291,7 +3329,8 @@ static void s1span_print(short bsp_index)
 						memcmp(span + vertex_at + to * DRAWBOX_COMPACT_BYTES,
 							level.block + pool->base_at + v * DRAWBOX_COMPACT_BYTES, DRAWBOX_COMPACT_BYTES) ||
 						(lit && memcmp(span + lightmap_at + to * DRAWBOX_COMPACT_BYTES,
-							level.block + pool->lightmap_at + v * DRAWBOX_COMPACT_BYTES, DRAWBOX_COMPACT_BYTES)))
+							level.block + pool->lightmap_at + v * DRAWBOX_COMPACT_BYTES, DRAWBOX_COMPACT_BYTES)) ||
+						(numbers_at && ((unsigned short const *)(span + numbers_at))[to] != v))
 						mismatches++;
 				}
 		}
