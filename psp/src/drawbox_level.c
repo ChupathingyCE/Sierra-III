@@ -140,6 +140,7 @@ void sceGuSendCommandi(int cmd, int argument); /* pspgu: the level pass's BASE a
 void sceKernelDcacheWritebackRange(const void *p, unsigned int size);
 void sceKernelDcacheWritebackInvalidateRange(const void *p, unsigned int size); /* the fog slot's line, at bake */
 unsigned int sceKernelMaxFreeMemSize(void);
+unsigned int sceKernelGetSystemTimeLow(void); /* d1-bspsize: the bake's us */
 int psp_geo_external(unsigned int address);
 int psp_geo_pack_read(unsigned int address, void *to, unsigned int size);
 unsigned int psp_geo_level_stride(void);
@@ -2210,6 +2211,10 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 	unsigned char *bits = NULL;
 	struct drawbox_walk walk;
 	int lit;
+	/* d1-bspsize: the whole bsp's bake time, entry to the block line, and the
+	 * pools the block lays out for materials the pass doesn't draw (F4) */
+	unsigned int bake_start = sceKernelGetSystemTimeLow(), undrawn_bytes = 0;
+	long undrawn_materials = 0;
 
 	/* "bakesteps" (d1bake-boot's crash at the first bake, never reached its log
 	 * line, sierra-batch 47933837345): a line at each stage, a material each.
@@ -2813,6 +2818,20 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 		drawn -= glow;
 		platform_log("d1matglow: %ld glow materials left to the old draw", glow);
 	}
+	/* d1-bspsize F4: with the drawn bits settled, the block bytes of the pools
+	 * laid for undrawn materials, as the pool loop lays them (base, lightmap
+	 * when lit, normals, each aligned) */
+	for (k = 0; k < level.material_count; k++)
+	{
+		struct drawbox_material const *pool = &level.materials[k];
+
+		if (!pool->drawn && pool->base_at != DRAWBOX_NONE)
+		{
+			undrawn_materials++;
+			undrawn_bytes += DRAWBOX_ALIGN(pool->count * DRAWBOX_COMPACT_BYTES) * (pool->lightmap_at != DRAWBOX_NONE ? 2 : 1) +
+				DRAWBOX_ALIGN(pool->count * DRAWBOX_NORMAL_BYTES);
+		}
+	}
 	if (psp_keep("d1matlog"))
 		FOR_EACH_MATERIAL(bsp, k, material)
 		{
@@ -2870,6 +2889,8 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 			record_bytes / 1024, level.bytes / 1024, level.list_words, list_parts.r1, list_parts.r2_switch,
 			list_parts.r2_pass, list_parts.r3_calls, (unsigned long)level.slot_count * DRAWBOX_SLOT_WORDS,
 			(unsigned int)DRAWBOX_FOG_SLOT_WORDS, sorted, psp_heap_room_kb(), sceKernelMaxFreeMemSize() / 1024);
+		platform_log("drawbox level: bsp %d: undrawn pools %ld materials %u KB; bake %u us", (int)bsp_index,
+			undrawn_materials, undrawn_bytes / 1024, sceKernelGetSystemTimeLow() - bake_start);
 	}
 }
 
