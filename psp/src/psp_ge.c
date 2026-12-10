@@ -7310,7 +7310,8 @@ static float window_begin_main(const float *position, float z_near, float z_far)
 		a flicker) can be told from motion by comparing neighbours.
 		"shotfromN": none before N seconds of game time, so the shots can
 		cover a stretch late in a map (the PC reference's rule, so a PSP shot
-		and a PC frame share their ticks) */
+		and a PC frame share their ticks). "shotmostN": at most N shots
+		instead, up to 600 (a clip's frames: two runs of 150 is 300) */
 		extern volatile int psp_screenshot_requested;
 		extern int psp_keep_number(const char *prefix, int fallback);
 		extern long psp_game_time_peek(void);
@@ -7326,6 +7327,12 @@ static float window_begin_main(const float *position, float z_near, float z_far)
 				shot_run = 1;
 			if (shot_run > 1)
 				shots_most = 72;
+			if (psp_keep_number("shotmost", 0) > 0)
+			{
+				shots_most = psp_keep_number("shotmost", 0);
+				if (shots_most > 600)
+					shots_most = 600;
+			}
 		}
 		if (shot_every > 0 && shots_asked < shots_most)
 		{
