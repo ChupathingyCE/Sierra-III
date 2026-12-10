@@ -1694,10 +1694,31 @@ The counts run on across loads */
 #define S1PACKPROBE_SPANS 24
 #define S1PACKPROBE_LARGEST (497 * 1024)
 static const unsigned short s1packprobe_kb[5] = {1, 7, 64, 130, 497};
+/* (the buffer is held only while a write or a read is in hand: 497 KB held
+for the whole map stopped the 32 MB build, s1pack-emu2) */
 static unsigned int *s1packprobe_buffer = NULL;
+static int s1packprobe_live = 0;
 static unsigned int s1packprobe_crc, s1packprobe_next, s1packprobe_cluster;
 static int s1packprobe_slot = -1;
-static unsigned int s1packprobe_read, s1packprobe_unequal, s1packprobe_written, s1packprobe_kept;
+static unsigned int s1packprobe_read, s1packprobe_unequal, s1packprobe_written, s1packprobe_kept, s1packprobe_noroom;
+
+static __attribute__((noinline)) int s1packprobe_take(unsigned int bytes)
+{
+	s1packprobe_buffer = memalign(64, bytes);
+	if (s1packprobe_buffer)
+		return 1;
+	/* (logged the first time, then counted on the frame line) */
+	if (!s1packprobe_noroom++)
+		platform_log("s1pack: no room for the probe's %u KB", bytes / 1024);
+	return 0;
+}
+
+static void s1packprobe_drop(void)
+{
+	if (s1packprobe_buffer)
+		free(s1packprobe_buffer);
+	s1packprobe_buffer = NULL;
+}
 
 static unsigned int s1packprobe_word(unsigned int cluster, unsigned int w)
 {
@@ -1707,10 +1728,9 @@ static unsigned int s1packprobe_word(unsigned int cluster, unsigned int w)
 static __attribute__((noinline)) void s1packprobe_close(void)
 {
 	/* (after s1reader_close: the thread reads into the buffer) */
-	if (s1packprobe_buffer)
-		free(s1packprobe_buffer);
-	s1packprobe_buffer = NULL;
+	s1packprobe_drop();
 	s1packprobe_slot = -1;
+	s1packprobe_live = 0;
 }
 
 static __attribute__((noinline)) void s1packprobe_open(unsigned int map_crc)
@@ -1720,18 +1740,15 @@ static __attribute__((noinline)) void s1packprobe_open(unsigned int map_crc)
 	s1packprobe_close();
 	s1packprobe_crc = map_crc;
 	s1packprobe_next = 0;
-	s1packprobe_buffer = memalign(64, S1PACKPROBE_LARGEST);
-	if (!s1packprobe_buffer)
-	{
-		platform_log("s1pack: no room for the probe's %d KB", S1PACKPROBE_LARGEST / 1024);
-		return;
-	}
+	s1packprobe_live = 1;
 	if (s1pack_has(0))
 	{
 		s1packprobe_kept++;
 		platform_log("s1pack: bsp 0 kept");
 		return;
 	}
+	if (!s1packprobe_take(S1PACKPROBE_LARGEST))
+		return;
 	for (c = 0; c < S1PACKPROBE_SPANS; c++)
 		bytes[c] = s1packprobe_kb[c % 5] * 1024u;
 	if (s1pack_begin(0, S1PACKPROBE_SPANS, bytes))
@@ -1744,11 +1761,12 @@ static __attribute__((noinline)) void s1packprobe_open(unsigned int map_crc)
 		}
 	if (s1pack_end())
 		s1packprobe_written += S1PACKPROBE_SPANS;
+	s1packprobe_drop();
 }
 
 static __attribute__((noinline)) void s1packprobe_frame_end(void)
 {
-	if (!s1packprobe_buffer)
+	if (!s1packprobe_live)
 		return;
 	if (s1packprobe_slot >= 0 && s1reader_ring[s1packprobe_slot].done)
 	{
@@ -1760,15 +1778,16 @@ static __attribute__((noinline)) void s1packprobe_frame_end(void)
 		s1packprobe_read++;
 		s1packprobe_unequal += !same;
 		s1packprobe_slot = -1;
+		s1packprobe_drop();
 	}
 	if (frame && frame % 300 == 0)
-		platform_log("s1pack: frame %d: spans read %u unequal %u written %u kept %u", (int)frame, s1packprobe_read,
-			s1packprobe_unequal, s1packprobe_written, s1packprobe_kept);
+		platform_log("s1pack: frame %d: spans read %u unequal %u written %u kept %u no room %u", (int)frame,
+			s1packprobe_read, s1packprobe_unequal, s1packprobe_written, s1packprobe_kept, s1packprobe_noroom);
 	if (s1packprobe_slot < 0 && frame && frame % STICKPROBE_FRAMES == 0)
 	{
 		unsigned int cluster = s1packprobe_next % S1PACKPROBE_SPANS, offset, bytes;
 
-		if (s1pack_span(0, cluster, &offset, &bytes))
+		if (s1pack_span(0, cluster, &offset, &bytes) && s1packprobe_take(bytes))
 		{
 			s1packprobe_slot = s1reader_ask(offset, bytes, s1packprobe_buffer, S1READER_DELTA, NULL);
 			if (s1packprobe_slot >= 0)
@@ -1776,6 +1795,8 @@ static __attribute__((noinline)) void s1packprobe_frame_end(void)
 				s1packprobe_cluster = cluster;
 				s1packprobe_next++;
 			}
+			else
+				s1packprobe_drop();
 		}
 	}
 }
