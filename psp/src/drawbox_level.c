@@ -1072,6 +1072,8 @@ static struct
 	unsigned int *span_at;
 	unsigned int in_flight;
 	unsigned long asked, read_failed, ring_full, settled; /* settled: s1form_settle's waits */
+	/* s1f-blockdel: those waits, and their us, with no block to draw from */
+	unsigned long gone_waits, gone_wait_us;
 } s1step;
 static void s1step_line(void);
 static void s1block_line(void);
@@ -1577,6 +1579,8 @@ static void lightmap_switch_set(struct drawbox_chunk const *chunk, unsigned int 
 	on = keys[2] != 0;
 	if (level.span_list && level.span_list[chunk - level.chunks])
 		s1draw_switch((unsigned int *)S1DRAW_ADDRESS(level.span_list[chunk - level.chunks]), chunk, on);
+	if (!level.block) /* s1f-blockdel: no baked list, the span's is the one */
+		return;
 	list =(unsigned int *)(level.block + chunk->list_at);
 	at = list + chunk->lightmap_switch;
 	is_on = at[1] == GE_CMD(GE_NOP, 0);
@@ -2359,6 +2363,11 @@ void drawbox_level_pass(short const *clusters, long cluster_count)
 			 * chunks unlisted) is left to it whole, never drawn twice */
 			if (!material->drawn)
 				continue;
+			/* s1f-blockdel: no block, so a chunk with no span parts held is
+			 * not drawn (s1form_settle waits for the camera's clusters; late
+			 * counts one that still isn't here) */
+			if (!level.block && !chunk_source(chunk, material).from_span)
+				continue;
 			/* fault 2: pspgum sends a matrix only at a draw (sceGumDrawArray's
 			 * sceGumUpdateMatrix), and the CALLs are no gum draw: the view and
 			 * projection the frame's camera set (psp_ge.c:6754, 6835) are still
@@ -2495,8 +2504,9 @@ int drawbox_level_holds(unsigned int address)
 	unsigned int start = (unsigned int)level.block & ~0x40000000u;
 	unsigned int records = (unsigned int)level.records & ~0x40000000u;
 
-	return level.block && ((address >= start && address < start + level.bytes) ||
-		(address >= records && address < records + level.records_bytes));
+	/* (s1f-blockdel: with no block, the records alone) */
+	return (level.block && address >= start && address < start + level.bytes) ||
+		(address >= records && address < records + level.records_bytes);
 }
 
 /* d1-pass step 4b: 1 when the level pass draws the material whose vertex
@@ -4007,7 +4017,8 @@ static void s1step_pool_take(short bsp_index)
 	/* s1form: the reader's reads land on a 64-byte step (a cache line) */
 	unsigned int step = psp_s1form_on() ? 63 : 15;
 
-	if (s1step.pool_raw || !level.allocated)
+	/* (s1f-blockdel: or the block already gone, its records standing) */
+	if (s1step.pool_raw || (!level.allocated && !(level.records_bytes && !level.block)))
 		return;
 	s1step.pool_raw = (char *)malloc(S1STEP_PAGES * S1STEP_PAGE + step + S1STEP_PAGES);
 	if (!s1step.pool_raw)
@@ -4021,6 +4032,55 @@ static void s1step_pool_take(short bsp_index)
 	memset(s1step.owner, 0, S1STEP_PAGES);
 	platform_log("s1step: bsp %d: pool %u KB taken at %08x, block at %08x", (int)bsp_index,
 		(unsigned int)S1STEP_POOL_KB, (unsigned int)s1step.pool_raw, (unsigned int)level.allocated);
+}
+
+/* s1f-blockdel (3c; lead 12-10 07:2x: the block goes, no small block): the
+ * words under which the block is the bake's alone, never held in play */
+static int s1blockdel_on(void)
+{
+	return psp_keep("s1blockdel") && psp_keep("s1block") && psp_keep("s1block3b") && psp_keep("s1span") &&
+		psp_keep("s1step");
+}
+
+/* the bake's peak: the heap room at its start less the least seen after */
+static struct { unsigned long start, least; } s1blockdel_room;
+
+static void s1blockdel_room_sample(int start)
+{
+	extern unsigned long psp_heap_room_kb(void);
+	unsigned long room = psp_heap_room_kb();
+
+	if (start)
+		s1blockdel_room.start = s1blockdel_room.least = room;
+	else if (room < s1blockdel_room.least)
+		s1blockdel_room.least = room;
+}
+
+/* after the bake's last read of the block: with every cluster in the pack
+ * (s1step.form) nothing in play needs it, so it goes and the pool is taken
+ * after. Else (spans kept in RAM, a table that got no memory) it stays. No
+ * list the GE has been sent names this bake's block yet */
+static void s1blockdel_free(short bsp_index)
+{
+	s1blockdel_room_sample(0);
+	if (s1step.form && level.span_parts && level.records_bytes)
+	{
+		unsigned int block_kb = (level.bytes + 1023u) / 1024;
+
+		DRAWBOX_FREE(level.allocated);
+		level.allocated = NULL;
+		level.capacity = 0;
+		level.block = NULL; /* (level.bytes stays: the bake's lines print it) */
+		level.indices = NULL;
+		level.lists = NULL;
+		sceKernelDcacheWritebackRange(&level, sizeof(level));
+		platform_log("s1blockdel: bsp %d bake peak KB %lu block KB %u freed late waits %lu us %lu", (int)bsp_index,
+			s1blockdel_room.start - s1blockdel_room.least, block_kb, s1step.gone_waits, s1step.gone_wait_us);
+	}
+	else
+		platform_log("s1blockdel: bsp %d block kept (pack %d, parts %d, records apart %u)", (int)bsp_index,
+			s1step.form, level.span_parts != NULL, level.records_bytes);
+	s1step_pool_take(bsp_index);
 }
 
 /* the first run of pages free (a page freed this step counts free), first fit;
@@ -4278,7 +4338,17 @@ static void s1form_settle(void)
 				s1step_copy(b);
 		if (!s1step.open_state || !s1step.in_flight)
 			return;
-		psp_s1form_wait_idle();
+		{
+			unsigned int at = sceKernelGetSystemTimeLow();
+
+			psp_s1form_wait_idle();
+			/* s1f-blockdel: a late cluster has only this wait, no block */
+			if (!level.block)
+			{
+				s1step.gone_waits++;
+				s1step.gone_wait_us += sceKernelGetSystemTimeLow() - at;
+			}
+		}
 		s1form_poll();
 		s1step.settled++;
 	}
@@ -4397,9 +4467,10 @@ static void s1step_line(void)
 
 		psp_s1form_counts(&opens, &refused, &us, &worst);
 		platform_log("s1form: bsp %d frames %lu asked %lu in flight %u read failed %lu ring full %lu late %lu settled %lu opens %u "
-			"refused %u open us %u worst %u pool most KB %lu", (int)level.bsp_index, pass_counts.frames, s1step.asked,
-			s1step.in_flight, s1step.read_failed, s1step.ring_full, s1step.late, s1step.settled, opens, refused, opens ? us / opens : 0,
-			worst, s1step.most * (S1STEP_PAGE / 1024));
+			"refused %u open us %u worst %u pool most KB %lu late waits %lu us %lu", (int)level.bsp_index,
+			pass_counts.frames, s1step.asked, s1step.in_flight, s1step.read_failed, s1step.ring_full, s1step.late,
+			s1step.settled, opens, refused, opens ? us / opens : 0, worst, s1step.most * (S1STEP_PAGE / 1024),
+			s1step.gone_waits, s1step.gone_wait_us);
 	}
 }
 
@@ -4916,6 +4987,8 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 		platform_log("bakesteps: stride %u; releasing", stride);
 	/* d1-bspbake: the last bsp's contents go, its block is held for this one */
 	drawbox_level_release();
+	if (s1blockdel_on())
+		s1blockdel_room_sample(1);
 	heldset_on = 0;
 	memset(&list_parts, 0, sizeof(list_parts));
 	if (steps)
@@ -5082,7 +5155,8 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 			material_of = NULL;
 			bits = NULL;
 		}
-		if (level.allocated || s1step.pool_raw)
+		/* (s1f-blockdel holds no block: the records the GE read are enough) */
+		if (level.allocated || s1step.pool_raw || level.records_allocated)
 			waited = psp_ge_level_quiet();
 		/* s1-block (3): the records are held as the block is; they go before
 		 * a block is made or grown, so the two free as one hole */
@@ -5129,7 +5203,8 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 		level.block = level.allocated ? (char *)(((unsigned int)level.allocated + 15u) & ~15u) : NULL;
 		platform_log("drawbox level: bsp %d: block %s %u of %u%s", (int)bsp_index, how, bytes + 15u, level.capacity,
 			waited ? " (GE waited)" : "");
-		if (step_on)
+		/* s1f-blockdel takes the pool once the block is gone (s1blockdel_free) */
+		if (step_on && !s1blockdel_on())
 			s1step_pool_take(bsp_index);
 		/* after the pool, which stays straight after the block */
 		if (records_apart && !level.records_allocated)
@@ -5156,6 +5231,8 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 	 * a miss (b30 pooled 16 of 117 at d1bake-emu) */
 	pack_bytes = most > 0 ? (char *)malloc((unsigned int)most * (stride + 8u)) : NULL;
 	part_at[2] = sceKernelGetSystemTimeLow();
+	if (s1blockdel_on())
+		s1blockdel_room_sample(0);
 	if (steps)
 		platform_log("bakesteps: block %u bytes at %08x, scratch %ld vertices at %08x, pack bytes %08x", bytes,
 			(unsigned int)level.block, most_all, (unsigned int)scratch, (unsigned int)pack_bytes);
@@ -5667,6 +5744,8 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 					if (level.spans && psp_keep("s1step"))
 					{
 						s1step_neighbours(bsp, bsp_index);
+						if (s1blockdel_on())
+							s1blockdel_free(bsp_index);
 						s1step_begin(bsp_index);
 					}
 				}
@@ -5751,7 +5830,7 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 			}
 		}
 	}
-	if (groundcount.block)
+	if (groundcount.block && level.block) /* s1f-blockdel: it reads the indices */
 		groundcount_own();
 	if (psp_keep("d1matlog"))
 		FOR_EACH_MATERIAL(bsp, k, material)
@@ -5782,7 +5861,8 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 	if (steps)
 		platform_log("bakesteps: drawn by the pass %ld of %ld materials, %ld runs", drawn, level.material_count,
 			level.run_count);
-	sceKernelDcacheWritebackRange(level.block, level.bytes);
+	if (level.block)
+		sceKernelDcacheWritebackRange(level.block, level.bytes);
 	if (level.records_bytes)
 		sceKernelDcacheWritebackRange(level.records, level.records_bytes);
 	if (steps)
@@ -6469,6 +6549,8 @@ int drawbox_level_decode(struct drawbox_material const *material, int index, flo
 		if (!c)
 			return 0;
 	}
+	else if (!level.block) /* s1f-blockdel */
+		return 0;
 	else
 		c = (short const *)(level.block + material->base_at) + 5 * index;
 	out[0] = (float)c[0] * (1.0f / 32768.0f) * material->uv_scale[0];
@@ -6484,7 +6566,12 @@ int drawbox_level_draw_words(struct drawbox_material const *material, const void
 {
 	if (!material || material->base_at == DRAWBOX_NONE)
 		return 0;
-	*pool = level.block + material->base_at;
+	/* s1f-blockdel: with no block, a material with homes still answers (its
+	 * readers draw their own compact copy and take only the count, scale and
+	 * matrix words from here); any other has nothing to draw from */
+	if (!level.block && !drawbox_level_s1readers_for(material))
+		return 0;
+	*pool = level.block ? level.block + material->base_at : NULL;
 	uv_scale[0] = material->uv_scale[0];
 	uv_scale[1] = material->uv_scale[1];
 	*matrix_words = (const unsigned int *)(level.records + material->matrix_at);
@@ -6549,8 +6636,8 @@ void drawbox_level_origin(float origin[3])
  * or the index is past its pool. d1-heapB: decoded from its 2 B */
 unsigned int drawbox_level_normal(struct drawbox_material const *material, int index)
 {
-	if (!material || material->normals_at == DRAWBOX_NONE || index < 0 || index >= material->count)
-		return 0;
+	if (!material || !level.block || material->normals_at == DRAWBOX_NONE || index < 0 || index >= material->count)
+		return 0; /* (!level.block: s1f-blockdel, spans carry no normals) */
 	return normal_decode(((unsigned short const *)(level.block + material->normals_at))[index]);
 }
 

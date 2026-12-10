@@ -22131,6 +22131,8 @@ static void drawbox_see_draw(struct transparent_draw *draw, const struct level_s
 		draw->drawbox_pool = copy->compact_base;
 		draw->drawbox_compact = draw->drawbox_compact && copy->compact_base;
 	}
+	if (!draw->drawbox_pool) /* s1f-blockdel: no block pool and no copy: the floats */
+		draw->drawbox_compact = 0;
 }
 
 /* d1-rd-see step 3: the flush's level-1 draw from LEVEL's pool. The
