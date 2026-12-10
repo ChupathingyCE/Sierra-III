@@ -28,6 +28,18 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index);
 void drawbox_level_free(void);
 /* the material matrix table rewritten from a new held origin (spec section 4) */
 void drawbox_level_matrices(float const origin[3]);
+/* d1-access-a: object lighting's two lookups, answered from LEVEL's material
+ * table and the pack (psp_ge_level_vertex_texcoords and _lighting's answers):
+ * 1 with the words, 0 when the key or index isn't LEVEL's */
+int drawbox_level_get_texcoords(unsigned int key, int vertex_index, float *uv, float *lightmap_uv);
+int drawbox_level_get_vertex_lighting(unsigned int key, int vertex_index, unsigned int *normal, unsigned int *radiosity);
+/* d1-lookup: the copy's pointer readers' material by the vertices pointer
+ * they hold (level_stream_find's key; NULL if none), and a pooled vertex
+ * decoded on the CPU: u v x y z, positions from the held origin; 0 when the
+ * material isn't pooled or the index is past its pool */
+struct drawbox_material;
+struct drawbox_material const *drawbox_level_find(const void *vertices);
+int drawbox_level_decode(struct drawbox_material const *material, int index, float out[5]);
 
 /* the held origin moved to held_at (a point of the 8-unit grid; also called
  * once when it is first set): the level's material matrix table is relative

@@ -35,6 +35,14 @@ void drawbox_level_pass(short const *clusters, long cluster_count) { (void)clust
 void drawbox_level_pass_prepare(short const *clusters, long cluster_count) { (void)clusters; (void)cluster_count; }
 void drawbox_level_pass_counts(unsigned long counts[9]) { counts[0] = counts[1] = counts[2] = counts[3] = counts[4] = counts[5] = counts[6] = counts[7] = counts[8] = 0; }
 int drawbox_level_drawn(void const *vertex_buffer) { (void)vertex_buffer; return 0; }
+int drawbox_level_get_texcoords(unsigned int key, int vertex_index, float *uv, float *lightmap_uv)
+{ (void)key; (void)vertex_index; (void)uv; (void)lightmap_uv; return 0; }
+int drawbox_level_get_vertex_lighting(unsigned int key, int vertex_index, unsigned int *normal, unsigned int *radiosity)
+{ (void)key; (void)vertex_index; (void)normal; (void)radiosity; return 0; }
+struct drawbox_material;
+struct drawbox_material const *drawbox_level_find(const void *vertices) { (void)vertices; return 0; }
+int drawbox_level_decode(struct drawbox_material const *material, int index, float out[5])
+{ (void)material; (void)index; (void)out; return 0; }
 #else
 
 #include "cseries.h"
@@ -99,6 +107,12 @@ struct drawbox_material
 	 * least one chunk and every chunk listed), and the old lightmap draw skips
 	 * it (drawbox_level_drawn); 0 and the old path draws it whole */
 	unsigned int drawn;
+	/* d1-access-a: the tag vertices in the pack, as the copies' key (the
+	 * vertex buffer's hardware_format[1]); 0 when not the compressed kind in
+	 * the pack. vertex_lit: the lightmap's 8 B vertices follow the material's */
+	unsigned int vertex_address;
+	long vertex_count;
+	unsigned int vertex_lit;
 };
 
 /* d1-pass step 4b: a lightmap's materials block (the tag's, in memory) and
@@ -120,6 +134,7 @@ struct drawbox_run
 #define GE_MODEL_SELECT 0x3a /* pspsdk's sceGuSetMatrix(GU_MODEL): 58, then 12 of 59 (0x2a/0x2b are the bones') */
 #define GE_MODEL_DATA 0x3b
 #define COMPACT_SCALE ((1.0f / 256.0f) * 32768.0f) /* psp_ge.c's compact_begin: COMPACT_STEP * 32768 */
+#define COMPACT_STEP (1.0f / 256.0f) /* psp_ge.c's, the lattice's step */
 
 /* the rest of the GE's commands a chunk's list uses (pspgu's guInternal.h
  * numbers, as pspgu's sceGu* send them; the enables as psp_ge.c's
@@ -266,8 +281,10 @@ static struct
 	 * high lattice point of its vertices, relative to its material's
 	 * compact_origin in COMPACT_STEPs (chunk_boxes); low above high: empty */
 	short *boxes;
+	unsigned short *order; /* in the block, d1-lookup: the materials with pack vertices by vertex_address */
+	long order_count;
 } level = {NULL, NULL, 0, NULL, 0, -1, NULL, 0, NULL, 0, NULL, 0, NULL, {0.0f, 0.0f, 0.0f},
-	NULL, NULL, 0, 0, NULL, NULL, 0, 0, NULL, 0, 0, NULL};
+	NULL, NULL, 0, 0, NULL, NULL, 0, 0, NULL, 0, 0, NULL, NULL, 0};
 #define DRAWBOX_BOX_SHORTS 6
 #define DRAWBOX_COMPACT_STEP (1.0f / 256.0f) /* psp_ge.c's COMPACT_STEP */
 
@@ -1390,7 +1407,8 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 		DRAWBOX_ALIGN(bsp->clusters.count * sizeof(struct drawbox_cluster)) +
 		DRAWBOX_ALIGN(walk.chunks * sizeof(struct drawbox_chunk)) +
 		DRAWBOX_ALIGN(walk.chunks * DRAWBOX_BOX_SHORTS * sizeof(short)) + materials * DRAWBOX_MATRIX_WORDS * 4 +
-		DRAWBOX_ALIGN(slots * DRAWBOX_SLOT_KEY_WORDS * 4) + slots * DRAWBOX_SLOT_WORDS * 4 + DRAWBOX_FOG_ROOM;
+		DRAWBOX_ALIGN(slots * DRAWBOX_SLOT_KEY_WORDS * 4) + slots * DRAWBOX_SLOT_WORDS * 4 + DRAWBOX_FOG_ROOM +
+		DRAWBOX_ALIGN(materials * sizeof(unsigned short));
 	/* the lists' room: list_words_most a chunk, its PRIMs summed over the
 	 * chunks at most a chunk each more than the runs' whole */
 	list_room = (unsigned int)walk.chunks * (LIST_FIXED_WORDS + 2) + 2 * (walk.indices / GE_PRIM_MOST);
@@ -1460,6 +1478,8 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 	level.fog_slot[1] = level.fog_slot[2] = level.fog_slot[3] = 0;
 	sceKernelDcacheWritebackInvalidateRange(level.fog_slot, 64);
 	at += DRAWBOX_FOG_ROOM;
+	level.order = (unsigned short *)(level.block + at);
+	at += DRAWBOX_ALIGN(materials * sizeof(unsigned short));
 	level.lists = (unsigned int *)(level.block + at);
 	level.list_room = list_room;
 	at += DRAWBOX_ALIGN(list_room * 4);
@@ -1478,6 +1498,9 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 		memset(pool, 0, sizeof(*pool));
 		pool->base_at = pool->lightmap_at = DRAWBOX_NONE;
 		pool->matrix_at = (unsigned int)((char *)(level.matrices + DRAWBOX_MATRIX_WORDS * k) - level.block);
+		pool->vertex_address = address;
+		pool->vertex_count = address ? count : 0;
+		pool->vertex_lit = address && lit;
 		if (steps)
 			platform_log("bakesteps: pool %ld: %ld vertices at %08x, lit %d, at %u", k, count, address, lit, at);
 		material_state(bsp, lightmap, material, address && lit, pool);
@@ -1562,6 +1585,26 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 	}
 	DRAWBOX_FREE(pack_bytes);
 	DRAWBOX_FREE(scratch);
+	/* d1-lookup: every material with pack vertices (pooled or not; the decode
+	 * refuses one not pooled), sorted by its address once, for
+	 * drawbox_level_find's binary search (insertion sort: at most a few
+	 * hundred, once a bake) */
+	level.order_count = 0;
+	for (k = 0; k < materials; k++)
+	{
+		unsigned int address = level.materials[k].vertex_address;
+		long j = level.order_count;
+
+		if (!address)
+			continue;
+		while (j > 0 && level.materials[level.order[j - 1]].vertex_address > address)
+		{
+			level.order[j] = level.order[j - 1];
+			j--;
+		}
+		level.order[j] = (unsigned short)k;
+		level.order_count++;
+	}
 	if (steps)
 		platform_log("bakesteps: pools done at %u: %ld pooled, %ld wide, %ld unpacked", at, pooled, wide, unpacked);
 	/* the chunks after the pools: each copies its material's keys, colour and
@@ -1664,6 +1707,128 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 			list_parts.r2_pass, list_parts.r3_calls, (unsigned long)level.slot_count * DRAWBOX_SLOT_WORDS,
 			(unsigned int)DRAWBOX_FOG_SLOT_WORDS, sorted, psp_heap_room_kb(), sceKernelMaxFreeMemSize() / 1024);
 	}
+}
+
+/* d1-access-a: the two lookup readers' accessors (object lighting's
+ * sample_lightmap, psp_fixups.py FIXES_36). The material by its key in LEVEL's
+ * table (the last one found first: a sample asks one material's three
+ * vertices), then the vertex's words read from the pack as level_stream_get's
+ * copy takes them (psp_ge.c:10044-10045, :10058-10060): one synchronous read a
+ * word pair, no copy and no drain. 0 when the key isn't a pooled BSP's
+ * material in the pack or the index is past its vertices */
+static long material_last = 0;
+
+static struct drawbox_material const *material_of_key(unsigned int key, int vertex_index)
+{
+	long k;
+
+	if (!level.materials || key == 0 || vertex_index < 0)
+		return NULL;
+	if (material_last >= level.material_count || level.materials[material_last].vertex_address != key)
+	{
+		for (k = 0; k < level.material_count && level.materials[k].vertex_address != key; k++)
+			;
+		if (k == level.material_count)
+			return NULL;
+		material_last = k;
+	}
+	return vertex_index < level.materials[material_last].vertex_count ? &level.materials[material_last] : NULL;
+}
+
+static int vertex_words(struct drawbox_material const *material, int vertex_index, unsigned int offset, void *out,
+	unsigned int size, int lightmap)
+{
+	unsigned int stride = psp_geo_level_stride();
+	unsigned int at = lightmap ? material->vertex_address + stride * (unsigned int)material->vertex_count +
+		8u * (unsigned int)vertex_index : material->vertex_address + stride * (unsigned int)vertex_index;
+
+	return psp_geo_pack_read(at + offset, out, size) == (int)size;
+}
+
+int drawbox_level_get_texcoords(unsigned int key, int vertex_index, float *uv, float *lightmap_uv)
+{
+	struct drawbox_material const *material = material_of_key(key, vertex_index);
+	float base[2];
+	short texcoord[2];
+
+	if (!material || !vertex_words(material, vertex_index, psp_geo_level_stride() - 8, base, 8, 0))
+		return 0;
+	if (material->vertex_lit)
+	{
+		if (!vertex_words(material, vertex_index, 4, texcoord, 4, 1))
+			return 0;
+		lightmap_uv[0] = (texcoord[0] * 2.0f + 1.0f) * (1.0f / 65535.0f);
+		lightmap_uv[1] = (texcoord[1] * 2.0f + 1.0f) * (1.0f / 65535.0f);
+	}
+	else
+		lightmap_uv[0] = lightmap_uv[1] = 0.0f;
+	uv[0] = base[0];
+	uv[1] = base[1];
+	return 1;
+}
+
+int drawbox_level_get_vertex_lighting(unsigned int key, int vertex_index, unsigned int *normal, unsigned int *radiosity)
+{
+	struct drawbox_material const *material = material_of_key(key, vertex_index);
+	unsigned int word[1];
+
+	if (!material || !vertex_words(material, vertex_index, 12, word, 4, 0))
+		return 0;
+	*normal = word[0];
+	*radiosity = 0;
+	if (material->vertex_lit && !vertex_words(material, vertex_index, 0, radiosity, 4, 1))
+		return 0;
+	return 1;
+}
+
+/* d1-lookup: the copy's pointer readers' lookup (level_stream_find's key:
+ * psp_ge.c's stream_key, the pack address for vertices kept outside, else the
+ * cache's address for them) by binary search of the bake's address order */
+unsigned int psp_geo_address_of(const void *ptr);
+
+struct drawbox_material const *drawbox_level_find(const void *vertices)
+{
+	unsigned int key = (unsigned int)vertices, external;
+	long low = 0, high = level.order_count, mid;
+
+	if (!level.order || !vertices)
+		return NULL;
+	if (!psp_geo_external(key))
+	{
+		external = psp_geo_address_of(vertices);
+		if (external)
+			key = external;
+	}
+	while (low < high)
+	{
+		mid = (low + high) / 2;
+		if (level.materials[level.order[mid]].vertex_address < key)
+			low = mid + 1;
+		else
+			high = mid;
+	}
+	return low < level.order_count && level.materials[level.order[low]].vertex_address == key ?
+		&level.materials[level.order[low]] : NULL;
+}
+
+/* and a pooled vertex decoded on the CPU as the GE reads it: u v (the 16-bit
+ * words over 32768 times uv_scale, compact_begin's sceGuTexScale) and x y z
+ * from the held origin (COMPACT_ENCODE's float copy, the lattice point:
+ * compact_origin + q * COMPACT_STEP, less level.origin, 0 until d1-origin).
+ * 0 when the material isn't pooled or the index is past its pool */
+int drawbox_level_decode(struct drawbox_material const *material, int index, float out[5])
+{
+	short const *c;
+	int axis;
+
+	if (!material || material->base_at == DRAWBOX_NONE || index < 0 || index >= material->count)
+		return 0;
+	c = (short const *)(level.block + material->base_at) + 5 * index;
+	out[0] = (float)c[0] * (1.0f / 32768.0f) * material->uv_scale[0];
+	out[1] = (float)c[1] * (1.0f / 32768.0f) * material->uv_scale[1];
+	for (axis = 0; axis < 3; axis++)
+		out[2 + axis] = material->compact_origin[axis] + (float)c[2 + axis] * COMPACT_STEP - level.origin[axis];
+	return 1;
 }
 
 #endif /* PSP_DRAWBOX_EMPTY */

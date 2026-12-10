@@ -22418,6 +22418,10 @@ static void shadow_corner(const float *p, float *u, float *v, unsigned int *colo
 	*color = 0xFF000000 | (b << 16) | (g << 8) | r;
 }
 
+#if defined(PSP_DRAWBOX)
+static void drawboxcmp_find(const void *vertices, const struct level_stream *stream);
+#endif
+
 static struct level_stream *level_stream_find(const void *vertices)
 {
 	const void *key = stream_key(vertices);
@@ -22425,9 +22429,13 @@ static struct level_stream *level_stream_find(const void *vertices)
 
 	while (level_streams[slot].source && level_streams[slot].source != key && tries++ < LEVEL_STREAMS)
 		slot = (slot + 1) % LEVEL_STREAMS;
+#if defined(PSP_DRAWBOX)
+	drawboxcmp_find(vertices, level_streams[slot].source == key && level_streams[slot].base ? &level_streams[slot] : NULL);
+#endif
 	return level_streams[slot].source == key && level_streams[slot].base ? &level_streams[slot] : NULL;
 }
 
+#if !defined(PSP_DRAWBOX)
 /* build 68: a material's copies by their key (object lighting: a material's
 compressed vertex data address, which is the key when the data is in the
 pack). The copies hold what it asks: base and lightmap texture coordinates */
@@ -22483,6 +22491,173 @@ int psp_ge_level_vertex_lighting(unsigned int key, int vertex_index, unsigned in
 	*radiosity = stream->radiosity ? stream->radiosity[vertex_index] : 0;
 	return 1;
 }
+#else
+/* d1-access-a: under PSP_DRAWBOX both lookups answer from LEVEL
+(drawbox_level.c's drawbox_level_get_*), with no drain: a call where the old
+copy is missing (the off build's 0 above) gets LEVEL's value (lead 2026-12-07
+22:3x). "drawboxcmp": every call also reads the old copy, undrained, and one
+line a 300-frame window per accessor counts the calls, the mismatches where
+the copy is there (LEVEL's answer 0 or any word apart, bit for bit) and the
+calls with no copy */
+static int drawboxcmp_on = -1;
+static unsigned int drawboxcmp_window = 0;
+static unsigned long drawboxcmp_calls[2], drawboxcmp_mismatches[2], drawboxcmp_nocopy[2];
+
+static const struct level_stream *drawboxcmp_copy(unsigned int key, int vertex_index)
+{
+	unsigned int slot = (key >> 5) % LEVEL_STREAMS, tries = 0;
+	const struct level_stream *stream;
+
+	while (level_streams[slot].source && (unsigned int)level_streams[slot].source != key && tries++ < LEVEL_STREAMS)
+		slot = (slot + 1) % LEVEL_STREAMS;
+	stream = &level_streams[slot];
+	if ((unsigned int)stream->source != key || !stream->base || vertex_index < 0 || vertex_index >= stream->count)
+		return NULL;
+	return stream;
+}
+
+static void drawboxcmp_count(int accessor, int had_copy, int apart)
+{
+	static const char *const names[2] = {"texcoords", "lighting"};
+	int k;
+
+	drawboxcmp_calls[accessor]++;
+	if (!had_copy)
+		drawboxcmp_nocopy[accessor]++;
+	else if (apart)
+		drawboxcmp_mismatches[accessor]++;
+	if (ge_hot.stream_frame - drawboxcmp_window < 300)
+		return;
+	for (k = 0; k < 2; k++)
+		platform_log("drawboxcmp: %s frames %u-%u: %lu calls, %lu mismatches where the copy is, %lu no copy", names[k],
+			drawboxcmp_window, ge_hot.stream_frame, drawboxcmp_calls[k], drawboxcmp_mismatches[k], drawboxcmp_nocopy[k]);
+	memset(drawboxcmp_calls, 0, sizeof(drawboxcmp_calls));
+	memset(drawboxcmp_mismatches, 0, sizeof(drawboxcmp_mismatches));
+	memset(drawboxcmp_nocopy, 0, sizeof(drawboxcmp_nocopy));
+	drawboxcmp_window = ge_hot.stream_frame;
+}
+
+/* d1-lookup: "drawboxcmp" at each level_stream_find that has the old copy:
+LEVEL's lookup by the reader's pointer (drawbox_level_find), and once a window
+a stream (lookup_seen, by its slot) the decode of each of the copy's own
+vertices (original_count: the stencil bake's added ones aren't LEVEL's)
+against the copy, its positions put back in the world (+ stream->origin;
+LEVEL's held origin is 0 until d1-origin). The uv error is also counted in
+lattice steps (uv_scale / 32768, uv_scale ~ the stream's largest |u| or |v|):
+the check's uv_scale / 2 is 16384 steps. One line a 300-frame window */
+static unsigned int lookup_seen[LEVEL_STREAMS], lookup_window = 0;
+static unsigned long lookup_finds, lookup_missing, lookup_vertices, lookup_undecoded;
+static float lookup_position_worst, lookup_uv_worst, lookup_uv_steps_worst;
+
+static void drawboxcmp_find(const void *vertices, const struct level_stream *stream)
+{
+	const struct drawbox_material *material;
+	unsigned int slot;
+
+	if (drawboxcmp_on < 0)
+		drawboxcmp_on = psp_keep("drawboxcmp") != 0;
+	if (!drawboxcmp_on || !stream)
+		return;
+	lookup_finds++;
+	material = drawbox_level_find(vertices);
+	if (!material)
+		lookup_missing++;
+	slot = (unsigned int)(stream - level_streams);
+	if (material && lookup_seen[slot] != lookup_window + 1)
+	{
+		float umax = 1e-6f, vmax = 1e-6f, out[5];
+		int i, axis;
+
+		lookup_seen[slot] = lookup_window + 1;
+		for (i = 0; i < stream->original_count; i++)
+		{
+			if (fabsf(stream->base[i].u) > umax) umax = fabsf(stream->base[i].u);
+			if (fabsf(stream->base[i].v) > vmax) vmax = fabsf(stream->base[i].v);
+		}
+		for (i = 0; i < stream->original_count; i++)
+		{
+			const float *p = &stream->base[i].x;
+			float du, dv;
+
+			lookup_vertices++;
+			if (!drawbox_level_decode(material, i, out))
+			{
+				lookup_undecoded++;
+				continue;
+			}
+			for (axis = 0; axis < 3; axis++)
+			{
+				float d = fabsf(out[2 + axis] - (p[axis] + stream->origin[axis]));
+
+				if (d > lookup_position_worst)
+					lookup_position_worst = d;
+			}
+			du = fabsf(out[0] - stream->base[i].u);
+			dv = fabsf(out[1] - stream->base[i].v);
+			if (du > lookup_uv_worst) lookup_uv_worst = du;
+			if (dv > lookup_uv_worst) lookup_uv_worst = dv;
+			if (du * 32768.0f / umax > lookup_uv_steps_worst) lookup_uv_steps_worst = du * 32768.0f / umax;
+			if (dv * 32768.0f / vmax > lookup_uv_steps_worst) lookup_uv_steps_worst = dv * 32768.0f / vmax;
+		}
+	}
+	if (ge_hot.stream_frame - lookup_window < 300)
+		return;
+	platform_log("drawboxcmp: lookup frames %u-%u: %lu finds, %lu not found; %lu vertices decoded against the copy, "
+		"%lu not pooled; worst position error %.6f, worst uv error %.6f (%.3f steps of uv_scale/32768)",
+		lookup_window, ge_hot.stream_frame, lookup_finds, lookup_missing, lookup_vertices, lookup_undecoded,
+		lookup_position_worst, lookup_uv_worst, lookup_uv_steps_worst);
+	lookup_finds = lookup_missing = lookup_vertices = lookup_undecoded = 0;
+	lookup_position_worst = lookup_uv_worst = lookup_uv_steps_worst = 0.0f;
+	lookup_window = ge_hot.stream_frame;
+}
+
+int psp_ge_level_vertex_texcoords(unsigned int key, int vertex_index, float *uv, float *lightmap_uv)
+{
+	int answer = drawbox_level_get_texcoords(key, vertex_index, uv, lightmap_uv);
+
+	if (drawboxcmp_on < 0)
+		drawboxcmp_on = psp_keep("drawboxcmp") != 0;
+	if (drawboxcmp_on)
+	{
+		const struct level_stream *stream = drawboxcmp_copy(key, vertex_index);
+		int apart = 0;
+
+		if (stream)
+		{
+			float copy[4];
+
+			copy[0] = stream->base[vertex_index].u;
+			copy[1] = stream->base[vertex_index].v;
+			copy[2] = stream->lightmap ? stream->lightmap[vertex_index].u : 0.0f;
+			copy[3] = stream->lightmap ? stream->lightmap[vertex_index].v : 0.0f;
+			apart = !answer || memcmp(&copy[0], uv, 8) != 0 || memcmp(&copy[2], lightmap_uv, 8) != 0;
+		}
+		drawboxcmp_count(0, stream != NULL, apart);
+	}
+	return answer;
+}
+
+int psp_ge_level_vertex_lighting(unsigned int key, int vertex_index, unsigned int *normal, unsigned int *radiosity)
+{
+	int answer = drawbox_level_get_vertex_lighting(key, vertex_index, normal, radiosity);
+
+	if (drawboxcmp_on < 0)
+		drawboxcmp_on = psp_keep("drawboxcmp") != 0;
+	if (drawboxcmp_on)
+	{
+		const struct level_stream *stream = drawboxcmp_copy(key, vertex_index);
+		int apart = 0;
+
+		if (stream && !stream->normals)
+			stream = NULL;
+		if (stream)
+			apart = !answer || stream->normals[vertex_index] != *normal ||
+				(stream->radiosity ? stream->radiosity[vertex_index] : 0u) != *radiosity;
+		drawboxcmp_count(1, stream != NULL, apart);
+	}
+	return answer;
+}
+#endif
 
 /* build 68: with a geometry pack open, the copies over their budget: the
 least recently drawn go, never one drawn this frame. Open addressing can't
