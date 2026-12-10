@@ -22,10 +22,13 @@ void psp_ge_compact_encode(float *base_uvxyz, float *lightmap_uvxyz, int count, 
 	const float compact_origin[3], const float uv_scale[2], float step, short *out, short *out_lightmap);
 
 /* LEVEL, one block a BSP (drawbox_level.c): baked as the BSP is made current
- * (psp_fixups.py, FIXES_DRAWBOX), freed by the next bake or drawbox_level_free */
+ * (psp_fixups.py, FIXES_DRAWBOX), freed by drawbox_level_free (map unload).
+ * d1-bspbake: drawbox_level_release, at a switch or reload inside a map,
+ * drops the BSP's contents and holds the block for the next bake */
 struct structure_bsp;
 void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index);
 void drawbox_level_free(void);
+void drawbox_level_release(void);
 /* the material matrix table rewritten from a new held origin (spec section 4) */
 void drawbox_level_matrices(float const origin[3]);
 

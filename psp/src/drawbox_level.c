@@ -31,6 +31,7 @@
 struct structure_bsp;
 void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index) { (void)bsp; (void)bsp_index; }
 void drawbox_level_free(void) {}
+void drawbox_level_release(void) {}
 void drawbox_level_glow_time(float seconds) { (void)seconds; }
 void drawbox_level_pass(short const *clusters, long cluster_count) { (void)clusters; (void)cluster_count; }
 void drawbox_level_pass_prepare(short const *clusters, long cluster_count) { (void)clusters; (void)cluster_count; }
@@ -424,7 +425,10 @@ static struct
 	short *boxes;
 	unsigned short *order; /* in the block, d1-lookup: the materials with pack vertices by vertex_address */
 	long order_count;
-} level = {NULL, NULL, 0, NULL, 0, -1, NULL, 0, NULL, 0, NULL, 0, NULL, {0.0f, 0.0f, 0.0f},
+	/* d1-bspbake: the bytes the held block fits (malloc'd bytes + 15, less
+	 * the 16-byte round-up's worst case); kept across drawbox_level_release */
+	unsigned int capacity;
+} level ={NULL, NULL, 0, NULL, 0, -1, NULL, 0, NULL, 0, NULL, 0, NULL, {0.0f, 0.0f, 0.0f},
 	NULL, NULL, 0, 0, NULL, NULL, 0, 0, NULL, 0, 0, NULL, NULL, 0};
 #define DRAWBOX_BOX_SHORTS 6
 #define DRAWBOX_COMPACT_STEP (1.0f / 256.0f) /* psp_ge.c's COMPACT_STEP */
@@ -851,6 +855,28 @@ void drawbox_level_free(void)
 	level.bsp_index = -1;
 	if (psp_keep("bakesteps"))
 		platform_log("bakesteps: freed");
+}
+
+/* d1-bspbake (lead 21:5x): a BSP let go of inside a map (the switch, the
+ * reload) drops its contents but holds the block, so the next bsp's bake
+ * reuses it rather than asking the heap for one run that long again (d20's
+ * return to bsp 0 asked 1574304 B, largest block 1267 KB: dbd1_d20_heap).
+ * The runs go; everything but allocated, block and capacity is cleared.
+ * drawbox_level_free stays the full free, at scenario_unload */
+void drawbox_level_release(void)
+{
+	void *allocated = level.allocated;
+	char *block = level.block;
+	unsigned int capacity = level.capacity;
+
+	if (psp_keep("bakesteps"))
+		platform_log("bakesteps: release, allocated %08x, capacity %u", (unsigned int)allocated, capacity);
+	DRAWBOX_FREE(level.runs);
+	memset(&level, 0, sizeof(level));
+	level.allocated = allocated;
+	level.block = block;
+	level.capacity = capacity;
+	level.bsp_index = -1;
 }
 
 /* d1-pass step 1, the level pass (spec section 1, the frame's step 2): for

@@ -58940,13 +58940,27 @@ if os.environ.get("PSP_DRAWBOX", "") == "1" and os.environ.get("PSP_DRAWBOX_HOOK
 	}
 #endif
 """
-    def _drawbox_free_at(indent):
+    # d1-bspbake (lead 21:5x): the switch and the reload, inside a map, call
+    # drawbox_level_release instead (the BSP's contents go, the block is held
+    # for the next bake); scenario_unload keeps the full free, so a map's
+    # block goes with the map
+    _DRAWBOX_RELEASE = """
+#ifdef HALO_PSP
+	{
+		/* psp_fixups.py (FIXES_DRAWBOX, d1-bspbake): LEVEL's BSP let go of, its block held */
+		void drawbox_level_release(void);
+
+		drawbox_level_release();
+	}
+#endif
+"""
+    def _drawbox_free_at(indent, text=_DRAWBOX_FREE):
         return "\n".join(indent + line if line and not line.startswith("#") else line
-                         for line in _DRAWBOX_FREE.split("\n")).lstrip("\n")
+                         for line in text.split("\n")).lstrip("\n")
     FIXES["source/scenario/scenario.c"].extend([
 ("""			scenario_call_disconnect_from_structure_bsp_procs();
 """, """			scenario_call_disconnect_from_structure_bsp_procs();
-""" + _drawbox_free_at("\t\t")),
+""" + _drawbox_free_at("\t\t", _DRAWBOX_RELEASE)),
 ("""	structure_culling_dispose();
 	scenario_tags_unload();
 """, """	structure_culling_dispose();
@@ -58956,7 +58970,7 @@ if os.environ.get("PSP_DRAWBOX", "") == "1" and os.environ.get("PSP_DRAWBOX_HOOK
 		global_structure_bsp_index = NONE;
 		scenario_switch_structure_bsp(scenario_globals->structure_bsp_index);
 """, """		scenario_structure_bsp_unload(reference);
-""" + _drawbox_free_at("\t") + """		global_structure_bsp_index = NONE;
+""" + _drawbox_free_at("\t", _DRAWBOX_RELEASE) + """		global_structure_bsp_index = NONE;
 		scenario_switch_structure_bsp(scenario_globals->structure_bsp_index);
 """),
     ])
