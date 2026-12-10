@@ -21,6 +21,10 @@ void ground_end(void);
 /* 1: not in the class. have: the live lookup read normal and radiosity */
 int ground_ask(long k, int vertex_index, unsigned long frame, int have, unsigned int normal, unsigned int radiosity);
 void ground_free(void);
+/* s1f-fetch (1): bsp's pack spans, the index (6 B a leaf: key, up, class) and
+ * the entries; leaves over 255 refused (counted); sum over both. 0: no cells */
+int ground_pack_spans(int bsp_index, void const **index, unsigned int *index_bytes, void const **entries,
+	unsigned int *entry_bytes, unsigned long *refused, unsigned int *sum);
 void ground_notup_begin(void);
 void ground_bake_normal(long k, float nz, int lit);
 void ground_notup(long k, int have, float nz);

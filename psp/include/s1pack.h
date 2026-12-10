@@ -14,7 +14,10 @@ starting on 64 bytes. */
 /* bumped by any change to the span form: a pack of another version is rebuilt */
 /* 2 (s1f-src): s1pack's probe wrote made-up spans as bsp 0 under 1 */
 /* 3 (s1f-src): a list's GE_CALLs are offsets into the block, not its address */
-#define S1PACK_VERSION 3
+/* 4 (s1f-fetch; the task's "3", which s1f-src took first): under "s1fetch" a
+bsp's section holds two more spans after its clusters, the ground index and
+entries (cluster_count + 2) */
+#define S1PACK_VERSION 4
 #define S1PACK_BSPS 32
 #define S1PACK_ALIGN 64
 
@@ -25,6 +28,9 @@ int s1pack_open(const char *pgeo_path, unsigned int map_crc);
 void s1pack_path(const char *pgeo_path, char *path, unsigned int size);
 /* bsp's slot is valid: written whole under this version and map crc */
 int s1pack_has(unsigned int bsp);
+/* s1f-fetch: the spans bsp's valid slot holds (its clusters, + 2 with the
+ground's), 0 when it has none */
+unsigned int s1pack_spans(unsigned int bsp);
 /* write a bsp's spans at the pack's end, synchronously; its slot is written
 after them, so a bsp cut off mid-write stays invalid */
 int s1pack_write_bsp(unsigned int bsp, unsigned int cluster_count, void const *const *spans,

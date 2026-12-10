@@ -185,6 +185,11 @@ int s1pack_has(unsigned int bsp)
 		slot->clusters;
 }
 
+unsigned int s1pack_spans(unsigned int bsp)
+{
+	return s1pack_has(bsp) ? s1pack_head.slot[bsp].clusters : 0;
+}
+
 int s1pack_begin(unsigned int bsp, unsigned int cluster_count, unsigned int const *bytes)
 {
 	unsigned int c, at, table_bytes = cluster_count * 2 * sizeof(unsigned int);

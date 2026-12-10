@@ -106,6 +106,9 @@ static struct
 	unsigned long bake[4], ask_bucket[5], caller_other;
 	unsigned int caller_at[GROUND_CALLERS];
 	unsigned long caller_count[GROUND_CALLERS];
+	/* s1f-fetch (1): the pack's index span, and the entries span when a leaf
+	 * was refused (else the span is entries itself) */
+	unsigned char *pack_index, *pack_entries;
 } ground;
 
 /* s1-notup: psp_ge_level_vertex_lighting's return address, stored before it
@@ -161,6 +164,8 @@ void ground_free(void)
 	GROUND_FREE(ground.leaf_class);
 	GROUND_FREE(ground.notup_material);
 	GROUND_FREE(ground.notup_lit);
+	GROUND_FREE(ground.pack_index);
+	GROUND_FREE(ground.pack_entries);
 	memset(&ground, 0, sizeof(ground));
 	ground_on = 0;
 	ground_notup_on = 0;
@@ -585,6 +590,77 @@ void ground_end(void)
 		"deep %d largest-leaf %d (up %d class %d) over15 %ld words failed %ld written %ld", ground.bsp, ground.up_count, class_count, ground.leaves, (ground.entry_bytes + index_bytes + 1023) / 1024,
 		(index_bytes + 1023) / 1024, ground.depth, ground.deep, ground.most, ground.most_up, ground.most_class,
 		ground.over15, ground.failed, ground.written);
+}
+
+/* s1f-fetch (1): bsp's two pack spans from ground_end's cells. The index, a
+ * leaf {4 B Morton key, 1 B up count, 1 B class count} with true counts; the
+ * entries as ground_end laid them (a leaf's up 24 B, then its class 12 B), so
+ * a leaf's byte offset is the prefix of 24 x up + 12 x class. A leaf with
+ * more than 255 of either kind is refused: indexed with counts 0 and its
+ * entries left out (a copy without them, taken only then), and counted. sum:
+ * FNV-1a over the index then the entries. 0: bsp has no cells */
+int ground_pack_spans(int bsp_index, void const **index, unsigned int *index_bytes, void const **entries,
+	unsigned int *entry_bytes, unsigned long *refused, unsigned int *sum)
+{
+	long l, gone = 0;
+	unsigned int kept = 0, at, h = 2166136261u, b;
+	unsigned char *x;
+
+	*refused = 0;
+	if (!ground.entries || ground.bsp != bsp_index || ground.leaves <= 0)
+		return 0;
+	GROUND_FREE(ground.pack_index);
+	GROUND_FREE(ground.pack_entries);
+	ground.pack_index = NULL;
+	ground.pack_entries = NULL;
+	ground.pack_index = (unsigned char *)ground_take((unsigned int)ground.leaves * 6);
+	if (!ground.pack_index)
+		return 0;
+	for (l = 0; l < ground.leaves; l++)
+	{
+		unsigned int up = ground.leaf_up[l], class_n = ground.leaf_class[l];
+
+		x = ground.pack_index + 6 * l;
+		memcpy(x, &ground.leaf_key[l], 4);
+		if (up > 255 || class_n > 255)
+		{
+			gone++;
+			up = class_n = 0;
+		}
+		x[4] = (unsigned char)up;
+		x[5] = (unsigned char)class_n;
+		kept += up * GROUND_UP_BYTES + class_n * GROUND_CLASS_BYTES;
+	}
+	if (gone)
+	{
+		/* the kept leaves' entries in order, from each leaf's first byte */
+		ground.pack_entries = (unsigned char *)ground_take(kept);
+		if (!ground.pack_entries)
+		{
+			GROUND_FREE(ground.pack_index);
+			ground.pack_index = NULL;
+			return 0;
+		}
+		for (l = 0, at = 0; l < ground.leaves; l++)
+		{
+			unsigned int bytes = ground.pack_index[6 * l + 4] * GROUND_UP_BYTES +
+				ground.pack_index[6 * l + 5] * GROUND_CLASS_BYTES;
+
+			memcpy(ground.pack_entries + at, ground.entries + ground.leaf_first[l], bytes);
+			at += bytes;
+		}
+	}
+	*index = ground.pack_index;
+	*index_bytes = (unsigned int)ground.leaves * 6;
+	*entries = gone ? ground.pack_entries : ground.entries;
+	*entry_bytes = kept;
+	*refused = (unsigned long)gone;
+	for (x = ground.pack_index, b = 0; b < *index_bytes; b++)
+		h = (h ^ x[b]) * 16777619u;
+	for (x = (unsigned char *)*entries, b = 0; b < kept; b++)
+		h = (h ^ x[b]) * 16777619u;
+	*sum = h;
+	return 1;
 }
 
 /* the light lookup asks pool k's vertex: found in the leaf the walk ends

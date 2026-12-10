@@ -3541,6 +3541,10 @@ static int s1form_bake(short bsp_index, unsigned int bake_start)
 	unsigned int c, count = (unsigned int)level.cluster_count, offset, bytes, written = 0, span_ms = 0;
 	unsigned int bsp = (unsigned int)bsp_index;
 	int hit;
+	/* s1f-fetch (1), keep word "s1fetch" (with s1pack, s1ground): the ground's
+	 * index and entries spans after the clusters; a slot of the other count
+	 * is rebaked */
+	unsigned int extra = psp_keep("s1fetch") && psp_keep("s1pack") && psp_keep("s1ground") ? 2 : 0;
 
 	if (!psp_s1form_on() || !psp_keep("s1draw") || !psp_keep("s1step") || level.cluster_count <= 0 ||
 		bsp >= S1PACK_BSPS)
@@ -3552,7 +3556,7 @@ static int s1form_bake(short bsp_index, unsigned int bake_start)
 		platform_log("s1form: bsp %d: the pack wouldn't open, baked to RAM", (int)bsp_index);
 		return 0;
 	}
-	hit = s1pack_has(bsp);
+	hit = s1pack_spans(bsp) == count + extra;
 	if (hit)
 	{
 		/* the tables s1span_print would make, empty: nothing placed till the step */
@@ -3582,10 +3586,26 @@ static int s1form_bake(short bsp_index, unsigned int bake_start)
 		span_ms = (sceKernelGetSystemTimeLow() - at) / 1000;
 		if (!level.spans)
 			return 1;
-		spans = (void const **)malloc(count * sizeof(void *));
-		sizes = (unsigned int *)malloc(count * sizeof(unsigned int));
+		spans = (void const **)malloc((count + extra) * sizeof(void *));
+		sizes = (unsigned int *)malloc((count + extra) * sizeof(unsigned int));
 		if (spans && sizes)
 		{
+			if (extra)
+			{
+				/* ground_end ran in the pool loop, before this */
+				unsigned long refused = 0;
+				unsigned int sum = 0;
+
+				spans[count] = spans[count + 1] = NULL;
+				sizes[count] = sizes[count + 1] = 0;
+				if (ground_pack_spans((int)bsp_index, &spans[count], &sizes[count], &spans[count + 1],
+					&sizes[count + 1], &refused, &sum))
+					platform_log("s1fetch: bsp %d written index KB %u entries KB %u leaves %u refused %lu sum %08x",
+						(int)bsp_index, (sizes[count] + 1023) / 1024, (sizes[count + 1] + 1023) / 1024,
+						sizes[count] / 6, refused, sum);
+				else
+					platform_log("s1fetch: bsp %d no cells", (int)bsp_index);
+			}
 			for (c = 0; c < count; c++)
 			{
 				struct s1span_header header;
@@ -3600,11 +3620,11 @@ static int s1form_bake(short bsp_index, unsigned int bake_start)
 					written += header.bytes;
 				}
 			}
-			s1pack_write_bsp(bsp, count, spans, sizes);
+			s1pack_write_bsp(bsp, count + extra, spans, sizes);
 		}
 		DRAWBOX_FREE(spans);
 		DRAWBOX_FREE(sizes);
-		if (!s1pack_has(bsp))
+		if (s1pack_spans(bsp) != count + extra)
 		{
 			/* kept in RAM, the step copies as before */
 			platform_log("s1form: bsp %d: not written to the pack, its spans kept in RAM", (int)bsp_index);
