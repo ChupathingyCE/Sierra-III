@@ -12741,7 +12741,17 @@ stNN (H21): the GE state at the pass's first word, ids NN to NN+1f: how many
   out. It is read off the lists (last frame's walked whole at its end, then
   this frame's up to the pass), not asked of the GE, which has not got there
   yet when the word is written;
-bad: reads outside RAM and VRAM. Uncached throughout */
+bad: reads outside RAM and VRAM. Uncached throughout.
+Round 11 (st80 alone differs): a line for each id 0x80-0x9f set at the pass's
+first word, "gest80: shot S id II arg A ...": its last argument, how many
+frames back the word that set it was written (age 0: this frame's list), the
+CALL depth, that list's start (the frame's, or the CALL's target), the word's
+byte offset from it, and the words around it, the setting one in brackets */
+struct gecontent_set
+{
+	unsigned int frame, depth, list, offset, word[5];
+};
+
 struct gecontent
 {
 	unsigned int state[256]; /* 0x80000000 | the id's last argument */
@@ -12749,6 +12759,9 @@ struct gecontent
 	unsigned int passes, words, unended, bad;
 	unsigned int n[6], h[6]; /* vtx idx addr none tex clut */
 	unsigned int st_n[8], st_h[8];
+	/* ids 0x80-0x9f: who set each last, and both as the pass found them */
+	unsigned int frames, pass_frame, pass_value[32];
+	struct gecontent_set set[32], pass_set[32];
 };
 
 const unsigned int *drawbox_level_live_mallocs(void);
@@ -12890,6 +12903,25 @@ static void __attribute__((noinline, cold)) gecontent_prim(struct gecontent *g, 
 		g->vaddr += count * size * morphs;
 }
 
+/* the word at "at" set an id 0x80-0x9f, in the list that starts at "list" */
+static void __attribute__((noinline, cold)) gecontent_who(struct gecontent *g, unsigned int id, unsigned int at,
+	unsigned int list, int depth, unsigned int view)
+{
+	struct gecontent_set *set = &g->set[id - 0x80];
+	int k;
+
+	set->frame = g->frames;
+	set->depth = (unsigned int)depth;
+	set->list = list;
+	set->offset = at - list;
+	for (k = 0; k < 5; k++)
+	{
+		unsigned int near = at + (unsigned int)((k - 2) * 4);
+
+		set->word[k] = gecontent_in_ram(near, 4) ? *(volatile const unsigned int *)(near | view) : 0;
+	}
+}
+
 /* walked as gesum_walk walks, but past a SIGNAL's END; content: read what the
 words point at. 1 if it got to stop */
 static int __attribute__((noinline, cold)) gecontent_walk(struct gecontent *g, unsigned int from, unsigned int stop,
@@ -12897,19 +12929,20 @@ static int __attribute__((noinline, cold)) gecontent_walk(struct gecontent *g, u
 {
 	unsigned int at = from & 0x0FFFFFFFu, walked = 0, last = 0;
 	unsigned int list_low = (unsigned int)display_list & 0x0FFFFFFFu, list_high = list_low + (unsigned int)display_list_size;
-	unsigned int back[8];
+	unsigned int back[8], target[8];
 	int depth = 0;
 
 	stop &= 0x0FFFFFFFu;
 	while (walked < 400000u)
 	{
-		unsigned int word, cmd, arg, full;
+		unsigned int word, cmd, arg, full, word_view;
 
 		if (depth == 0 && at == stop)
 			return 1;
 		if (!gecontent_in_ram(at, 4))
 			break;
-		word = *(volatile const unsigned int *)(at | (depth == 0 || (at >= list_low && at < list_high) ? view : 0x40000000u));
+		word_view = depth == 0 || (at >= list_low && at < list_high) ? view : 0x40000000u;
+		word = *(volatile const unsigned int *)(at | word_view);
 		walked++;
 		if (content)
 			g->words++;
@@ -12918,6 +12951,8 @@ static int __attribute__((noinline, cold)) gecontent_walk(struct gecontent *g, u
 		arg = word & 0xFFFFFFu;
 		full = ((g->state[0x10] & 0x0F0000u) << 8) | arg;
 		g->state[cmd] = 0x80000000u | arg;
+		if (cmd - 0x80u < 32u)
+			gecontent_who(g, cmd, at - 4, depth ? target[depth - 1] : GECONTENT_HEAD[3], depth, word_view);
 		if (cmd == 0x01)
 		{
 			g->vaddr = full;
@@ -12951,6 +12986,7 @@ static int __attribute__((noinline, cold)) gecontent_walk(struct gecontent *g, u
 		{
 			if (depth == 8)
 				break;
+			target[depth] = full & 0x0FFFFFFCu;
 			back[depth++] = at;
 			at = full & ~3u;
 		}
@@ -12974,6 +13010,15 @@ static void __attribute__((noinline, cold)) gecontent_pass(unsigned int from, un
 	unsigned int view = to & 0x40000000u, k;
 
 	g->unended += !gecontent_walk(g, GECONTENT_HEAD[3], from, view, 0);
+	if (!g->passes) /* the frame's first level pass, as the line's */
+	{
+		g->pass_frame = g->frames;
+		for (k = 0; k < 32; k++)
+		{
+			g->pass_value[k] = g->state[0x80 + k];
+			g->pass_set[k] = g->set[k];
+		}
+	}
 	for (k = 0; k < 256; k++)
 	{
 		/* addresses, jumps and ends: placement's, not state */
@@ -13046,8 +13091,19 @@ static void __attribute__((noinline, cold)) gecontent_frame_end(int shot, unsign
 			used += snprintf(line + used, sizeof(line) - used, " st%02x:%u:%08x", k * 32, g->st_n[k], g->st_h[k]);
 		platform_log("gecontent: shot %d part 0 passes %u words %u unended %u%s", shots, g->passes, g->words,
 			g->unended, line);
+		for (k = 0; g->passes && k < 32; k++)
+		{
+			const struct gecontent_set *set = &g->pass_set[k];
+
+			if (g->pass_value[k])
+				platform_log("gest80: shot %d id %02x arg %06x age %u depth %u list %08x off %x words %08x %08x "
+					"[%08x] %08x %08x", shots, 0x80 + k, g->pass_value[k] & 0xFFFFFFu, g->pass_frame - set->frame,
+					set->depth, set->list, set->offset, set->word[0], set->word[1], set->word[2], set->word[3],
+					set->word[4]);
+		}
 		shots++;
 	}
+	g->frames++;
 	g->passes = g->words = g->unended = g->bad = 0;
 	for (k = 0; k < 6; k++)
 		g->n[k] = g->h[k] = 0;
