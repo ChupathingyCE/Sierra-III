@@ -916,6 +916,32 @@ static unsigned long prepares;
 static unsigned int heldset_kb[DRAWBOX_HELDSET_CLUSTERS];
 static int heldset_on;
 static struct { unsigned long clusters, kb; } heldset_most;
+/* d1-stepunion, under "heldset" too: a cluster's piece bytes with a chunk's
+ * indices at a byte each when it names 256 vertices or fewer (F2), and its
+ * records (its own, its chunks', their lists). The camera's cluster as of the
+ * last change, and the frame it changed */
+static unsigned int heldset_f2[DRAWBOX_HELDSET_CLUSTERS];
+static unsigned int heldset_records[DRAWBOX_HELDSET_CLUSTERS];
+static long stepunion_camera;
+static unsigned long stepunion_since;
+extern long psp_stepunion_cluster(void); /* render.c: render.cluster_index */
+
+/* the F2 piece bytes of every cluster either a or n sees (n == a: a's PVS),
+ * their records' bytes in *records */
+static unsigned int stepunion_bytes(long a, long n, unsigned int *records)
+{
+	unsigned int bytes = 0;
+	long b;
+
+	*records = 0;
+	for (b = 0; b < level.cluster_count; b++)
+		if (scenario_test_pvs((short)a, (short)b) || scenario_test_pvs((short)n, (short)b))
+		{
+			bytes += heldset_f2[b];
+			*records += heldset_records[b];
+		}
+	return bytes;
+}
 
 /* a bind slot (its offset into the block) brought up to date, once a frame:
  * its texture asked for (psp_tex_slot_words: brought in, counted used this
@@ -1498,6 +1524,25 @@ void drawbox_level_pass_prepare(short const *clusters, long cluster_count)
 			platform_log("heldset: bsp %d frame %lu: clusters %lu, %lu KB (most clusters %lu)", (int)level.bsp_index,
 				pass_counts.frames, held_clusters, heldset_most.kb, heldset_most.clusters);
 		}
+		/* d1-stepunion (E): the camera's step from cluster A to B, and what a
+		 * block holding both PVSs would hold */
+		{
+			long camera = psp_stepunion_cluster();
+
+			if (camera >= 0 && camera < level.cluster_count && camera != stepunion_camera)
+			{
+				if (stepunion_camera >= 0)
+				{
+					unsigned int records;
+					unsigned int bytes = stepunion_bytes(stepunion_camera, camera, &records);
+
+					platform_log("stepunion: bsp %d frame %lu: %ld->%ld after %lu frames, union %u KB F2", (int)level.bsp_index,
+						pass_counts.frames, stepunion_camera, camera, pass_counts.frames - stepunion_since, bytes / 1024);
+				}
+				stepunion_camera = camera;
+				stepunion_since = pass_counts.frames;
+			}
+		}
 	}
 }
 
@@ -1918,7 +1963,15 @@ struct drawbox_vis_cluster
 	struct tag_block subclusters;
 	char lens_flares[4];
 	struct tag_block surface_indices;
-	char tail[0x68 - 0x50];
+	char mirrors[0x5C - 0x50];
+	struct tag_block portal_indices; /* shorts, into the bsp's cluster_portals */
+};
+
+/* structures.c's struct structure_cluster_portal, its two clusters */
+struct drawbox_vis_portal
+{
+	short cluster_indices[2];
+	char tail[0x40 - 4];
 };
 
 struct drawbox_vis_subcluster
@@ -1928,6 +1981,7 @@ struct drawbox_vis_subcluster
 };
 
 typedef char drawbox_vis_cluster_size[sizeof(struct drawbox_vis_cluster) == 0x68 ? 1 : -1];
+typedef char drawbox_vis_portal_size[sizeof(struct drawbox_vis_portal) == 0x40 ? 1 : -1];
 typedef char drawbox_vis_subcluster_size[sizeof(struct drawbox_vis_subcluster) == 0x24 ? 1 : -1];
 
 /* a cluster's surfaces as bits (a bit a surface): from its subclusters'
@@ -2243,6 +2297,9 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 	/* d1-bspsize: the whole bsp's bake time, entry to the block line, and the
 	 * pools the block lays out for materials the pass doesn't draw (F4) */
 	unsigned int bake_start = sceKernelGetSystemTimeLow(), undrawn_bytes = 0;
+	/* d1-stepunion (D): the clock after the sort, the count, the block, the
+	 * pools, the chunks and the lists */
+	unsigned int part_at[6] = { 0 };
 	long undrawn_materials = 0;
 
 	/* "bakesteps" (d1bake-boot's crash at the first bake, never reached its log
@@ -2370,12 +2427,14 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 	for (k = 0; k < materials; k++)
 		if (!material_of[k])
 			sorted = 0;
+	part_at[0] = sceKernelGetSystemTimeLow();
 	if (steps)
 		platform_log("bakesteps: %ld materials, %ld slots, sorted %ld", materials, slots, sorted);
 	if (sorted)
 		walk_chunks(bsp, material_of, materials, bits, 0, walk_leaves, &walk);
 	else
 		memset(&walk, 0, sizeof(walk));
+	part_at[1] = sceKernelGetSystemTimeLow();
 	if (steps)
 	{
 		platform_log("bakesteps: counted %ld chunks, %u indices", walk.chunks, walk.indices);
@@ -2457,6 +2516,7 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 	 * streaming cache, read at most SYNC_FRAME_BUDGET a frame and gave NULL on
 	 * a miss (b30 pooled 16 of 117 at d1bake-emu) */
 	pack_bytes = most > 0 ? (char *)malloc((unsigned int)most * (stride + 8u)) : NULL;
+	part_at[2] = sceKernelGetSystemTimeLow();
 	if (steps)
 		platform_log("bakesteps: block %u bytes at %08x, scratch %ld vertices at %08x, pack bytes %08x", bytes,
 			(unsigned int)level.block, most_all, (unsigned int)scratch, (unsigned int)pack_bytes);
@@ -2707,6 +2767,7 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 		level.order[j] = (unsigned short)k;
 		level.order_count++;
 	}
+	part_at[3] = sceKernelGetSystemTimeLow();
 	if (steps)
 		platform_log("bakesteps: pools done at %u: %ld pooled, %ld wide, %ld unpacked", at, pooled, wide, unpacked);
 	/* the chunks after the pools: each copies its material's keys, colour and
@@ -2720,6 +2781,7 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 		platform_log("d1detail: uv density in");
 	if (!d1uvoff)
 		materials_uv_density(sorted);
+	part_at[4] = sceKernelGetSystemTimeLow();
 	if (steps)
 		platform_log("bakesteps: chunks filled, %u indices", walk.indices);
 	if (d1freelog)
@@ -2772,6 +2834,7 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 		level.list_words += words;
 		listed++;
 	}
+	part_at[5] = sceKernelGetSystemTimeLow();
 	if (steps)
 		platform_log("bakesteps: lists %u words of %u, %ld listed", level.list_words, level.list_room, listed);
 	/* d1-pass step 4b: which materials the level pass draws, and the lookup
@@ -2887,15 +2950,17 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 				for (c = 0; c < level.cluster_count; c++)
 				{
 					struct drawbox_cluster const *cluster = &level.clusters[c];
-					unsigned int bytes = 0, n;
+					unsigned int bytes = 0, f2 = 0, n;
+					unsigned int records = cluster->chunk_count * sizeof(struct drawbox_chunk) + sizeof(struct drawbox_cluster);
 
 					for (n = 0; n < cluster->chunk_count && cluster->first_chunk + n < (unsigned int)level.chunk_count; n++)
 					{
 						struct drawbox_chunk const *chunk = &level.chunks[cluster->first_chunk + n];
 						struct drawbox_material const *pool;
 						unsigned short const *index;
-						unsigned int j, count, distinct = 0;
+						unsigned int j, count, distinct = 0, vertex_bytes_here;
 
+						records += chunk->list_words * 4;
 						if (chunk->material >= level.material_count)
 							continue;
 						pool = &level.materials[chunk->material];
@@ -2910,10 +2975,14 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 								seen[index[j] / 8] |= 1 << (index[j] % 8);
 								distinct++;
 							}
-						bytes += chunk->index_count * 2 + distinct *
+						vertex_bytes_here = distinct *
 							(DRAWBOX_COMPACT_BYTES * (pool->lightmap_at != DRAWBOX_NONE ? 2 : 1) + DRAWBOX_NORMAL_BYTES);
+						bytes += chunk->index_count * 2 + vertex_bytes_here;
+						f2 += chunk->index_count * (distinct <= 256 ? 1 : 2) + vertex_bytes_here;
 					}
 					heldset_kb[c] = bytes;
+					heldset_f2[c] = f2;
+					heldset_records[c] = records;
 					sum += bytes;
 					if (bytes > largest)
 						largest = bytes;
@@ -2950,6 +3019,52 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 					platform_log("heldset: bsp %d: pvs most %u KB at cluster %ld (%u clusters), self in pvs %c", (int)bsp_index,
 						pvs_most / 1024, at, pvs_clusters,
 						level.cluster_count > 0 && scenario_test_pvs((short)at, (short)at) ? 'Y' : 'N');
+				}
+				/* d1-stepunion (C): across every portal, A to its neighbour N,
+				 * the most the two PVSs hold together (F2 bytes) */
+				{
+					struct drawbox_vis_cluster const *vis = (struct drawbox_vis_cluster const *)bsp->clusters.address;
+					struct drawbox_vis_portal const *portals = (struct drawbox_vis_portal const *)bsp->cluster_portals.address;
+					unsigned int worst = 0, worst_records = 0, worst_pvs = 0, records_most = 0, records_sum = 0, records;
+					long a, p, from = -1, to = -1;
+
+					for (a = 0; a < level.cluster_count; a++)
+					{
+						records_sum += heldset_records[a];
+						if (heldset_records[a] > records_most)
+							records_most = heldset_records[a];
+						if (!vis || !portals || a >= bsp->clusters.count || !vis[a].portal_indices.address)
+							continue;
+						for (p = 0; p < vis[a].portal_indices.count; p++)
+						{
+							short portal_index = ((short const *)vis[a].portal_indices.address)[p];
+							struct drawbox_vis_portal const *portal;
+							long n;
+							unsigned int bytes;
+
+							if (portal_index < 0 || portal_index >= bsp->cluster_portals.count)
+								continue;
+							portal = &portals[portal_index];
+							n = portal->cluster_indices[0] == a ? portal->cluster_indices[1] : portal->cluster_indices[0];
+							if (n < 0 || n >= level.cluster_count)
+								continue;
+							bytes = stepunion_bytes(a, n, &records);
+							if (bytes > worst)
+							{
+								worst = bytes;
+								worst_records = records;
+								from = a;
+								to = n;
+							}
+						}
+					}
+					if (from >= 0)
+						worst_pvs = stepunion_bytes(from, from, &records);
+					platform_log("stepunion: bsp %d: worst union %u KB F2 (pieces), records %u KB, at %ld->%ld, delta %u KB over "
+						"pvs(%ld) %u KB; records most a cluster %u KB, sum %u KB", (int)bsp_index, worst / 1024,
+						worst_records / 1024, from, to, (worst - worst_pvs) / 1024, from, worst_pvs / 1024, records_most / 1024,
+						records_sum / 1024);
+					stepunion_camera = -1;
 				}
 			}
 		}
@@ -3011,8 +3126,16 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 			record_bytes / 1024, level.bytes / 1024, level.list_words, list_parts.r1, list_parts.r2_switch,
 			list_parts.r2_pass, list_parts.r3_calls, (unsigned long)level.slot_count * DRAWBOX_SLOT_WORDS,
 			(unsigned int)DRAWBOX_FOG_SLOT_WORDS, sorted, psp_heap_room_kb(), sceKernelMaxFreeMemSize() / 1024);
-		platform_log("drawbox level: bsp %d: undrawn pools %ld materials %u KB; bake %u us", (int)bsp_index,
-			undrawn_materials, undrawn_bytes / 1024, sceKernelGetSystemTimeLow() - bake_start);
+		{
+			unsigned int bake_end = sceKernelGetSystemTimeLow();
+
+			platform_log("drawbox level: bsp %d: undrawn pools %ld materials %u KB; bake %u us", (int)bsp_index,
+				undrawn_materials, undrawn_bytes / 1024, bake_end - bake_start);
+			if (psp_keep("heldset"))
+				platform_log("bakeparts: bsp %d: %u/%u/%u/%u/%u/%u/%u us (sort/count/block/pools/chunks/lists/rest)",
+					(int)bsp_index, part_at[0] - bake_start, part_at[1] - part_at[0], part_at[2] - part_at[1],
+					part_at[3] - part_at[2], part_at[4] - part_at[3], part_at[5] - part_at[4], bake_end - part_at[5]);
+		}
 	}
 }
 
