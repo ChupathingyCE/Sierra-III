@@ -86,13 +86,63 @@ int drawbox_level_compact_origin(struct drawbox_material const *material, float 
 static unsigned long drawbox_filled_mallocs, drawbox_filled_bytes; /* printed at each shot */
 static int drawbox_filled_with = -1;
 
+/* "gecontent" (s1f-src round 10, H19): this unit's live mallocs, for psp_ge.c
+ * to place the level pass's addresses in, uncached: [0] slots used, [1]
+ * mallocs made, [2] not kept (no slot), then from [4] (start, bytes, the
+ * malloc's number) a slot; 0 bytes is a free one */
+#define DRAWBOX_LIVE_SLOTS 1023
+static unsigned int *drawbox_live;
+
+const unsigned int *drawbox_level_live_mallocs(void)
+{
+	return drawbox_live;
+}
+
+static void drawbox_live_add(void *block, size_t bytes)
+{
+	unsigned int k;
+
+	drawbox_live[1]++;
+	for (k = 0; k < drawbox_live[0] && drawbox_live[5 + 3 * k]; k++)
+		;
+	if (k == DRAWBOX_LIVE_SLOTS)
+	{
+		drawbox_live[2]++;
+		return;
+	}
+	drawbox_live[4 + 3 * k] = (unsigned int)block;
+	drawbox_live[5 + 3 * k] = (unsigned int)bytes;
+	drawbox_live[6 + 3 * k] = drawbox_live[1];
+	if (k == drawbox_live[0])
+		drawbox_live[0] = k + 1;
+}
+
 static void *drawbox_fill_malloc(size_t bytes)
 {
 	int psp_keep(const char *name);
 	void platform_log(const char *format, ...);
-	static int fill = -2;
+	void sceKernelDcacheWritebackInvalidateRange(const void *p, unsigned int size);
+	static int fill = -2, track = -1;
 	void *block = malloc(bytes);
 
+	if (track == -1)
+	{
+		unsigned int size = ((4 + 3 * DRAWBOX_LIVE_SLOTS) * 4 + 63) & ~63u;
+		char *raw;
+
+		track = psp_keep("gecontent") != 0;
+		raw = track ? malloc(size + 64) : NULL;
+		if (raw)
+		{
+			void *table = (void *)(((unsigned int)raw + 63) & ~63u);
+
+			memset(table, 0, size);
+			sceKernelDcacheWritebackInvalidateRange(table, size);
+			drawbox_live = (unsigned int *)((unsigned int)table | 0x40000000u);
+		}
+	}
+	if (block && drawbox_live)
+		drawbox_live_add(block, bytes);
 	if (fill == -2)
 	{
 		fill = psp_keep("fill0") ? 0x00 : psp_keep("fillff") ? 0xFF : -1;
@@ -112,6 +162,22 @@ static void *drawbox_fill_malloc(size_t bytes)
  * went through it, so free still finds its header) */
 #undef malloc
 #define malloc(bytes) drawbox_fill_malloc(bytes)
+
+static void drawbox_live_free(void *block)
+{
+	unsigned int k;
+
+	for (k = 0; drawbox_live && block && k < drawbox_live[0]; k++)
+		if (drawbox_live[5 + 3 * k] && drawbox_live[4 + 3 * k] == (unsigned int)block)
+		{
+			drawbox_live[5 + 3 * k] = 0;
+			break;
+		}
+	free(block);
+}
+/* (likewise the engine's free, debug_free) */
+#undef free
+#define free(block) drawbox_live_free(block)
 
 /* d1-heapB: LEVEL's normal, 2 B a vertex: the pack's 11:11:10 word unpacked
  * (psp_ge.c's unpack_normal), put on the octahedron (|x|+|y|+|z| = 1, the
