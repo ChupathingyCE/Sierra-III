@@ -59165,7 +59165,174 @@ static __attribute__((noinline)) void psp_pf_tick(unsigned int t)
 }
 
 
-for rel, pairs in shelved(list(FIXES_19.items()) + list(FIXES_19_SKY.items()) + list(FIXES_22.items()) + list(FIXES_23.items()) + list(FIXES_31.items()) + list(FIXES_36.items()) + list(FIXES_105.items()) + list(FIXES_106.items()) + list(FIXES_107.items()) + list(FIXES_108.items()) + list(FIXES_109.items()) + list(FIXES_110.items()) + list(FIXES_112.items()) + list(FIXES_113.items()) + list(FIXES_114.items()) + list(FIXES_115.items()) + list(FIXES_116.items()) + list(FIXES_118.items()) + list(FIXES_119.items()) + list(FIXES_CHUPA.items()) + list(FIXES_MULTIPLAYER.items()) + list(FIXES_MPCLIENT.items()) + list(FIXES_PACKET_ALIGNMENT.items()) + list(FIXES_INTERNET.items()) + list(FIXES_121.items()) + list(FIXES_122.items()) + list(FIXES_123.items()) + list(FIXES_123L.items()) + list(FIXES_126.items()) + list(FIXES_128.items()) + list(FIXES_129.items()) + list(FIXES_130.items()) + list(FIXES_131.items()) + list(FIXES_132.items()) + list(FIXES_133.items()) + list(FIXES_134.items()) + list(FIXES_135.items()) + list(FIXES_136.items()) + list(FIXES_137.items()) + list(FIXES_WAKE.items()) + list(FIXES_DRIVE.items()) + list(FIXES_FRONT.items()) + list(FIXES_CONTROLS.items()) + list(FIXES_MENUS.items()) + list(FIXES_LOADING.items()) + list(FIXES_STENCILS.items()) + list(FIXES_POOLS.items()) + list(FIXES_CAMPAIGNNET.items()) + list(FIXES_LD1.items()) + list(FIXES_DRAWCOLD.items()) + list(FIXES_SOUND.items()) + list(FIXES_BONUS.items()) + list(FIXES_GEFEED.items()) + list(FIXES_WS.items()) + list(FIXES_CACHE.items()) + list(FIXES_NMSKIP.items()) + list(FIXES_OBJWALK.items()) + list(FIXES_SOUNDEDRAM.items()) + list(FIXES_MEJOBS.items()) + list(FIXES_OCEAN.items()) + list(FIXES_VITA.items()) + list(FIXES_RSO.items()) + list(FIXES_LFS.items()) + list(FIXES_DECALFADE.items()) + list(FIXES_MODELS.items()) + (list(FIXES_MUSIC.items()) if os.environ.get("PSP_MUSIC", "") == "1" else []) + list(FIXES_PRS.items()) + list(FIXES_LODPSP.items()) + list(FIXES_SSPR.items()) + list(FIXES_AICAD.items()) + list(FIXES_AIFAR.items()) + list(FIXES_VEHPROBE.items()) + list(FIXES_AIMCACHE.items()) + list(FIXES_PROFWAIT.items()) + list(FIXES_LOOKREAL.items()) + list(FIXES_BSPR.items()) + list(FIXES_MIRRORPASS.items()) + list(FIXES_HANDLES.items()) + list(FIXES_LIGHTPLAN.items()) + list(FIXES_HOIST.items()) + list(FIXES_UNITHOIST.items()) + list(FIXES_TAGSNAP.items()) + list(FIXES_DGFAST.items()) + list(FIXES_COMPACTSKIP.items()) + list(FIXES_GCHEAD.items()) + list(FIXES_SMALLWINS2.items()) + list(FIXES_ASSERTSEVAL.items()) + list(FIXES_B30.items()) + list(FIXES_VFPUPOSE.items()) + list(FIXES_VFPUQUAT.items()) + list(FIXES_SCRATCHBSP.items()) + list(FIXES_NRCHK.items()) + ([] if DEADCODE_INLINE else list(FIXES_DEADCHK.items())) + ([] if ACCLEAF_OLD else list(FIXES_ACCLEAF.items())) + list(FIXES_OBJPLACE.items()) + list(FIXES_GSCHECK.items()) + list(FIXES_POSEFPU.items()) + list(FIXES_PSC.items()) + list(FIXES_FX15.items()) + list(FIXES_FISSION.items()) + list(FIXES_CHUPA090RUNS.items()) + list(FIXES_HEAPTRIM.items()) + list(FIXES_B78.items()) + (list(FIXES_WALKAPART.items()) if WALKAPART else []) + (list(FIXES_RECON.items()) if os.environ.get("PSP_RECON", "") == "1" else []) + ([] if WALKAPART or not MEVISLAND else list(FIXES_MEVISLAND.items())) + list(FIXES_AIME.items()) + list(FIXES_AIME1B.items()) + list(FIXES_AIME2A.items()) + list(FIXES_REDOSEED.items()) + (list(FIXES_STACKHOT.items()) if STACKHOT else []) + (list(FIXES_STACKHOT2.items()) if STACKHOT2 else []) + list(FIXES_PWSL.items()) + list(FIXES_SPHSL.items()) + list(FIXES_RECONLIST.items()) + list(FIXES_TP1.items()) + list(FIXES_WXDEAD.items()) + list(FIXES_AIMEMOVE.items()) + list(FIXES_PROPCRASH.items()) + list(FIXES_APCPOOL.items()) + list(FIXES_PSPTLS.items()) + list(FIXES_SNDEDRAM.items()) + list(FIXES_LIGHTFIRST.items()) + list(FIXES_DRAWPART.items()) + (list(FIXES_RECONLATE.items()) if os.environ.get("PSP_RECON", "") == "1" else []) + list(FIXES_P2PASS.items()) + (list(FIXES_P2CENSUS.items()) if P2CENSUS else []) + list(FIXES_OBSRAY.items()) + list(FIXES_SNDWAIT.items()) + list(FIXES_FLAMEDECAL.items()) + list(FIXES_HUHINT.items()) + list(FIXES_DBLSOFT.items()) + list(FIXES_VFPUTRIG.items()) + list(FIXES_TICKCACHE.items()) + list(FIXES_STRICTALIAS.items()) + list(FIXES_SNDPERMAP.items()) + list(FIXES_RLOOP.items()) + list(FIXES_L10.items()) + list(FIXES_RLSKIP.items()) + list(FIXES_ONEWALK.items()) + (list(FIXES_POSEK.items()) if POSEK else []) + (list(FIXES_SNDSTREAM.items()) if os.environ.get("PSP_SNDSTREAM", "") == "1" else []) + list(FIXES_MOUTHCLOCK.items()) + list(FIXES_LSAME.items()) + list(FIXES_CHUPA090.items()) + list(FIXES_V091A.items()) + list(FIXES_AIDEBUGREC.items()) + (list(FIXES_AITICKOLD.items()) if AITICKOLD else []) + (list(FIXES_PADPATH.items()) if os.environ.get("PSP_PADPATH", "") == "1" else []) + list(FIXES_FARLEVEL.items()) + list(FIXES_DECALRING.items()) + list(FIXES_ARRAYFULL.items()) + (list(FIXES_DEADXBOX.items()) if DEADXBOX else []) + (list(FIXES_CAPTURE_POSING.items()) if CAPTURE == "posing" else []) + (list(FIXES_BOXPOSING.items()) if BOXPOSING else []) + (list(FIXES_ASKCENSUS.items()) if os.environ.get("PSP_RECON", "") == "1" else []) + (list(FIXES_CAPTURE_SWEEP.items()) if CAPTURE == "sweep" else []) + (list(FIXES_BIPEDSTAGE.items()) if BIPEDSTAGE else []) + (list(FIXES_WSOLD.items()) if WSOLD else []) + (list(FIXES_SWEEPME.items()) if SWEEPME else []) + list(FIXES_B98.items()) + list(FIXES_SOUNDGAMETIME.items()) + list(FIXES_DIET1.items()) + list(FIXES_DIET2.items()) + list(FIXES_STAGETIME.items()) + list(FIXES_SEENCOUNT.items()) + list(FIXES_SEENPRICE.items()) + list(FIXES_READCOUNT.items()) + list(FIXES_POSEREAD.items()) + list(FIXES_POSETIME.items()) + list(FIXES_SLEEPCOUNT.items()) + list(FIXES_POSEFAR.items())):
+# nodecensus (PSP_NODECENSUS=1 builds it in; no keep word: the switch is the whole
+# gate; the lab's task s2g-census-d, briefs/s2_gapways.md P2 #5): a probe, never for
+# play. Once, at the first objects_place after a map's tags load, for each entry of
+# the scenario's biped palette: its model's nodes, one line each ('ncensus: pal=<i>
+# tag=<name> node=<n> name=<node> parent=<p> v_far=<v> v_far1=<v1>'), then
+# 'ncensus: pal=<i> nodes=<n> parts_far=<n> verts_far=<n> ...'. v_far counts the
+# vertices of every region's permutations' super-low geometry (geometry_indices[0];
+# models.c picks level 0 for the smallest on screen) whose first node is that node:
+# a rigid part's vertices all go to its node; v_far1 counts a skinned vertex's second
+# node where its weight is above 0. Vertex bytes as psp_ge.c's vertex_nodes reads
+# them (68-byte: shorts at 56, weights at 60; 32-byte: node*3 bytes at 28-29, the
+# first weight's short at 30), from psp_vertex_lock_raw (psp_geo.c), at load, before
+# any draw converts a buffer. bad= (first node outside the model) plus the v_far sum
+# is verts_far; local= counts parts flagged local-nodes (indices not remapped);
+# unread= parts whose bytes weren't there. A stack table, no heap. Off: not built.
+NODECENSUS = os.environ.get("PSP_NODECENSUS", "") == "1"
+FIXES_NODECENSUS = {
+"source/models/models.c#nodecensus": [
+("""/* ---------- public code */
+
+static boolean model_rigid_render_radius(
+""",
+ """/* ---------- psp_fixups.py (FIXES_NODECENSUS, PSP_NODECENSUS=1): a probe, never for play */
+#include "objects/object_definitions.h"
+#include "tag_files/tag_files.h"
+#include <string.h>
+void platform_psp_log(const char *format, ...);
+void *psp_vertex_lock_raw(const struct vertex_buffer *buffer);
+
+void psp_nodecensus_run(void)
+{
+	static int done = 0;
+	struct scenario *scenario;
+	long p;
+
+	if (done)
+		return;
+	done = 1;
+	scenario = global_scenario_get();
+	if (!scenario)
+		return;
+	for (p = 0; p < scenario->biped_palette.count; p++)
+	{
+		struct scenario_object_palette_entry *entry = TAG_BLOCK_GET_ELEMENT(&scenario->biped_palette, p, struct scenario_object_palette_entry);
+		long v0[MAXIMUM_NODES_PER_MODEL], v1[MAXIMUM_NODES_PER_MODEL];
+		long parts = 0, verts = 0, bad = 0, local = 0, unread = 0;
+		struct object_definition *definition;
+		struct model *model;
+		short node_count, n, r;
+
+		if (entry->reference.index == NONE)
+		{
+			platform_psp_log("ncensus: pal=%ld none", p);
+			continue;
+		}
+		definition = object_definition_get(entry->reference.index);
+		if (definition->object.model.index == NONE)
+		{
+			platform_psp_log("ncensus: pal=%ld tag=%s no model", p, tag_get_name(entry->reference.index));
+			continue;
+		}
+		model = model_definition_get(definition->object.model.index);
+		node_count = (short)MIN(model->nodes.count, MAXIMUM_NODES_PER_MODEL);
+		for (n = 0; n < MAXIMUM_NODES_PER_MODEL; n++)
+			v0[n] = v1[n] = 0;
+		for (r = 0; r < model->regions.count; r++)
+		{
+			struct model_region *region = TAG_BLOCK_GET_ELEMENT(&model->regions, r, struct model_region);
+			short q;
+
+			for (q = 0; q < region->permutations.count; q++)
+			{
+				struct model_region_permutation *permutation = TAG_BLOCK_GET_ELEMENT(&region->permutations, q, struct model_region_permutation);
+				short g = permutation->geometry_indices[0];
+				struct model_geometry *geometry;
+				short k;
+
+				if (!VALID_INDEX(g, model->geometries.count))
+					continue;
+				geometry = TAG_BLOCK_GET_ELEMENT(&model->geometries, g, struct model_geometry);
+				for (k = 0; k < geometry->parts.count; k++)
+				{
+					struct model_geometry_part *part = TAG_BLOCK_GET_ELEMENT(&geometry->parts, k, struct model_geometry_part);
+					long stride = rasterizer_geometry_get_vertex_size(part->vertex_buffer.type);
+					const unsigned char *bytes = NULL;
+					long i;
+
+					parts++;
+					if (TEST_FLAG(part->flags, _model_geometry_part_local_nodes_bit))
+						local++;
+					if ((stride == 32 || stride == 68) && part->vertex_buffer.count > 0)
+						bytes = (const unsigned char *)psp_vertex_lock_raw((const struct vertex_buffer *)&part->vertex_buffer);
+					if (!bytes)
+					{
+						unread++;
+						continue;
+					}
+					for (i = 0; i < part->vertex_buffer.count; i++)
+					{
+						const unsigned char *s = bytes + stride * i;
+						int n0, n1;
+						float w1;
+
+						if (stride == 68)
+						{
+							short ni[2];
+							float w[2];
+
+							memcpy(ni, s + 56, 4);
+							memcpy(w, s + 60, 8);
+							n0 = ni[0];
+							n1 = ni[1];
+							w1 = w[1];
+						}
+						else
+						{
+							short w;
+
+							memcpy(&w, s + 30, 2);
+							n0 = s[28] / 3;
+							n1 = s[29] / 3;
+							w1 = 1.0f - w * (1.0f / 32767.0f);
+						}
+						verts++;
+						if (n0 >= 0 && n0 < node_count)
+							v0[n0]++;
+						else
+							bad++;
+						if (w1 > 0.0f && n1 >= 0 && n1 < node_count)
+							v1[n1]++;
+					}
+				}
+			}
+		}
+		for (n = 0; n < node_count; n++)
+		{
+			struct model_node *node = TAG_BLOCK_GET_ELEMENT(&model->nodes, n, struct model_node);
+
+			platform_psp_log("ncensus: pal=%ld tag=%s node=%d name=%.31s parent=%d v_far=%ld v_far1=%ld",
+				p, tag_get_name(entry->reference.index), (int)n, node->name, (int)node->parent_node_index, v0[n], v1[n]);
+		}
+		platform_psp_log("ncensus: pal=%ld nodes=%d parts_far=%ld verts_far=%ld bad=%ld local=%ld unread=%ld model_nodes=%ld",
+			p, (int)node_count, parts, verts, bad, local, unread, (long)model->nodes.count);
+	}
+}
+
+/* ---------- public code */
+
+static boolean model_rigid_render_radius(
+"""),
+],
+"source/objects/objects.c#nodecensus": [
+("""	object_globals->initial_placement = TRUE;
+	object_types_place_all(global_scenario_get());
+""",
+ """	{
+		void psp_nodecensus_run(void); /* psp_fixups.py (FIXES_NODECENSUS) */
+
+		psp_nodecensus_run();
+	}
+	object_globals->initial_placement = TRUE;
+	object_types_place_all(global_scenario_get());
+"""),
+],
+}
+
+
+for rel, pairs in shelved(list(FIXES_19.items()) + list(FIXES_19_SKY.items()) + list(FIXES_22.items()) + list(FIXES_23.items()) + list(FIXES_31.items()) + list(FIXES_36.items()) + list(FIXES_105.items()) + list(FIXES_106.items()) + list(FIXES_107.items()) + list(FIXES_108.items()) + list(FIXES_109.items()) + list(FIXES_110.items()) + list(FIXES_112.items()) + list(FIXES_113.items()) + list(FIXES_114.items()) + list(FIXES_115.items()) + list(FIXES_116.items()) + list(FIXES_118.items()) + list(FIXES_119.items()) + list(FIXES_CHUPA.items()) + list(FIXES_MULTIPLAYER.items()) + list(FIXES_MPCLIENT.items()) + list(FIXES_PACKET_ALIGNMENT.items()) + list(FIXES_INTERNET.items()) + list(FIXES_121.items()) + list(FIXES_122.items()) + list(FIXES_123.items()) + list(FIXES_123L.items()) + list(FIXES_126.items()) + list(FIXES_128.items()) + list(FIXES_129.items()) + list(FIXES_130.items()) + list(FIXES_131.items()) + list(FIXES_132.items()) + list(FIXES_133.items()) + list(FIXES_134.items()) + list(FIXES_135.items()) + list(FIXES_136.items()) + list(FIXES_137.items()) + list(FIXES_WAKE.items()) + list(FIXES_DRIVE.items()) + list(FIXES_FRONT.items()) + list(FIXES_CONTROLS.items()) + list(FIXES_MENUS.items()) + list(FIXES_LOADING.items()) + list(FIXES_STENCILS.items()) + list(FIXES_POOLS.items()) + list(FIXES_CAMPAIGNNET.items()) + list(FIXES_LD1.items()) + list(FIXES_DRAWCOLD.items()) + list(FIXES_SOUND.items()) + list(FIXES_BONUS.items()) + list(FIXES_GEFEED.items()) + list(FIXES_WS.items()) + list(FIXES_CACHE.items()) + list(FIXES_NMSKIP.items()) + list(FIXES_OBJWALK.items()) + list(FIXES_SOUNDEDRAM.items()) + list(FIXES_MEJOBS.items()) + list(FIXES_OCEAN.items()) + list(FIXES_VITA.items()) + list(FIXES_RSO.items()) + list(FIXES_LFS.items()) + list(FIXES_DECALFADE.items()) + list(FIXES_MODELS.items()) + (list(FIXES_MUSIC.items()) if os.environ.get("PSP_MUSIC", "") == "1" else []) + list(FIXES_PRS.items()) + list(FIXES_LODPSP.items()) + list(FIXES_SSPR.items()) + list(FIXES_AICAD.items()) + list(FIXES_AIFAR.items()) + list(FIXES_VEHPROBE.items()) + list(FIXES_AIMCACHE.items()) + list(FIXES_PROFWAIT.items()) + list(FIXES_LOOKREAL.items()) + list(FIXES_BSPR.items()) + list(FIXES_MIRRORPASS.items()) + list(FIXES_HANDLES.items()) + list(FIXES_LIGHTPLAN.items()) + list(FIXES_HOIST.items()) + list(FIXES_UNITHOIST.items()) + list(FIXES_TAGSNAP.items()) + list(FIXES_DGFAST.items()) + list(FIXES_COMPACTSKIP.items()) + list(FIXES_GCHEAD.items()) + list(FIXES_SMALLWINS2.items()) + list(FIXES_ASSERTSEVAL.items()) + list(FIXES_B30.items()) + list(FIXES_VFPUPOSE.items()) + list(FIXES_VFPUQUAT.items()) + list(FIXES_SCRATCHBSP.items()) + list(FIXES_NRCHK.items()) + ([] if DEADCODE_INLINE else list(FIXES_DEADCHK.items())) + ([] if ACCLEAF_OLD else list(FIXES_ACCLEAF.items())) + list(FIXES_OBJPLACE.items()) + list(FIXES_GSCHECK.items()) + list(FIXES_POSEFPU.items()) + list(FIXES_PSC.items()) + list(FIXES_FX15.items()) + list(FIXES_FISSION.items()) + list(FIXES_CHUPA090RUNS.items()) + list(FIXES_HEAPTRIM.items()) + list(FIXES_B78.items()) + (list(FIXES_WALKAPART.items()) if WALKAPART else []) + (list(FIXES_RECON.items()) if os.environ.get("PSP_RECON", "") == "1" else []) + ([] if WALKAPART or not MEVISLAND else list(FIXES_MEVISLAND.items())) + list(FIXES_AIME.items()) + list(FIXES_AIME1B.items()) + list(FIXES_AIME2A.items()) + list(FIXES_REDOSEED.items()) + (list(FIXES_STACKHOT.items()) if STACKHOT else []) + (list(FIXES_STACKHOT2.items()) if STACKHOT2 else []) + list(FIXES_PWSL.items()) + list(FIXES_SPHSL.items()) + list(FIXES_RECONLIST.items()) + list(FIXES_TP1.items()) + list(FIXES_WXDEAD.items()) + list(FIXES_AIMEMOVE.items()) + list(FIXES_PROPCRASH.items()) + list(FIXES_APCPOOL.items()) + list(FIXES_PSPTLS.items()) + list(FIXES_SNDEDRAM.items()) + list(FIXES_LIGHTFIRST.items()) + list(FIXES_DRAWPART.items()) + (list(FIXES_RECONLATE.items()) if os.environ.get("PSP_RECON", "") == "1" else []) + list(FIXES_P2PASS.items()) + (list(FIXES_P2CENSUS.items()) if P2CENSUS else []) + list(FIXES_OBSRAY.items()) + list(FIXES_SNDWAIT.items()) + list(FIXES_FLAMEDECAL.items()) + list(FIXES_HUHINT.items()) + list(FIXES_DBLSOFT.items()) + list(FIXES_VFPUTRIG.items()) + list(FIXES_TICKCACHE.items()) + list(FIXES_STRICTALIAS.items()) + list(FIXES_SNDPERMAP.items()) + list(FIXES_RLOOP.items()) + list(FIXES_L10.items()) + list(FIXES_RLSKIP.items()) + list(FIXES_ONEWALK.items()) + (list(FIXES_POSEK.items()) if POSEK else []) + (list(FIXES_SNDSTREAM.items()) if os.environ.get("PSP_SNDSTREAM", "") == "1" else []) + list(FIXES_MOUTHCLOCK.items()) + list(FIXES_LSAME.items()) + list(FIXES_CHUPA090.items()) + list(FIXES_V091A.items()) + list(FIXES_AIDEBUGREC.items()) + (list(FIXES_AITICKOLD.items()) if AITICKOLD else []) + (list(FIXES_PADPATH.items()) if os.environ.get("PSP_PADPATH", "") == "1" else []) + list(FIXES_FARLEVEL.items()) + list(FIXES_DECALRING.items()) + list(FIXES_ARRAYFULL.items()) + (list(FIXES_DEADXBOX.items()) if DEADXBOX else []) + (list(FIXES_CAPTURE_POSING.items()) if CAPTURE == "posing" else []) + (list(FIXES_BOXPOSING.items()) if BOXPOSING else []) + (list(FIXES_ASKCENSUS.items()) if os.environ.get("PSP_RECON", "") == "1" else []) + (list(FIXES_CAPTURE_SWEEP.items()) if CAPTURE == "sweep" else []) + (list(FIXES_BIPEDSTAGE.items()) if BIPEDSTAGE else []) + (list(FIXES_WSOLD.items()) if WSOLD else []) + (list(FIXES_SWEEPME.items()) if SWEEPME else []) + list(FIXES_B98.items()) + list(FIXES_SOUNDGAMETIME.items()) + list(FIXES_DIET1.items()) + list(FIXES_DIET2.items()) + list(FIXES_STAGETIME.items()) + list(FIXES_SEENCOUNT.items()) + list(FIXES_SEENPRICE.items()) + list(FIXES_READCOUNT.items()) + list(FIXES_POSEREAD.items()) + list(FIXES_POSETIME.items()) + list(FIXES_SLEEPCOUNT.items()) + list(FIXES_POSEFAR.items()) + (list(FIXES_NODECENSUS.items()) if NODECENSUS else [])):
     FIXES.setdefault(rel.split('#')[0], []).extend(pairs)
 # PSP_FRAMEPIC (docs/frame_picture.md): game.c's perf statements are
 # stripped before its anchors are matched (PERF_STRIP), which took the tick's
