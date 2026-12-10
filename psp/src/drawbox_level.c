@@ -4725,8 +4725,11 @@ static int s1form_bake(short bsp_index, unsigned int bake_start)
 				if (extra)
 					s1form_cells(bsp_index, count, spans, sizes, 1);
 				streamed = s1span_stream(bsp_index, bsp, count, extra, spans, sizes, &written);
-				if (streamed && extra)
-					s1cells.bsp_at = 0;
+				if (streamed)
+				{
+					if (extra)
+						s1cells.bsp_at = 0;
+				}
 				else
 				{
 					/* the empty tables go: s1span_print makes its own */
