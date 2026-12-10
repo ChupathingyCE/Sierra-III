@@ -148,6 +148,9 @@ int psp_tex_slot_words(unsigned int key, unsigned int *w, unsigned int *address,
 unsigned int psp_ge_fog_color_now(void);
 void psp_ge_fog_dist_now(float *near_d, float *far_d);
 extern real periodic_function_evaluate(short function, real input);
+/* scenario.h's (d1-heldpvs): reads the current BSP's PVS, which at the bake is
+ * the BSP being baked */
+extern boolean scenario_test_pvs(short cluster_index0, short cluster_index1);
 void psp_ge_level_glow_colors(void const *shader, float const *primary, float const *secondary, unsigned int out[2]);
 /* "layertrace": psp_ge.c's layer marks and counts, its numbers */
 int psp_ge_layer_kind(int layer);
@@ -2920,6 +2923,34 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 				heldset_on = 1;
 				platform_log("heldset: bsp %d: clusters %ld, sum %u KB, largest cluster %u KB", (int)bsp_index,
 					level.cluster_count, sum / 1024, largest / 1024);
+				/* d1-heldpvs: past PSP_PORTAL_STEPS a frame draws the camera
+				 * cluster's whole PVS, so each cluster's PVS is a held set the
+				 * game can draw: the largest of them, no route needed */
+				{
+					unsigned int pvs_most = 0, pvs_clusters = 0;
+					long a, b, at = 0;
+
+					for (a = 0; a < level.cluster_count; a++)
+					{
+						unsigned int pvs_bytes = 0, seen_clusters = 0;
+
+						for (b = 0; b < level.cluster_count; b++)
+							if (scenario_test_pvs((short)a, (short)b))
+							{
+								pvs_bytes += heldset_kb[b];
+								seen_clusters++;
+							}
+						if (pvs_bytes > pvs_most)
+						{
+							pvs_most = pvs_bytes;
+							pvs_clusters = seen_clusters;
+							at = a;
+						}
+					}
+					platform_log("heldset: bsp %d: pvs most %u KB at cluster %ld (%u clusters), self in pvs %c", (int)bsp_index,
+						pvs_most / 1024, at, pvs_clusters,
+						level.cluster_count > 0 && scenario_test_pvs((short)at, (short)at) ? 'Y' : 'N');
+				}
 			}
 		}
 	}
