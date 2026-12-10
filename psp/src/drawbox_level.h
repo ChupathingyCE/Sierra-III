@@ -93,11 +93,15 @@ int drawbox_level_draw_words(struct drawbox_material const *material, const void
  * copied from their homes in held spans into room ((highest - lowest + 1) x
  * DRAWBOX_COMPACT_BYTES); returns how many no held span had (left zero) */
 int drawbox_level_compact_copy(struct drawbox_material const *material, int lowest, int highest, void *room);
+/* s1-readers (5): how many of a stream's index_count indices name a vertex no
+ * held span has (a range's gaps, which no triangle draws, don't count) */
+int drawbox_level_unheld_used(struct drawbox_material const *material, const unsigned short *indices, long index_count);
 /* s1-readers (4): 1 under "s1block3b" (with "s1block"): psp_ge.c's readers
  * take their pool from such a copy, and skip the bake swap and drawboxcmp */
 int drawbox_level_s1readers(void);
 /* psp_ge.c: the 's1readers:' line at a bsp's end, its reader counts zeroed */
-void psp_ge_s1readers_line(int bsp, unsigned long home_bytes, unsigned long number_bytes, unsigned long home_far);
+void psp_ge_s1readers_line(int bsp, unsigned long home_bytes, unsigned long number_bytes, unsigned long home_far,
+	unsigned long rehomed);
 void drawbox_level_origin(float origin[3]);
 /* d1-origin: the held origin moved to held_at (a point of the 8-unit grid;
  * also called once when it is first set): the level's material matrix table

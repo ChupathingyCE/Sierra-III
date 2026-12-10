@@ -21935,25 +21935,33 @@ span. compact (the draw's readers: see, shadow, light; NULL for the answers):
 room for lowest..highest as the pool holds them (drawbox_level_compact_copy),
 and copy->compact_base = compact - lowest, so a compact draw reads the engine's
 indices unchanged. A vertex no held span has: NULL, counted in *unheld (past
-the pool still in *past) */
+the pool still in *past). s1-readers (5): only a vertex the stream's indices
+name; one in the range no index names (a gap) is left zero, the stream counted
+once in drawbox_see_gaps */
+static unsigned long drawbox_see_gaps;
+
 static struct level_stream *drawbox_see_fill(struct drawbox_material const *material, unsigned int lowest,
 	unsigned int highest, struct ge_vertex *room, struct level_stream *copy, unsigned long *past, void *compact,
-	unsigned long *unheld)
+	unsigned long *unheld, const unsigned short *indices, long index_count)
 {
 	unsigned int i;
-	int s1readers = drawbox_level_s1readers();
+	int s1readers = drawbox_level_s1readers(), gaps = 0;
+	const void *pool;
+	const unsigned int *matrix_words;
+	float uv_scale[2];
 
-	if (s1readers && compact && drawbox_level_compact_copy(material, (int)lowest, (int)highest, compact) > 0)
+	if (s1readers && (int)highest >= drawbox_level_draw_words(material, &pool, uv_scale, &matrix_words))
 	{
-		const void *pool;
-		const unsigned int *matrix_words;
-		float uv_scale[2];
-
-		if ((int)highest < drawbox_level_draw_words(material, &pool, uv_scale, &matrix_words))
-			(*unheld)++;
-		else
-			(*past)++;
+		(*past)++;
 		return NULL;
+	}
+	if (s1readers && (compact ? drawbox_level_compact_copy(material, (int)lowest, (int)highest, compact) > 0 : 1))
+	{
+		if (drawbox_level_unheld_used(material, indices, index_count) > 0)
+		{
+			(*unheld)++;
+			return NULL;
+		}
 	}
 	for (i = lowest; i <= highest; i++)
 	{
@@ -21961,15 +21969,14 @@ static struct level_stream *drawbox_see_fill(struct drawbox_material const *mate
 
 		if (!drawbox_level_decode(material, (int)i, v))
 		{
-			const void *pool;
-			const unsigned int *matrix_words;
-			float uv_scale[2];
-
-			if (s1readers && (int)i < drawbox_level_draw_words(material, &pool, uv_scale, &matrix_words))
-				(*unheld)++;
-			else
+			if (!s1readers)
+			{
 				(*past)++;
-			return NULL;
+				return NULL;
+			}
+			/* s1-readers (5): a gap (the used ones were all held above) */
+			memset(v, 0, sizeof v);
+			gaps = 1;
 		}
 		room[i - lowest].u = v[0];
 		room[i - lowest].v = v[1];
@@ -21977,6 +21984,8 @@ static struct level_stream *drawbox_see_fill(struct drawbox_material const *mate
 		room[i - lowest].y = v[3];
 		room[i - lowest].z = v[4];
 	}
+	if (gaps)
+		drawbox_see_gaps++;
 	memset(copy, 0, sizeof(*copy));
 	copy->source = material;
 	copy->base = room - lowest;
@@ -22003,13 +22012,15 @@ static void *drawbox_compact_room(void *room, unsigned int lowest, unsigned int 
 /* s1-readers (4): the line at a bsp's end (drawbox_level.c's s1draw_free, under
 s1block3b), its counts zeroed. The ME's counts are read as they are, as the
 other drawbox lines read theirs */
-void psp_ge_s1readers_line(int bsp, unsigned long home_bytes, unsigned long number_bytes, unsigned long home_far)
+void psp_ge_s1readers_line(int bsp, unsigned long home_bytes, unsigned long number_bytes, unsigned long home_far,
+	unsigned long rehomed)
 {
 	platform_log("s1readers: bsp %d home KB %lu pool numbers KB %lu (far %lu) unheld see %lu answer %lu shadow %lu "
-		"light %lu bake_skipped %lu normals %lu", bsp, (home_bytes + 1023) / 1024, (number_bytes + 1023) / 1024,
-		home_far, drawbox_see_unheld, drawbox_answer_unheld, drawbox_shadow_unheld_s1, drawbox_light_unheld_s1,
-		drawbox_bake_skipped, drawbox_light_normals_nonzero);
+		"light %lu bake_skipped %lu normals %lu gaps %lu rehomed %lu", bsp, (home_bytes + 1023) / 1024,
+		(number_bytes + 1023) / 1024, home_far, drawbox_see_unheld, drawbox_answer_unheld, drawbox_shadow_unheld_s1,
+		drawbox_light_unheld_s1, drawbox_bake_skipped, drawbox_light_normals_nonzero, drawbox_see_gaps, rehomed);
 	drawbox_see_unheld = drawbox_answer_unheld = drawbox_shadow_unheld_s1 = drawbox_light_unheld_s1 = 0;
+	drawbox_see_gaps = 0;
 	drawbox_bake_skipped = drawbox_light_normals_nonzero = 0;
 }
 
@@ -22041,7 +22052,8 @@ static struct level_stream *drawbox_see_stream(const void *vertices, const unsig
 		drawbox_see_no_room++;
 		return NULL;
 	}
-	return drawbox_see_fill(material, lowest, highest, room, copy, &drawbox_see_past, compact, &drawbox_see_unheld);
+	return drawbox_see_fill(material, lowest, highest, room, copy, &drawbox_see_past, compact, &drawbox_see_unheld,
+		indices, triangle_count * 3);
 }
 
 /* a level-1 draw of such a copy: its material's compact vertices, texture
@@ -22140,7 +22152,7 @@ static struct level_stream *drawbox_see_answer_stream(const void *vertices, cons
 		return NULL;
 	}
 	return drawbox_see_fill(material, lowest, highest, drawbox_see_answer_room, copy, &drawbox_see_answer_past, NULL,
-		&drawbox_answer_unheld);
+		&drawbox_answer_unheld, indices, triangle_count * 3);
 }
 #endif
 
@@ -26102,7 +26114,7 @@ static struct level_stream *drawbox_shadow_stream(const void *vertices, const un
 		return NULL;
 	}
 	copy = drawbox_see_fill(material, lowest, highest, room, copy, &drawbox_shadow_past, compact,
-		&drawbox_shadow_unheld_s1);
+		&drawbox_shadow_unheld_s1, *indices, *triangle_count * 3);
 	if (drawboxcmp_on < 0)
 		drawboxcmp_on = psp_keep("drawboxcmp") != 0;
 	if (copy && drawboxcmp_on && !drawbox_level_s1readers()) /* s1-readers (4): no block to compare */
@@ -27649,7 +27661,7 @@ static struct level_stream *drawbox_light_stream(const void *vertices, const uns
 		return NULL;
 	}
 	copy = drawbox_see_fill(material, lowest, highest, room, copy, &drawbox_light_past, compact,
-		&drawbox_light_unheld_s1);
+		&drawbox_light_unheld_s1, *indices, *triangle_count * 3);
 	if (!copy)
 		return NULL;
 	nonzero = 0;
