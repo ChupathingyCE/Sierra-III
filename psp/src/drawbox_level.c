@@ -842,12 +842,29 @@ static void material_state(struct structure_bsp const *bsp, struct structure_lig
 		out->lightmap_key = (unsigned int)bitmap_group_try_and_get_bitmap(bsp->lightmap_group.index, lightmap->bitmap_index);
 }
 
+/* s1-step (briefs/d1_bspform.md 'S1 build cut', lead 01:4x): under "s1step"
+ * the kept spans stay span-relative (s1span_print leaves them unplaced, the
+ * pack's stand-in) and the camera's step copies them into a fixed page pool.
+ * (2) each cluster's portal neighbours, from the bake: cluster c's are
+ * neighbours[neighbour_at[c] .. neighbour_at[c + 1]) (malloc'd, freed with the
+ * spans) */
+static struct
+{
+	short *neighbours;
+	unsigned int *neighbour_at;
+} s1step;
+
 /* s1-draw: the kept spans freed (every free under if: free(NULL) stops this
  * build, lesson free-null-any-close), from both the full free and the release
  * a bsp switch and every bake begin with, before they clear level */
 static void s1draw_free(void)
 {
 	long c;
+
+	DRAWBOX_FREE(s1step.neighbours);
+	DRAWBOX_FREE(s1step.neighbour_at);
+	s1step.neighbours = NULL;
+	s1step.neighbour_at = NULL;
 
 	if (level.spans)
 	{
@@ -2522,6 +2539,7 @@ static void s1span_print(short bsp_index)
 	 * 15 bytes over and placed on a 16-byte step), and every chunk's list in its
 	 * span noted (malloc, never calloc: lesson bake-no-calloc) */
 	int draw = psp_keep("s1draw");
+	int step = psp_keep("s1step");
 
 	s1draw_counts.kept = s1draw_counts.no_memory = 0;
 	if (draw)
@@ -2678,9 +2696,12 @@ static void s1span_print(short bsp_index)
 		}
 		if (draw)
 		{
-			/* s1-draw (1), (2): kept, placed where it lies, its lists noted */
+			/* s1-draw (1), (2): kept, placed where it lies, its lists noted;
+			 * s1-step (1): kept span-relative, never placed (span_list stays 0,
+			 * the block draws until the step copies it into the pool) */
 			level.spans[c] = raw;
-			s1span_place(span, (unsigned int)span, level.span_list + cluster->first_chunk);
+			if (!step)
+				s1span_place(span, (unsigned int)span, level.span_list + cluster->first_chunk);
 			s1draw_counts.kept += bytes + 15;
 		}
 		else
@@ -2714,6 +2735,76 @@ static void s1span_print(short bsp_index)
 	platform_log("s1span: bsp %d: largest span, cluster %ld: chunks %u, records and lists %u B, vertices %u in %u B, "
 		"indices %u B; all spans' normal bytes %u KB, spans with no memory %u", (int)bsp_index, largest_at, big_chunks,
 		big_records, big_vertices, big_vertex_bytes, big_index_bytes, normals / 1024, failed);
+}
+
+/* s1-step (2): cluster a's p-th portal's other cluster, as d1-stepunion's walk
+ * (the bake's 'stepunion' block) reads it; -1 for none */
+static long s1step_neighbour(struct structure_bsp *bsp, long a, long p)
+{
+	struct drawbox_vis_cluster const *vis = (struct drawbox_vis_cluster const *)bsp->clusters.address;
+	struct drawbox_vis_portal const *portals = (struct drawbox_vis_portal const *)bsp->cluster_portals.address;
+	struct drawbox_vis_portal const *portal;
+	short portal_index;
+	long n;
+
+	portal_index = ((short const *)vis[a].portal_indices.address)[p];
+	if (portal_index < 0 || portal_index >= bsp->cluster_portals.count)
+		return -1;
+	portal = &portals[portal_index];
+	n = portal->cluster_indices[0] == a ? portal->cluster_indices[1] : portal->cluster_indices[0];
+	return n < 0 || n >= level.cluster_count || n == a ? -1 : n;
+}
+
+/* s1-step (2): every cluster's portal neighbours, each once, in one short
+ * table and its offsets (malloc+memset, never calloc: lesson bake-no-calloc) */
+static void s1step_neighbours(struct structure_bsp *bsp, short bsp_index)
+{
+	struct drawbox_vis_cluster const *vis = (struct drawbox_vis_cluster const *)bsp->clusters.address;
+	unsigned int room = 0, count = 0, most = 0, i;
+	long a, p, n;
+
+	if (!vis || !bsp->cluster_portals.address || level.cluster_count <= 0)
+	{
+		platform_log("s1step: bsp %d: no portals, no neighbours", (int)bsp_index);
+		return;
+	}
+	for (a = 0; a < level.cluster_count && a < bsp->clusters.count; a++)
+		if (vis[a].portal_indices.address && vis[a].portal_indices.count > 0)
+			room += (unsigned int)vis[a].portal_indices.count;
+	s1step.neighbour_at = (unsigned int *)malloc(((unsigned int)level.cluster_count + 1) * sizeof(unsigned int));
+	s1step.neighbours = (short *)malloc((room ? room : 1) * sizeof(short));
+	if (!s1step.neighbour_at || !s1step.neighbours)
+	{
+		platform_log("s1step: bsp %d: no memory for %u neighbours, skipped", (int)bsp_index, room);
+		DRAWBOX_FREE(s1step.neighbour_at);
+		DRAWBOX_FREE(s1step.neighbours);
+		s1step.neighbour_at = NULL;
+		s1step.neighbours = NULL;
+		return;
+	}
+	memset(s1step.neighbour_at, 0, ((unsigned int)level.cluster_count + 1) * sizeof(unsigned int));
+	memset(s1step.neighbours, 0, (room ? room : 1) * sizeof(short));
+	for (a = 0; a < level.cluster_count; a++)
+	{
+		s1step.neighbour_at[a] = count;
+		if (a >= bsp->clusters.count || !vis[a].portal_indices.address)
+			continue;
+		for (p = 0; p < vis[a].portal_indices.count && count < room; p++)
+		{
+			n = s1step_neighbour(bsp, a, p);
+			if (n < 0)
+				continue;
+			for (i = s1step.neighbour_at[a]; i < count && s1step.neighbours[i] != (short)n; i++)
+				;
+			if (i == count)
+				s1step.neighbours[count++] = (short)n;
+		}
+		if (count - s1step.neighbour_at[a] > most)
+			most = count - s1step.neighbour_at[a];
+	}
+	s1step.neighbour_at[level.cluster_count] = count;
+	platform_log("s1step: bsp %d: neighbours %u (most %u a cluster), table %u B", (int)bsp_index, count, most,
+		(unsigned int)((level.cluster_count + 1) * sizeof(unsigned int) + room * sizeof(short)));
 }
 
 void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
@@ -3425,7 +3516,12 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 				}
 				DRAWBOX_FREE(seen);
 				if (psp_keep("s1span"))
+				{
 					s1span_print(bsp_index);
+					/* s1-step (2): only over kept spans (s1draw's) */
+					if (level.spans && psp_keep("s1step"))
+						s1step_neighbours(bsp, bsp_index);
+				}
 				heldset_most.clusters = heldset_most.kb = 0;
 				heldset_on = 1;
 				platform_log("heldset: bsp %d: clusters %ld, sum %u KB, largest cluster %u KB", (int)bsp_index,
