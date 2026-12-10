@@ -22023,6 +22023,29 @@ counts by reader, on the 's1readers:' line */
 static unsigned long drawbox_see_unheld, drawbox_answer_unheld, drawbox_shadow_unheld_s1, drawbox_light_unheld_s1;
 static unsigned long drawbox_bake_skipped, drawbox_light_normals_nonzero, drawbox_light_nofloat;
 
+/* "s1lightcmp" (s1f-readers round 11, a probe, never for play): under
+s1block3b the light stream keeps its float room too, and every corner the light
+draw decodes from the compact copy is compared with it. Counted since the bsp
+began: on the 300-frame GE line, and on a line of its own at the bsp's end */
+static unsigned long lightcmp_corners, lightcmp_differ, lightcmp_pos_differ, lightcmp_uv_differ;
+static float lightcmp_pos_worst, lightcmp_uv_worst;
+
+static int drawbox_lightcmp(void)
+{
+	static int on = -1;
+
+	if (on < 0)
+		on = psp_keep("s1lightcmp") != 0;
+	return on;
+}
+
+static void drawbox_lightcmp_line(int bsp)
+{
+	platform_log("s1lightcmp: bsp %d corners %lu differ %lu (position %lu worst %.9g, uv %lu worst %.9g)", bsp,
+		lightcmp_corners, lightcmp_differ, lightcmp_pos_differ, lightcmp_pos_worst, lightcmp_uv_differ,
+		lightcmp_uv_worst);
+}
+
 static void *drawbox_compact_room(void *room, unsigned int lowest, unsigned int highest)
 {
 	if (!room || !drawbox_level_s1readers())
@@ -22041,6 +22064,12 @@ void psp_ge_s1readers_line(int bsp, unsigned long home_bytes, unsigned long numb
 		(home_bytes + 1023) / 1024, (number_bytes + 1023) / 1024, home_far, drawbox_see_unheld, drawbox_answer_unheld,
 		drawbox_shadow_unheld_s1, drawbox_light_unheld_s1, drawbox_bake_skipped, drawbox_light_normals_nonzero,
 		drawbox_see_gaps, rehomed, drawbox_see_undrawn, drawbox_light_nofloat);
+	if (drawbox_lightcmp())
+	{
+		drawbox_lightcmp_line(bsp);
+		lightcmp_corners = lightcmp_differ = lightcmp_pos_differ = lightcmp_uv_differ = 0;
+		lightcmp_pos_worst = lightcmp_uv_worst = 0.0f;
+	}
 	drawbox_see_unheld = drawbox_answer_unheld = drawbox_shadow_unheld_s1 = drawbox_light_unheld_s1 = 0;
 	drawbox_see_gaps = drawbox_see_undrawn = 0;
 	drawbox_bake_skipped = drawbox_light_normals_nonzero = drawbox_light_nofloat = 0;
@@ -27695,7 +27724,7 @@ static struct level_stream *drawbox_light_stream(const void *vertices, const uns
 	beside it: the two filled the display list (row s1readers10_lightcompact);
 	the CPU's reads decode the compact one (drawbox_light_decode) */
 	took = listkind_took; /* s1listkind: the normals count as 'other' */
-	room = copy && !drawbox_level_s1readers() ?
+	room = copy && (!drawbox_level_s1readers() || drawbox_lightcmp()) ?
 		(struct ge_vertex *)list_take((int)((highest - lowest + 1) * sizeof(struct ge_vertex))) : NULL;
 	listkind_light_float += listkind_took - took;
 	normals = copy && (room || drawbox_level_s1readers()) ?
@@ -27744,6 +27773,26 @@ static void drawbox_light_decode(const struct level_stream *stream, unsigned int
 	out->x = lattice[0] + (float)c->x * step - stream->origin[0];
 	out->y = lattice[1] + (float)c->y * step - stream->origin[1];
 	out->z = lattice[2] + (float)c->z * step - stream->origin[2];
+}
+
+/* "s1lightcmp": one corner, the decode against the float room's */
+static void drawbox_lightcmp_corner(const struct ge_vertex *got, const struct ge_vertex *want)
+{
+	float position[3] = { got->x - want->x, got->y - want->y, got->z - want->z };
+	float uv[2] = { got->u - want->u, got->v - want->v };
+	int i, position_differs = got->x != want->x || got->y != want->y || got->z != want->z;
+	int uv_differs = got->u != want->u || got->v != want->v;
+
+	lightcmp_corners++;
+	lightcmp_differ += position_differs || uv_differs;
+	lightcmp_pos_differ += position_differs;
+	lightcmp_uv_differ += uv_differs;
+	for (i = 0; i < 3; i++)
+		if (fabsf(position[i]) > lightcmp_pos_worst)
+			lightcmp_pos_worst = fabsf(position[i]);
+	for (i = 0; i < 2; i++)
+		if (fabsf(uv[i]) > lightcmp_uv_worst)
+			lightcmp_uv_worst = fabsf(uv[i]);
 }
 
 /* mode 1 from LEVEL's pool, as drawbox_shadow_compact_matrix: only while the
@@ -27937,12 +27986,16 @@ static void psp_ge_light_draw_body(const void *vertices, int vertex_count, const
 
 		for (corner = 0; corner < 3; corner++)
 		{
-			if (stream->base)
+			/* "s1lightcmp": a copy with both is read from the decode, as in
+			play, and compared with its floats */
+			if (stream->base && !(stream->compact_base && drawbox_lightcmp()))
 				at[corner] = &stream->base[triangle[corner]];
 			else
 			{
 				drawbox_light_decode(stream, triangle[corner], &held[corner]);
 				at[corner] = &held[corner];
+				if (stream->base)
+					drawbox_lightcmp_corner(&held[corner], &stream->base[triangle[corner]]);
 			}
 		}
 #define LIGHT_V(c) (*at[c])
@@ -31462,6 +31515,8 @@ static void frame_end_show(void)
 			listkind_took = listkind_see_drawn_compact = listkind_see_drawn_float = listkind_see0_compact =
 				listkind_see0_float = listkind_shadow_compact = listkind_shadow_float = listkind_light_compact =
 				listkind_light_float = 0;
+			if (drawbox_lightcmp())
+				drawbox_lightcmp_line(-1); /* running totals: -1, the bsp not ended */
 #endif
 			platform_log("GE: buffers on several nodes drawn rigid, by why: see-through %lu, no triangles given %lu, the skinning plan failed %lu",
 				multi_node_rigid_why[0], multi_node_rigid_why[1], multi_node_rigid_why[2]);
