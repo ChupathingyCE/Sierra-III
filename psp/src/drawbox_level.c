@@ -69,6 +69,8 @@ int drawbox_level_compact_origin(struct drawbox_material const *material, float 
 
 #include "drawbox_level.h"
 #include "drawbox_poison.h"
+#include "psp_geo.h" /* "s1form": the pack reader's ask (psp/include) */
+#include "s1pack.h"  /* "s1form": the bake's writer */
 
 /* free(NULL) stops the PSP_DRAWBOX=1 build (d1bake-boot 47948098299: the
  * free with allocated 0 never returned; skipping it, the bake ran on to its
@@ -858,11 +860,20 @@ static void material_state(struct structure_bsp const *bsp, struct structure_lig
 #define S1STEP_PAGE 4096u
 #define S1STEP_PAGES (S1STEP_POOL_KB * 1024u / S1STEP_PAGE)
 #define S1STEP_PACE 6 /* neighbours' spans copied a frame (lead 02:0x rule 1) */
+/* "s1form" (task s1f-src, S1's PSP form): the spans live in the pack, not in
+ * RAM. The bake writes them there (or finds them) and keeps only each
+ * cluster's {offset, bytes} (span_at); the step reserves a page run as before
+ * and asks the pack reader for the span (reading: its slot); a frame polls the
+ * reads and places a span only once it's whole. A read in flight holds its
+ * pages (counted used, owner 1) and is never evicted. The pack's handle is
+ * taken for a step's reads and let go once none is in flight (lead 03:5x) */
+#define S1FORM_IN_FLIGHT 24 /* under S1READER_SLOTS: a done slot is polled before the ring reuses it */
 struct s1step_cluster
 {
 	unsigned short first, pages;
 	unsigned long last;
-	unsigned char held, want, no_room, pad;
+	unsigned char held, want, no_room, reading;
+	signed char slot;
 };
 static struct
 {
@@ -875,6 +886,11 @@ static struct
 	int on, pending;
 	unsigned int used;
 	unsigned long steps, held, copied, copied_bytes, evicted, quiet, late, no_room, most;
+	/* s1form: on for this bsp, the offset table, reads in flight, counts */
+	int form, open_state; /* open_state: -1 not tried this frame, else psp_s1form_open's */
+	unsigned int *span_at;
+	unsigned int in_flight;
+	unsigned long asked, read_failed, ring_full;
 } s1step;
 static void s1step_line(void);
 static void s1step_frame(void);
@@ -886,6 +902,16 @@ static void s1draw_free(void)
 {
 	long c;
 
+	/* s1form: no read may still land in the pool's pages once they're free */
+	if (s1step.form)
+	{
+		psp_s1form_wait_idle();
+		psp_s1form_close();
+		s1step.in_flight = 0;
+		s1step.form = 0;
+	}
+	DRAWBOX_FREE(s1step.span_at);
+	s1step.span_at = NULL;
 	/* s1-step (5): the line before the frees (a switch's release, the map's
 	 * free); the pool's held pages freed, not yet past the GE's quiet */
 	if (s1step.on)
@@ -2896,16 +2922,19 @@ static void s1step_begin(short bsp_index)
  * always leave one hole; a held block keeps its pool */
 static void s1step_pool_take(short bsp_index)
 {
+	/* s1form: the reader's reads land on a 64-byte step (a cache line) */
+	unsigned int step = psp_s1form_on() ? 63 : 15;
+
 	if (s1step.pool_raw || !level.allocated)
 		return;
-	s1step.pool_raw = (char *)malloc(S1STEP_PAGES * S1STEP_PAGE + 15 + S1STEP_PAGES);
+	s1step.pool_raw = (char *)malloc(S1STEP_PAGES * S1STEP_PAGE + step + S1STEP_PAGES);
 	if (!s1step.pool_raw)
 	{
 		platform_log("s1step: bsp %d: no memory for the %u KB pool after the block", (int)bsp_index,
 			(unsigned int)S1STEP_POOL_KB);
 		return;
 	}
-	s1step.pool = (char *)DRAWBOX_ALIGN((unsigned int)s1step.pool_raw);
+	s1step.pool = (char *)(((unsigned int)s1step.pool_raw + step) & ~step);
 	s1step.owner = (unsigned char *)(s1step.pool + S1STEP_PAGES * S1STEP_PAGE);
 	memset(s1step.owner, 0, S1STEP_PAGES);
 	platform_log("s1step: bsp %d: pool %u KB taken at %08x, block at %08x", (int)bsp_index,
@@ -2953,19 +2982,43 @@ static void s1step_evict(long c)
  * the least recently in the camera's PVS of the held clusters outside it is
  * evicted (for a neighbour's copy, only one outside W) and the run sought
  * again; none left: counted no room, left on the block this step. 1 copied */
+/* cluster c has a span: in the pack (s1form's table) or kept in RAM */
+static int s1step_has_span(long c)
+{
+	return s1step.form ? s1step.span_at[2 * c + 1] != 0 : level.spans[c] != NULL;
+}
+
 static int s1step_copy(long c)
 {
 	extern int psp_ge_level_quiet(void);
+	extern void sceKernelDcacheWritebackInvalidateRange(const void *p, unsigned int size);
 	struct s1step_cluster *held = &s1step.clusters[c];
 	struct s1span_header header;
-	char *span, *to;
+	char *span = NULL, *to;
 	unsigned int pages, n;
 	long at, b, oldest;
+	int slot;
 
-	if (held->held || held->no_room || !level.spans[c])
+	if (held->held || held->reading || held->no_room || !s1step_has_span(c))
 		return 0;
-	span = (char *)DRAWBOX_ALIGN((unsigned int)level.spans[c]);
-	memcpy(&header, span, sizeof header);
+	if (s1step.form)
+	{
+		/* s1form (3): the pack's handle once a frame (a refusal tried again
+		 * next frame); the reads in flight kept under the ring's size */
+		if (s1step.open_state < 0)
+			s1step.open_state = psp_s1form_open();
+		if (!s1step.open_state || s1step.in_flight >= S1FORM_IN_FLIGHT)
+		{
+			s1step.pending = 1;
+			return 0;
+		}
+		header.bytes = s1step.span_at[2 * c + 1];
+	}
+	else
+	{
+		span = (char *)DRAWBOX_ALIGN((unsigned int)level.spans[c]);
+		memcpy(&header, span, sizeof header);
+	}
 	pages = (header.bytes + S1STEP_PAGE - 1) / S1STEP_PAGE;
 	while ((at = pages <= S1STEP_PAGES ? s1step_run(pages) : -1) < 0)
 	{
@@ -2994,6 +3047,30 @@ static int s1step_copy(long c)
 				s1step.owner[n] = 0;
 	}
 	to = s1step.pool + (unsigned int)at * S1STEP_PAGE;
+	if (s1step.form)
+	{
+		/* asked, placed when whole (s1form_poll); the pages' old lines out of
+		 * the cache first, so none is written back over the read */
+		sceKernelDcacheWritebackInvalidateRange(to, pages * S1STEP_PAGE);
+		slot = s1reader_ask(s1step.span_at[2 * c], header.bytes, to, S1READER_DELTA, NULL);
+		if (slot < 0)
+		{
+			s1step.ring_full++;
+			s1step.pending = 1;
+			return 0;
+		}
+		memset(s1step.owner + at, 1, pages);
+		held->first = (unsigned short)at;
+		held->pages = (unsigned short)pages;
+		held->reading = 1;
+		held->slot = (signed char)slot;
+		s1step.in_flight++;
+		s1step.asked++;
+		s1step.used += pages;
+		if (s1step.used > s1step.most)
+			s1step.most = s1step.used;
+		return 1;
+	}
 	memcpy(to, span, header.bytes);
 	s1span_place(to, (unsigned int)to, level.span_list + level.clusters[c].first_chunk);
 	if (header.chunk_count)
@@ -3016,10 +3093,67 @@ static int s1step_copy(long c)
  * test), W = PVS(c) plus PVS(n) of every portal neighbour n; held clusters
  * outside W evicted, PVS(c)'s missing copied at once, the neighbours' then
  * S1STEP_PACE a frame (the bsp's first frame: W whole) */
+static void s1step_frame_step(void);
+
+/* s1form (3): the reads done since last frame placed (header checked against
+ * the table's bytes); a cut-short read's pages go free, counted, and the
+ * cluster stays on the block */
+static void s1form_poll(void)
+{
+	long b;
+
+	for (b = 0; b < level.cluster_count && s1step.in_flight; b++)
+	{
+		struct s1step_cluster *held = &s1step.clusters[b];
+		struct s1span_header header;
+		char *to;
+		int state;
+
+		if (!held->reading || !(state = s1reader_slot_state(held->slot)))
+			continue;
+		held->reading = 0;
+		s1step.in_flight--;
+		to = s1step.pool + (unsigned int)held->first * S1STEP_PAGE;
+		memcpy(&header, to, sizeof header);
+		if (state < 0 || header.bytes != s1step.span_at[2 * b + 1])
+		{
+			s1step.read_failed++;
+			memset(s1step.owner + held->first, 0, held->pages);
+			s1step.used -= held->pages;
+			continue;
+		}
+		s1span_place(to, (unsigned int)to, level.span_list + level.clusters[b].first_chunk);
+		if (header.chunk_count)
+			sceKernelDcacheWritebackRange(level.span_list + level.clusters[b].first_chunk,
+				header.chunk_count * sizeof(unsigned int));
+		held->held = 1;
+		s1step.held++;
+		s1step.copied++;
+		s1step.copied_bytes += header.bytes;
+	}
+}
+
 static void s1step_frame(void)
+{
+	if (!s1step.form)
+	{
+		s1step_frame_step();
+		return;
+	}
+	s1step.open_state = -1;
+	if (s1step.in_flight)
+		s1form_poll();
+	s1step_frame_step();
+	/* (4): the handle let go once nothing is in flight or waiting */
+	if (!s1step.in_flight && !s1step.pending)
+		psp_s1form_close();
+}
+
+static void s1step_frame_step(void)
 {
 	long camera = psp_stepunion_cluster(), b, limit = S1STEP_PACE;
 	unsigned int i;
+	int pass;
 
 	if (camera >= 0 && camera < level.cluster_count && camera != s1step.camera)
 	{
@@ -3058,19 +3192,22 @@ static void s1step_frame(void)
 	if (!s1step.pending)
 		return;
 	s1step.pending = 0;
-	for (b = 0; b < level.cluster_count; b++)
-	{
-		struct s1step_cluster const *held = &s1step.clusters[b];
-
-		if (held->want != 2 || held->held || held->no_room || !level.spans[b])
-			continue;
-		if (limit-- <= 0)
+	/* s1form: first the camera's PVS that the ring or the handle held back
+	 * (not paced), then the neighbours' as before */
+	for (pass = s1step.form ? 1 : 2; pass <= 2; pass++)
+		for (b = 0; b < level.cluster_count; b++)
 		{
-			s1step.pending = 1;
-			break;
+			struct s1step_cluster const *held = &s1step.clusters[b];
+
+			if (held->want != pass || held->held || held->reading || held->no_room || !s1step_has_span(b))
+				continue;
+			if (pass == 2 && limit-- <= 0)
+			{
+				s1step.pending = 1;
+				break;
+			}
+			s1step_copy(b);
 		}
-		s1step_copy(b);
-	}
 }
 
 /* s1-step (5): the line, every 300 pass frames and before the frees */
@@ -3089,6 +3226,125 @@ static void s1step_line(void)
 		s1step.steps, s1step.held, s1step.used * (S1STEP_PAGE / 1024), (unsigned int)S1STEP_PAGES - s1step.used,
 		largest, s1step.copied, s1step.copied_bytes / 1024, s1step.evicted, s1step.quiet, s1step.late, s1step.no_room,
 		s1step.most * (S1STEP_PAGE / 1024));
+	if (psp_s1form_on())
+	{
+		unsigned int opens, refused, us, worst;
+
+		psp_s1form_counts(&opens, &refused, &us, &worst);
+		platform_log("s1form: bsp %d frames %lu asked %lu in flight %u read failed %lu ring full %lu late %lu opens %u "
+			"refused %u open us %u worst %u pool most KB %lu", (int)level.bsp_index, pass_counts.frames, s1step.asked,
+			s1step.in_flight, s1step.read_failed, s1step.ring_full, s1step.late, opens, refused, opens ? us / opens : 0,
+			worst, s1step.most * (S1STEP_PAGE / 1024));
+	}
+}
+
+/* s1form (1), the bake's writer (lead 02:4x, writer B): the bsp's spans from
+ * the pack if it holds them (no bake), else baked (s1span_print) and written,
+ * and either way only each cluster's {offset, bytes} kept, the spans freed.
+ * 0: not this form (the caller bakes as before); 1: done, the step reads the
+ * pack (s1step.form), or the spans stay in RAM if the pack failed */
+static int s1form_bake(short bsp_index, unsigned int bake_start)
+{
+	unsigned int c, count = (unsigned int)level.cluster_count, offset, bytes, written = 0, span_ms = 0;
+	unsigned int bsp = (unsigned int)bsp_index;
+	int hit;
+
+	if (!psp_s1form_on() || !psp_keep("s1draw") || !psp_keep("s1step") || level.cluster_count <= 0 ||
+		bsp >= S1PACK_BSPS)
+		return 0;
+	/* the pack's main-thread calls only while the reader is idle */
+	psp_s1form_wait_idle();
+	if (!psp_s1form_open())
+	{
+		platform_log("s1form: bsp %d: the pack wouldn't open, baked to RAM", (int)bsp_index);
+		return 0;
+	}
+	hit = s1pack_has(bsp);
+	if (hit)
+	{
+		/* the tables s1span_print would make, empty: nothing placed till the step */
+		level.spans = (char **)malloc(count * sizeof(char *));
+		level.span_list = (unsigned int *)malloc((unsigned int)level.chunk_count * sizeof(unsigned int));
+		if (!level.spans || !level.span_list)
+		{
+			DRAWBOX_FREE(level.spans);
+			DRAWBOX_FREE(level.span_list);
+			level.spans = NULL;
+			level.span_list = NULL;
+			platform_log("s1form: bsp %d: no memory for the span tables", (int)bsp_index);
+			return 1;
+		}
+		memset(level.spans, 0, count * sizeof(char *));
+		memset(level.span_list, 0, (unsigned int)level.chunk_count * sizeof(unsigned int));
+		s1draw_counts.kept = count * sizeof(char *) + (unsigned int)level.chunk_count * sizeof(unsigned int);
+		s1draw_counts.no_memory = 0;
+		sceKernelDcacheWritebackRange(level.span_list, (unsigned int)level.chunk_count * sizeof(unsigned int));
+	}
+	else
+	{
+		void const **spans;
+		unsigned int *sizes, at = sceKernelGetSystemTimeLow();
+
+		s1span_print(bsp_index);
+		span_ms = (sceKernelGetSystemTimeLow() - at) / 1000;
+		if (!level.spans)
+			return 1;
+		spans = (void const **)malloc(count * sizeof(void *));
+		sizes = (unsigned int *)malloc(count * sizeof(unsigned int));
+		if (spans && sizes)
+		{
+			for (c = 0; c < count; c++)
+			{
+				struct s1span_header header;
+
+				spans[c] = NULL;
+				sizes[c] = 0;
+				if (level.spans[c])
+				{
+					spans[c] = (void const *)DRAWBOX_ALIGN((unsigned int)level.spans[c]);
+					memcpy(&header, spans[c], sizeof header);
+					sizes[c] = header.bytes;
+					written += header.bytes;
+				}
+			}
+			s1pack_write_bsp(bsp, count, spans, sizes);
+		}
+		DRAWBOX_FREE(spans);
+		DRAWBOX_FREE(sizes);
+		if (!s1pack_has(bsp))
+		{
+			/* kept in RAM, the step copies as before */
+			platform_log("s1form: bsp %d: not written to the pack, its spans kept in RAM", (int)bsp_index);
+			return 1;
+		}
+	}
+	s1step.span_at = (unsigned int *)malloc(2 * count * sizeof(unsigned int));
+	if (!s1step.span_at)
+	{
+		/* (a hit has no spans in RAM: every chunk draws from the block) */
+		platform_log("s1form: bsp %d: no memory for the %u clusters' offsets", (int)bsp_index, count);
+		return 1;
+	}
+	for (c = 0; c < count; c++)
+	{
+		if (!s1pack_span(bsp, c, &offset, &bytes))
+			offset = bytes = 0;
+		s1step.span_at[2 * c] = offset;
+		s1step.span_at[2 * c + 1] = bytes;
+		/* the RAM copy goes: the pack holds it now */
+		DRAWBOX_FREE(level.spans[c]);
+		level.spans[c] = NULL;
+	}
+	s1step.form = 1;
+	s1step.in_flight = 0;
+	s1draw_counts.kept = count * sizeof(char *) + (unsigned int)level.chunk_count * sizeof(unsigned int) +
+		2 * count * sizeof(unsigned int);
+	if (hit)
+		platform_log("s1form: bsp %d from pack (%u clusters)", (int)bsp_index, count);
+	else
+		platform_log("s1form: bsp %d baked ms %u (spans ms %u) written KB %u", (int)bsp_index,
+			(sceKernelGetSystemTimeLow() - bake_start) / 1000, span_ms, written / 1024);
+	return 1;
 }
 
 void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
@@ -3839,7 +4095,9 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 				DRAWBOX_FREE(seen);
 				if (psp_keep("s1span"))
 				{
-					s1span_print(bsp_index);
+					/* s1form (1): from the pack, or baked and written there */
+					if (!s1form_bake(bsp_index, bake_start))
+						s1span_print(bsp_index);
 					/* s1-step (2): only over kept spans (s1draw's) */
 					if (level.spans && psp_keep("s1step"))
 					{

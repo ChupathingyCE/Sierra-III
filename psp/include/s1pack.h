@@ -38,5 +38,10 @@ int s1pack_span(unsigned int bsp, unsigned int cluster, unsigned int *offset, un
 void s1pack_close(void);
 /* the pack's open handle, or -1 (s1pack-emu3 round 3: beside the log's) */
 int s1pack_fd(void);
+/* "s1form" (lead 03:5x: S1 opens, reads a step and closes): the handle closed
+with the header and tables kept, and taken again (1 when open). s1pack_has and
+s1pack_span answer only while it's open */
+void s1pack_release(void);
+int s1pack_reopen(void);
 
 #endif

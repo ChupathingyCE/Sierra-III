@@ -204,6 +204,7 @@ static int log_batch_size = sizeof(log_batch_small);
 static int log_batch_length = 0, log_batch_dropped = 0;
 static volatile int log_batching = 0;
 static volatile int log_flush_open = -1, log_flush_fails = 0;
+static int log_flush_told = 0, log_flush_last_error = 0; /* fails already written to the log */
 
 /* the last batch write's open (a handle, or the error) and how many opens
 failed (s1pack's frame line) */
@@ -334,9 +335,23 @@ static void log_flush_body(void)
 	its handle or error, and the count, go on s1pack's frame line) */
 	log_flush_open = file;
 	if (file < 0)
+	{
 		log_flush_fails++;
+		log_flush_last_error = file;
+	}
 	if (file >= 0)
 	{
+		/* (s1f-src (5): a batch lost to a refused open is never silent: the
+		next batch that opens says so first, with the count since) */
+		if (log_flush_fails != log_flush_told)
+		{
+			char line[96];
+
+			snprintf(line, sizeof(line), "(log: %d batches lost, the open refused, last error %08x; %d in all)\n",
+				log_flush_fails - log_flush_told, (unsigned int)log_flush_last_error, log_flush_fails);
+			sceIoWrite(file, line, strlen(line));
+			log_flush_told = log_flush_fails;
+		}
 		sceIoWrite(file, copy, length);
 		if (dropped)
 		{

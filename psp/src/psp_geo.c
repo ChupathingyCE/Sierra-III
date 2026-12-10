@@ -34,6 +34,7 @@ psp_geo_generation(), which changes with every load into the block. */
 #include "psp_paths.h"   /* ms0:/halo or ms0:/halomp, and the maps */
 #include "psp_metrics.h"
 #include "s1pack.h"      /* "s1pack": S1's pack, written and read back */
+#include "psp_geo.h"     /* "s1form": the reader's ask, as the draw box's step takes it */
 
 void platform_log(const char *format, ...);
 int psp_keep(const char *name);
@@ -1397,10 +1398,8 @@ nothing here is made.
 The same word drives a probe of it: every 150 frames one delta of 38 pieces at
 stickprobe's offsets and 4 ground reads of 1 KB, each checked against a
 synchronous read of the same bytes once the thread is idle */
-#define S1READER_SLOTS 32
+/* (S1READER_SLOTS, _GROUND, _DELTA: psp_geo.h, the draw box's step asks too) */
 #define S1READER_PIECE (64 * 1024)
-#define S1READER_GROUND 0
-#define S1READER_DELTA 1
 #define S1READER_GROUND_A_FRAME 4
 #define S1READER_GROUND_A_DELTA 6
 #define S1PROBE_GROUND 4
@@ -1443,6 +1442,13 @@ handle (s1pack_fd) and never closes it. The pack's main-thread file calls
 (s1pack_span's table read, a write) run only while the reader is idle: the
 probe asks one span at a time */
 static int s1reader_shared = 0;
+/* "s1form" (task s1f-src; lead 03:5x): the step's spans read from the pack.
+The pack is opened at map open for the bake's writer, and after that taken
+for a step's reads and let go once the reader is idle (psp_s1form_open,
+_close); neither probe runs. The reader shares the pack's handle, -1 between
+steps, which it never reads while it has nothing asked */
+static int s1form_on = 0;
+static unsigned int s1form_opens, s1form_refused, s1form_open_us, s1form_open_worst;
 
 /* where piece k of a request starts in the pack */
 static unsigned int s1reader_piece_at(const struct s1reader_request *request, unsigned int k)
@@ -1532,8 +1538,9 @@ static int s1reader_run(SceSize size, void *argument)
 	return 0;
 }
 
-/* the game thread's ask: the request's slot, or -1 with the ring full */
-static __attribute__((noinline)) int s1reader_ask(unsigned int offset, unsigned int bytes, void *dest, int class,
+/* the game thread's ask: the request's slot, or -1 with the ring full
+(exported for "s1form": psp_geo.h) */
+__attribute__((noinline)) int s1reader_ask(unsigned int offset, unsigned int bytes, void *dest, int class,
 	const unsigned int *pieces)
 {
 	int slot = (int)s1reader_head;
@@ -1565,6 +1572,74 @@ static __attribute__((noinline)) int s1reader_ask(unsigned int offset, unsigned 
 	request->waiting = 1;
 	sceKernelWakeupThread(s1reader_thread);
 	return slot;
+}
+
+int s1reader_slot_state(int slot)
+{
+	const struct s1reader_request *request;
+
+	if (!s1reader_ring || slot < 0 || slot >= S1READER_SLOTS)
+		return -1;
+	request = &s1reader_ring[slot];
+	if (!request->done)
+		return 0;
+	return request->got >= request->bytes ? 1 : -1;
+}
+
+int s1reader_idle(void)
+{
+	return s1reader_thread < 0 || s1reader_done == s1reader_asks;
+}
+
+int psp_s1form_on(void)
+{
+	return s1form_on;
+}
+
+int psp_s1form_open(void)
+{
+	unsigned int at, us;
+
+	if (!s1form_on)
+		return 0;
+	if (s1pack_fd() >= 0)
+		return 1;
+	at = sceKernelGetSystemTimeLow();
+	if (!s1pack_reopen())
+	{
+		s1form_refused++;
+		return 0;
+	}
+	us = sceKernelGetSystemTimeLow() - at;
+	s1form_opens++;
+	s1form_open_us += us;
+	if (us > s1form_open_worst)
+		s1form_open_worst = us;
+	/* (the reader is idle: it reads only what's asked after this) */
+	s1reader_file = (SceUID)s1pack_fd();
+	return 1;
+}
+
+void psp_s1form_close(void)
+{
+	if (!s1form_on || s1pack_fd() < 0 || !s1reader_idle())
+		return;
+	s1pack_release();
+	s1reader_file = (SceUID)s1pack_fd();
+}
+
+void psp_s1form_wait_idle(void)
+{
+	while (!s1reader_idle())
+		sceKernelDelayThread(500);
+}
+
+void psp_s1form_counts(unsigned int *opens, unsigned int *refused, unsigned int *us, unsigned int *worst_us)
+{
+	*opens = s1form_opens;
+	*refused = s1form_refused;
+	*us = s1form_open_us;
+	*worst_us = s1form_open_worst;
 }
 
 static void s1reader_report(const char *when)
@@ -1634,6 +1709,7 @@ static __attribute__((noinline)) void s1reader_close(void)
 		s1reader_file = -1;
 	}
 	s1reader_shared = 0;
+	s1form_on = 0;
 	/* (the drawbox heap stops on free(NULL)) */
 	if (s1reader_ring)
 		free(s1reader_ring);
@@ -1656,16 +1732,17 @@ static __attribute__((noinline)) void s1reader_open(const char *path, int shared
 	s1reader_file = s1reader_shared ? (SceUID)shared_fd : sceIoOpen(path, PSP_O_RDONLY, 0);
 	if (s1reader_file >= 0)
 		file_bytes = sceIoLseek(s1reader_file, 0, PSP_SEEK_END);
-	if (file_bytes > S1READER_PIECE)
+	/* ("s1form": a pack just made is a header only, and grows with the bake) */
+	if (file_bytes > S1READER_PIECE || (s1form_on && s1reader_file >= 0))
 	{
 		s1reader_ring = calloc(S1READER_SLOTS, sizeof(*s1reader_ring));
-		if (!s1pack_probe_on)
+		if (!s1pack_probe_on && !s1form_on)
 			s1probe_buffer = memalign(64, S1PROBE_BUFFER);
 	}
-	if (s1reader_ring && (s1probe_buffer || s1pack_probe_on))
+	if (s1reader_ring && (s1probe_buffer || s1pack_probe_on || s1form_on))
 	{
 		s1reader_file_bytes = (unsigned int)file_bytes;
-		for (k = 0; k < STICKPROBE_READS; k++)
+		for (k = 0; k < STICKPROBE_READS && !s1form_on; k++)
 			s1probe_pieces[k] = ((unsigned int)k * STICKPROBE_STRIDE % (s1reader_file_bytes - S1READER_PIECE)) &
 				~(S1READER_PIECE - 1u);
 		sceIoChangeAsyncPriority(s1reader_file, ASYNC_PRIORITY);
@@ -1850,7 +1927,7 @@ static __attribute__((noinline)) void s1reader_frame_end(void)
 	/* (a batch still being read is left to finish) */
 	if (s1pack_probe_on)
 		s1packprobe_frame_end();
-	else if (!s1probe_slots && frame && frame % STICKPROBE_FRAMES == 0)
+	else if (!s1form_on && !s1probe_slots && frame && frame % STICKPROBE_FRAMES == 0)
 		s1probe_ask();
 	/* (a ground request held by the frame's cap can start now) */
 	if (s1reader_done != s1reader_asks)
@@ -2462,7 +2539,17 @@ pack that fits (Blood Gulch's) keeps the heap's, for the reason above */
 	/* "s1pack": the pack beside the .pgeo is opened (made, or rebuilt on a
 	mismatch) and its probe writes bsp 0 before the reader opens it */
 	s1pack_probe_on = s1pack_open(path, map_crc);
-	if (s1pack_probe_on)
+	/* "s1form": the same pack and one handle, the bake's writer and the
+	step's reads in place of the probe (s1pack's bsp 0 is a real bsp's) */
+	s1form_opens = s1form_refused = s1form_open_us = s1form_open_worst = 0;
+	if (s1pack_probe_on && psp_keep("s1form"))
+	{
+		s1pack_probe_on = 0;
+		s1form_on = 1;
+		s1reader_open(NULL, s1pack_fd());
+		platform_log("s1form: %s: pack open, reader %s", name, s1reader_thread >= 0 ? "on" : "off");
+	}
+	else if (s1pack_probe_on)
 	{
 		char s1p[128];
 

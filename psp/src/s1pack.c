@@ -42,6 +42,9 @@ static unsigned int *s1pack_table[S1PACK_BSPS];
 static int s1pack_writing = 0, s1pack_failed;
 static unsigned int s1pack_bsp, s1pack_clusters, s1pack_next, s1pack_at, s1pack_section, s1pack_started;
 static unsigned int *s1pack_new_table;
+/* "s1form" (lead 03:5x, open per step read): the path s1pack_open took, for
+s1pack_reopen; empty until an open made or found the pack */
+static char s1pack_kept_path[128];
 
 static unsigned int s1pack_round(unsigned int at)
 {
@@ -92,6 +95,27 @@ int s1pack_fd(void)
 	return (int)s1pack_file;
 }
 
+/* "s1form": the handle let go, the header and tables kept (this map's, which
+only this file writes); s1pack_reopen takes it again without a read or a line */
+void s1pack_release(void)
+{
+	if (s1pack_file >= 0 && !s1pack_writing)
+	{
+		sceIoClose(s1pack_file);
+		s1pack_file = -1;
+	}
+}
+
+int s1pack_reopen(void)
+{
+	if (s1pack_file >= 0)
+		return 1;
+	if (!s1pack_kept_path[0])
+		return 0;
+	s1pack_file = sceIoOpen(s1pack_kept_path, PSP_O_RDWR, 0);
+	return s1pack_file >= 0;
+}
+
 int s1pack_open(const char *pgeo_path, unsigned int map_crc)
 {
 	char path[128];
@@ -100,9 +124,11 @@ int s1pack_open(const char *pgeo_path, unsigned int map_crc)
 	int k, kept = 0;
 
 	s1pack_close();
+	s1pack_kept_path[0] = 0;
 	if (!psp_keep("s1pack"))
 		return 0;
 	s1pack_path(pgeo_path, path, sizeof(path));
+	snprintf(s1pack_kept_path, sizeof(s1pack_kept_path), "%s", path);
 	s1pack_crc = map_crc;
 	s1pack_file = sceIoOpen(path, PSP_O_RDWR, 0);
 	if (s1pack_file < 0)
@@ -133,6 +159,7 @@ int s1pack_open(const char *pgeo_path, unsigned int map_crc)
 		if (s1pack_file < 0)
 		{
 			platform_log("s1pack: %s can't be made (%s)", path, why);
+			s1pack_kept_path[0] = 0;
 			return 0;
 		}
 		platform_log("s1pack: rebuilt: %s (%s, version %d, crc %08x)", why, path, S1PACK_VERSION, map_crc);
