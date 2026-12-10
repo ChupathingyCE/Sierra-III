@@ -151,5 +151,63 @@ class Spans(unittest.TestCase):
         self.assertEqual((other[19], other[21]), (0x02000000, 0x01000000))
 
 
+class FromFiles(unittest.TestCase):
+    """the command over a made-up map: one bsp, one cluster, one lit triangle"""
+
+    def test_command(self):
+        tags, bsp_at = 0x09600000, 0x09A00000
+
+        def put(into, at, form, *values):
+            struct.pack_into('<' + form, into, at, *values)
+
+        tag = bytearray(0x1000)
+        put(tag, 0, 'IiIiiIiII', tags + 0x24, 0, 0, 3, 0, 0, 0, 0, 0x74616773)
+        for i, (group, address) in enumerate(((b'scnr', 0x100), (b'senv', 0x740), (b'bitm', 0x900))):
+            put(tag, 0x24 + 32 * i, 'IIIiIIII', struct.unpack('>I', group)[0], 0, 0, i, tags + 0x90,
+                tags + address, 0, 0)
+        put(tag, 0x100 + 0x5A4, 'iI', 1, tags + 0x700)
+        put(tag, 0x700, 'III', 2048 + len(tag), 0x800, bsp_at)
+        put(tag, 0x740 + 36, 'h2xH', 3, 1)  # an environment shader, alpha tested
+        put(tag, 0x740 + 148, 'i', 2)  # its base map
+        put(tag, 0x900 + 96, 'iI', 2, tags + 0xA00)
+        bsp = bytearray(0x800)
+        put(bsp, 0, 'I', bsp_at + 0x20)
+        put(bsp, 0x20 + 12, 'i', 2)  # the lightmaps' bitmap group
+        put(bsp, 0x20 + 248, 'iI', 1, bsp_at + 0x200)
+        put(bsp, 0x20 + 260, 'iI', 1, bsp_at + 0x220)
+        put(bsp, 0x20 + 308, 'iI', 1, bsp_at + 0x400)
+        put(bsp, 0x200, '3H', 0, 1, 2)
+        put(bsp, 0x220, 'h', 1)  # the lightmap's page
+        put(bsp, 0x220 + 20, 'iI', 1, bsp_at + 0x250)
+        put(bsp, 0x250 + 12, 'i', 1)
+        put(bsp, 0x250 + 18, 'Hii', 0, 0, 1)
+        put(bsp, 0x250 + 176, 'h2xi8xI', 1, 3, bsp_at + 0x360)
+        put(bsp, 0x250 + 196, 'h2xi8xI', 3, 3, bsp_at + 0x370)
+        put(bsp, 0x360, '3I', 0, 0x0C000000, 0)
+        put(bsp, 0x370, '3I', 0, 0x0C000000 + 96, 0)
+        put(bsp, 0x400 + 0x34, 'iI', 1, bsp_at + 0x480)
+        put(bsp, 0x480 + 0x18, 'iI', 1, bsp_at + 0x4B0)
+        head = bytearray(2048)
+        put(head, 0, '4sii4siI', b'daeh', 5, 2048 + len(tag) + len(bsp), b'', 2048, len(tag))
+        vertices = b''.join(struct.pack('<3f12x2f', x, y, 0, x, y) for x, y in ((0, 0), (1, 0), (0, 1))) + bytes(24)
+        pgeo = struct.pack('<16I', 0x4F454750, 1, CRC, len(vertices), *[0] * 12) + vertices
+        ptex = struct.pack('<III', 0x31585450, 1, 20) + struct.pack('<I16x', tags + 0xA02)
+        with tempfile.TemporaryDirectory() as folder:
+            for name, data in (('x.map', head + tag + bsp), ('x.pgeo', pgeo), ('x.ptex', ptex)):
+                with open(os.path.join(folder, name), 'wb') as f:
+                    f.write(data)
+            paths = [os.path.join(folder, n) for n in ('x.map', 'x.pgeo', 'x.s1p')]
+            run = subprocess.run([sys.executable, s1packbake.__file__] + paths, capture_output=True, text=True)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertIn('s1pack: bsp 0 sum slots 1 ', run.stdout)
+            crc, bsps = s1packbake.read_pack(paths[2])
+        self.assertEqual(crc, CRC)
+        record = s1packbake.RECORD.unpack_from(bsps[0][0], 16)
+        # the base map's relief key, the lightmap page's record, drawn (indices in the span)
+        self.assertEqual(record[:5], (0, 0, 1, tags + 0xA02, tags + 0xA00 + 48))
+        self.assertNotEqual(record[6], 0xFFFFFFFF)
+        self.assertEqual((record[8], record[10]), (56, 3))
+
+
 if __name__ == '__main__':
     unittest.main()

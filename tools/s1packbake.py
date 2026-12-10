@@ -137,6 +137,7 @@ FOG_MARK = 0x0FFFFFF0  # S1SPAN_FOG_MARK
 OPAQUE, FOG_PLANE, SEE_THROUGH = 0, 1, 2
 RECORD = struct.Struct('<HBBIIIIIHHI')  # struct drawbox_chunk
 SHADER_ENVIRONMENT = 3
+SCENARIO_BSPS = 0x5A4  # the scenario tag's structure bsps block
 
 # the GE's commands a chunk's list uses (drawbox_level.c's GE_*)
 VADDR, IADDR, PRIM, JUMP, CALL, RET, BASE, VTYPE = 0x01, 0x02, 0x04, 0x08, 0x0A, 0x0B, 0x10, 0x12
@@ -414,7 +415,7 @@ def walls(pstn_path, map_crc):
 def map_bsps(map_path, pgeo_path):
     """yields (bsp number, materials, surfaces, cluster_surfaces, stride) a BSP of the map.
     Offsets are the engine's structs' (structure_bsp_definitions.h)"""
-    from halomap import CacheMap, Defs
+    from halomap import CacheMap
     m = CacheMap(map_path)
     data = m.data
     with open(pgeo_path, 'rb') as f:
@@ -434,8 +435,7 @@ def map_bsps(map_path, pgeo_path):
         return address + 48 * bitmap if 0 <= bitmap < count and address else 0
 
     scenario = m.by_id[m.scenario_id]
-    field = {f.get('name'): x for x, f, _ in Defs().fields('Scenario')}['structure bsps']
-    count, table = struct.unpack_from('<iI', data, m.off(scenario.address) + field)
+    count, table = struct.unpack_from('<iI', data, m.off(scenario.address) + SCENARIO_BSPS)
     for which in range(count):
         start, size, address = struct.unpack_from('<III', data, m.off(table) + 32 * which)
 
