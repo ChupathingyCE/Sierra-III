@@ -2208,7 +2208,9 @@ STEP_LABELS = {
          "render_object_list: an object (definition, LOD pixels, effect)", "after"),
         ("\t\t\t\t\trender_model(\n\t\t\t\t\t\tdefinition->object.model.index,\n\t\t\t\t\t\tlevel_of_detail_pixels,\n",
          "render_model (the object's model)", "before"),
-        ("\t\t\t\t\trender_model(\n\t\t\t\t\t\tdefinition->object.model.index,\n\t\t\t\t\t\tlevel_of_detail_pixels * 0.3f,\n",
+        # anchored on #shadows' guarded form (FIXES_23), so the step stays
+        # above the brace-less if and never becomes its body
+        ("#ifdef HALO_PSP\n\t\t\t\t\tif (!psp_ge_active())\n#endif\n\t\t\t\t\trender_model(\n\t\t\t\t\t\tdefinition->object.model.index,\n\t\t\t\t\t\tlevel_of_detail_pixels * 0.3f,\n",
          "render_model (the object's shadow)", "before"),
         ("\t\t\t\twidgets_render(object_index, data->lighting, &animation);\n", "widgets_render", "before"),
     ],
