@@ -24668,6 +24668,12 @@ static const struct level_stream *drawboxcmp_copy(unsigned int key, int vertex_i
 	return stream;
 }
 
+/* "ramsim" (drawbox_level.c): its windows are drawboxcmp's frame clock */
+unsigned int psp_ge_stream_frame_now(void)
+{
+	return ge_hot.stream_frame;
+}
+
 static void drawboxcmp_count(int accessor, int had_copy, int apart)
 {
 	static const char *const names[2] = {"texcoords", "lighting"};

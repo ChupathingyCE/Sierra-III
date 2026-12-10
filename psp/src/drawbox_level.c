@@ -2841,6 +2841,111 @@ static struct drawbox_material const *material_of_key(unsigned int key, int vert
 	return vertex_index < level.materials[material_last].vertex_count ? &level.materials[material_last] : NULL;
 }
 
+/* "ramsim" (d1-ramsim, sizing d1-ramlight's option C): counting only. Each
+ * lookup that finds its material feeds (vertex_address, index) to four
+ * simulated 4-way LRU caches, tags only, one entry for both accessors, kept
+ * across windows; and to an exact set of the window's distinct pairs (4096
+ * slots, what doesn't fit counted as overflow). A line every 300 frames, on
+ * drawboxcmp's window clock and counted where it counts (after the accessor's
+ * read), so its lookups are drawboxcmp's calls */
+#define RAMSIM_SIZES 4
+#define RAMSIM_WAYS 4
+#define RAMSIM_SMALLEST 256
+#define RAMSIM_ENTRIES (RAMSIM_SMALLEST * 15) /* 256 + 512 + 1024 + 2048 */
+#define RAMSIM_SEEN 4096
+
+struct ramsim_tag
+{
+	unsigned int address; /* 0: empty (material_of_key refuses key 0) */
+	unsigned int index;
+};
+
+static struct ramsim_tag ramsim_cache[RAMSIM_ENTRIES];
+static struct ramsim_tag ramsim_seen[RAMSIM_SEEN];
+static int ramsim_on = -1;
+static unsigned int ramsim_window = 0;
+static struct
+{
+	unsigned long calls[2], reads, found, lit, distinct, overflow, hits[RAMSIM_SIZES];
+} ramsim;
+
+unsigned int psp_ge_stream_frame_now(void);
+
+static void ramsim_feed(struct drawbox_material const *material, int vertex_index)
+{
+	unsigned int address = material->vertex_address, index = (unsigned int)vertex_index;
+	unsigned int hash = address ^ index * 2654435761u;
+	struct ramsim_tag *level_of = ramsim_cache;
+	unsigned int size, probe, slot;
+
+	ramsim.found++;
+	if (material->vertex_lit)
+		ramsim.lit++;
+	hash ^= hash >> 16;
+	hash *= 0x7FEB352Du;
+	hash ^= hash >> 15;
+	for (size = 0; size < RAMSIM_SIZES; size++)
+	{
+		unsigned int entries = RAMSIM_SMALLEST << size;
+		struct ramsim_tag *set = level_of + (hash % (entries / RAMSIM_WAYS)) * RAMSIM_WAYS;
+		int way;
+
+		/* a set is kept most recent first: the way hit, or the last one, goes */
+		for (way = 0; way < RAMSIM_WAYS - 1 && (set[way].address != address || set[way].index != index); way++)
+			;
+		if (set[way].address == address && set[way].index == index)
+			ramsim.hits[size]++;
+		for (; way > 0; way--)
+			set[way] = set[way - 1];
+		set[0].address = address;
+		set[0].index = index;
+		level_of += entries;
+	}
+	for (probe = 0; probe < RAMSIM_SEEN; probe++)
+	{
+		slot = (hash + probe) % RAMSIM_SEEN;
+		if (!ramsim_seen[slot].address)
+		{
+			ramsim_seen[slot].address = address;
+			ramsim_seen[slot].index = index;
+			ramsim.distinct++;
+			return;
+		}
+		if (ramsim_seen[slot].address == address && ramsim_seen[slot].index == index)
+			return;
+	}
+	ramsim.overflow++;
+}
+
+/* every call of either accessor, found or not */
+static void ramsim_call(int accessor)
+{
+	unsigned int frame = psp_ge_stream_frame_now();
+
+	ramsim.calls[accessor]++;
+	if (frame - ramsim_window < 300)
+		return;
+	platform_log("ramsim: frame %u: lookups %lu (texcoords %lu, lighting %lu), stick reads %lu, distinct vertices %lu "
+		"(overflow %lu), hits by size 256 %lu 512 %lu 1024 %lu 2048 %lu, lit share %lu%% (%lu of %lu found)", frame,
+		ramsim.calls[0] + ramsim.calls[1], ramsim.calls[0], ramsim.calls[1], ramsim.reads, ramsim.distinct,
+		ramsim.overflow, ramsim.hits[0], ramsim.hits[1], ramsim.hits[2], ramsim.hits[3],
+		ramsim.found ? ramsim.lit * 100 / ramsim.found : 0, ramsim.lit, ramsim.found);
+	memset(&ramsim, 0, sizeof(ramsim));
+	memset(ramsim_seen, 0, sizeof(ramsim_seen));
+	ramsim_window = frame;
+}
+
+static int ramsim_wanted(void)
+{
+	if (ramsim_on < 0)
+	{
+		ramsim_on = psp_keep("ramsim") != 0;
+		if (ramsim_on)
+			platform_log("ramsim: on (a ramsim: frame line every 300 frames)");
+	}
+	return ramsim_on;
+}
+
 static int vertex_words(struct drawbox_material const *material, int vertex_index, unsigned int offset, void *out,
 	unsigned int size, int lightmap)
 {
@@ -2848,16 +2953,22 @@ static int vertex_words(struct drawbox_material const *material, int vertex_inde
 	unsigned int at = lightmap ? material->vertex_address + stride * (unsigned int)material->vertex_count +
 		8u * (unsigned int)vertex_index : material->vertex_address + stride * (unsigned int)vertex_index;
 
+	if (ramsim_on > 0)
+		ramsim.reads++;
 	return psp_geo_pack_read(at + offset, out, size) == (int)size;
 }
 
-int drawbox_level_get_texcoords(unsigned int key, int vertex_index, float *uv, float *lightmap_uv)
+static int texcoords_read(unsigned int key, int vertex_index, float *uv, float *lightmap_uv)
 {
 	struct drawbox_material const *material = material_of_key(key, vertex_index);
 	float base[2];
 	short texcoord[2];
 
-	if (!material || !vertex_words(material, vertex_index, psp_geo_level_stride() - 8, base, 8, 0))
+	if (!material)
+		return 0;
+	if (ramsim_wanted())
+		ramsim_feed(material, vertex_index);
+	if (!vertex_words(material, vertex_index, psp_geo_level_stride() - 8, base, 8, 0))
 		return 0;
 	if (material->vertex_lit)
 	{
@@ -2873,18 +2984,40 @@ int drawbox_level_get_texcoords(unsigned int key, int vertex_index, float *uv, f
 	return 1;
 }
 
-int drawbox_level_get_vertex_lighting(unsigned int key, int vertex_index, unsigned int *normal, unsigned int *radiosity)
+static int vertex_lighting_read(unsigned int key, int vertex_index, unsigned int *normal, unsigned int *radiosity)
 {
 	struct drawbox_material const *material = material_of_key(key, vertex_index);
 	unsigned int word[1];
 
-	if (!material || !vertex_words(material, vertex_index, 12, word, 4, 0))
+	if (!material)
+		return 0;
+	if (ramsim_wanted())
+		ramsim_feed(material, vertex_index);
+	if (!vertex_words(material, vertex_index, 12, word, 4, 0))
 		return 0;
 	*normal = word[0];
 	*radiosity = 0;
 	if (material->vertex_lit && !vertex_words(material, vertex_index, 0, radiosity, 4, 1))
 		return 0;
 	return 1;
+}
+
+int drawbox_level_get_texcoords(unsigned int key, int vertex_index, float *uv, float *lightmap_uv)
+{
+	int answer = texcoords_read(key, vertex_index, uv, lightmap_uv);
+
+	if (ramsim_wanted())
+		ramsim_call(0);
+	return answer;
+}
+
+int drawbox_level_get_vertex_lighting(unsigned int key, int vertex_index, unsigned int *normal, unsigned int *radiosity)
+{
+	int answer = vertex_lighting_read(key, vertex_index, normal, radiosity);
+
+	if (ramsim_wanted())
+		ramsim_call(1);
+	return answer;
 }
 
 /* d1-lookup: the copy's pointer readers' lookup (level_stream_find's key:
