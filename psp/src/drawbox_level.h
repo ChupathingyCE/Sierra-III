@@ -71,6 +71,9 @@ void psp_ge_level_pass(short const *clusters, long cluster_count);
  * 1 with the words, 0 when the key or index isn't LEVEL's */
 int drawbox_level_get_texcoords(unsigned int key, int vertex_index, float *uv, float *lightmap_uv);
 int drawbox_level_get_vertex_lighting(unsigned int key, int vertex_index, unsigned int *normal, unsigned int *radiosity);
+/* "lightsum": each model's lighting as the game gave it; the line at a shot */
+void drawbox_level_lightsum_model(float const *ambient, int light_count, float const *light0, float const *light1);
+void drawbox_level_lightsum_log(long now);
 /* d1-lookup: the copy's pointer readers' material by the vertices pointer
  * they hold (level_stream_find's key; NULL if none), and a pooled vertex
  * decoded on the CPU: u v x y z, positions from the held origin; 0 when the

@@ -7009,6 +7009,7 @@ static float window_begin_main(const float *position, float z_near, float z_far)
 				psp_screenshot_requested = 1;
 #ifdef PSP_DRAWBOX
 				shot_state_log(now);
+				drawbox_level_lightsum_log(now);
 #endif
 				shots_asked++;
 				shot_run_left--;
@@ -13184,6 +13185,11 @@ void psp_ge_model_begin(const float *node_matrices, int node_matrix_count, float
 	may also hold) */
 	if (!model_switch.read && !psp_on_me())
 		model_switches();
+#ifdef PSP_DRAWBOX
+	/* "lightsum": where the game's call is recorded, not where it's replayed */
+	if (DEFER_RECORDING() && !psp_on_me())
+		drawbox_level_lightsum_model(ambient, light_count, light0, light1);
+#endif
 	if (DEFER_RECORDING() &&
 		defer_model_begin(node_matrices, node_matrix_count, u_scale, v_scale, ambient, light_count, light0, light1))
 		return;
