@@ -89,6 +89,11 @@ void drawbox_level_origin(float origin[3]);
 void drawbox_level_origin_hop(const float held_at[3]);
 /* calls of drawbox_level_origin_hop since the map began, for the 300-frame line */
 unsigned long drawbox_level_hop_count(void);
+/* d1-lightfix-keep: LEVEL's generation, bumped at each bake's entry and each
+ * free, read through the uncached view (the ME's lit-cluster keep clears its
+ * table on a new value); built in both forms. _bump is drawbox_level.c's own */
+unsigned int drawbox_level_bake_count(void);
+void drawbox_level_bake_bump(void);
 /* d1-normals: a pooled vertex's normal, the pack's word as the copy keeps it
  * (stream->normals, psp_ge.c's level_stream_get); 0 when the material isn't
  * pooled or the index is past its pool. d1-heapB: LEVEL holds it as 2 B

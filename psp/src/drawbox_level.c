@@ -840,6 +840,7 @@ void drawbox_level_free(void)
 	 * through DRAWBOX_FREE */
 	int steps = psp_keep("bakesteps");
 
+	drawbox_level_bake_bump();
 	if (steps)
 		platform_log("bakesteps: free, allocated %08x, level at %08x, %u bytes", (unsigned int)level.allocated,
 			(unsigned int)&level, (unsigned int)sizeof(level));
@@ -2211,6 +2212,7 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 	 * material stays unpooled and the old draw takes it (a30's one) */
 	int d1nowidestep = psp_keep("d1nowidestep");
 
+	drawbox_level_bake_bump();
 	if (steps)
 		platform_log("bakesteps: enter bsp %d at %08x, level %08x allocated %08x", (int)bsp_index,
 			(unsigned int)bsp, (unsigned int)&level, (unsigned int)level.allocated);
@@ -3019,4 +3021,23 @@ void drawbox_level_origin_hop(const float held_at[3])
 unsigned long drawbox_level_hop_count(void)
 {
 	return drawbox_level_hops;
+}
+
+/* d1-lightfix-keep (lab briefs/d1_lightfix.md item 4): LEVEL's generation,
+ * bumped at each bake's entry and each free, so the ME's lit-cluster keep
+ * clears its table when LEVEL's pools move. A line of its own, written and
+ * read only through the uncached view: the ME reads it, and a cached
+ * neighbour's write-back can't carry a stale copy over it. Built in both
+ * forms, as the hop count is (the EMPTY form never bakes: it reads 0) */
+static volatile unsigned int drawbox_level_bakes[16] __attribute__((aligned(64)));
+#define DRAWBOX_LEVEL_BAKES (*(volatile unsigned int *)(0x40000000u | (unsigned int)&drawbox_level_bakes[0]))
+
+void drawbox_level_bake_bump(void)
+{
+	DRAWBOX_LEVEL_BAKES = DRAWBOX_LEVEL_BAKES + 1;
+}
+
+unsigned int drawbox_level_bake_count(void)
+{
+	return DRAWBOX_LEVEL_BAKES;
 }
