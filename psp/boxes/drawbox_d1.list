@@ -1,15 +1,13 @@
 # D1's level-side subset of psp/boxes/drawbox.upstream (spec docs/rewrite/draw_box_spec_v0.md section 5, lab; lab briefs/d1_level.md, tasks d1-list, d1-list2; builder2, builder, 2026-12-04; the lead's D1-list ruling, lab decisions.md 2026-12-04 21:1x)
-# deleted: 36 functions, 39756 B (the first block's rows; 31 carry drawbox.upstream's bytes, 5 are '-' and not summed; d1-upstream gave carve_let_go_copies, carve_report and carve_grow their bytes; d1-upkept added slant_collect, slant_decide, slant_hand_over.constprop.0, slant_part_here (1468 B) and angle_sort '-'); emptied: 2 (third block, not summed); bytes are drawbox.upstream's (sierra-build 46171928448, Sierra-III 9b73a794, engine 2e5eac00) [M]
+# deleted: 34 functions, 30240 B (the see-through pair kept, the foreman 2026-12-09 18:05; the first block's rows; 29 carry drawbox.upstream's bytes, 5 are '-' and not summed; d1-upstream gave carve_let_go_copies, carve_report and carve_grow their bytes; d1-upkept added slant_collect, slant_decide, slant_hand_over.constprop.0, slant_part_here (1468 B) and angle_sort '-'); emptied: 2 (third block, not summed); bytes are drawbox.upstream's (sierra-build 46171928448, Sierra-III 9b73a794, engine 2e5eac00) [M]
 # left out as 'stays' 13 rows, 36668 B (second block); of them 11972 B are the five structure_render build rows and 23112 B frame_end_show, whose level parts do go
 # method [D]: call sites read from source at Sierra-III f2565eb6 (psp/src, psp_fixups.py) and engine 2e5eac00 (lab toolbox/callsites.py; lab toolbox/d1listcheck.py checks this file); a call through a pointer or macro isn't seen [U]. Every caller of a deleted row is deleted, emptied, or in the fourth block with the line PSP_DRAWBOX compiles out
 # read as 'the replay's level kind', not as a staying caller: defer_replay's level cases (psp_ge.c:1764, :1770, :1800) and the engine's per-material level entries, which D1's level pass replaces
 # name<TAB>bytes<TAB>unit<TAB>why
 psp_ge_draw_level	860	psp_ge.c	replay level kind; callers: defer_replay's DEFER_DRAW_LEVEL case (:1770); psp_environment_draw (psp_fixups.py:2660, no symbol in the build, from rasterizer_environment_lightmap_draw, fixups 624-731)
 psp_ge_draw_level_body	16088	psp_ge.c	replay level kind; callers: psp_ge_draw_level (:11766)
-psp_ge_queue_level_transparent	896	psp_ge.c	replay level kind; callers: defer_replay's DEFER_QUEUE_LEVEL_TRANSPARENT case (:1800); psp_environment_transparent (fixups 2751, from rasterizer.c, fixups 5563 and 15522). The flush that draws what it queues stays: LEVEL must feed it [U]
-psp_ge_queue_level_transparent_body	8620	psp_ge.c	replay level kind; callers: psp_ge_queue_level_transparent (:20625)
 level_glow_pass	900	psp_ge.c	level kind; callers: draw_level_body (:11691, :11710)
-level_pretouch	388	psp_ge.c	level kind; callers: draw_level (:11758), queue_level_transparent (:20618)
+level_pretouch	388	psp_ge.c	level kind; callers: draw_level (:11758), queue_level_transparent (:20618, compiled out under PSP_DRAWBOX)
 level_layers_follow	484	psp_ge.c	copies' origin move; callers: level_copy_follow (:9878), level_stream_get (:10075)
 level_reach.constprop.0	112	psp_ge.c	copies' origin; callers: level_copy_follow (:9850), level_stream_get (:10056)
 level_stream_get	5184	psp_ge.c	the copies' builder; callers: draw_level_body (:11191), level_pretouch (:11748), queue_level_transparent_body (:20428), stream_room_frame_end (:10167), frame_end_show (:26857)
@@ -47,6 +45,8 @@ angle_sort	-	psp_ge.c	level kind (d1-upkept); inlined (no symbol [M]). Callers: 
 # structure_render_dynamic_triangles_from_indices	692	stays to D2/D3 (decisions 2026-12-04 21:1x): structure_render_build_dynamic_triangles (structure_render.c:390)
 # structure_render_pass	1100	stays to D2/D3 (decisions 2026-12-04 21:1x): structure_render_diffuse_light (:992), structure_render_shadow (:1049); its other 11 sites (:646-:924) are level passes and specular_light
 # structure_render_shadow.constprop.0	120	stays to D2/D3 (decisions 2026-12-04 21:1x): render_object_shadow_end (render_objects.c:943). Section 5's 'the shadow walk's surface build' is its :1040 call
+# psp_ge_queue_level_transparent	896	stays (the foreman, d1-delete 2026-12-09 18:05): LEVEL's see-through path since d1-rd-see (drawbox_see_stream); under PSP_DRAWBOX its level_stream_get fallback and level_pretouch are compiled out, a list LEVEL can't give is dropped, counted on 'drawbox see:'. Callers: defer_replay, psp_environment_transparent (fixups)
+# psp_ge_queue_level_transparent_body	8620	stays with it (same ruling): psp_ge_queue_level_transparent
 # level_model	128	stays: psp_ge_shadow_draw_body (:22530), psp_ge_light_draw_body (:24136), decal_project_copy (:24601), decal_project_draw (:24871), psp_ge_decal_body (:25191)
 # level_matrix	104	stays: level_model (:5357); its other callers (bake_queue_layers, level_transparent_angle, queue_level_transparent_body) go
 # level_stream_find	260	stays: psp_ge_shadow_draw_body (:22332), psp_ge_light_draw_body (:23695), overlay_answers_for (:20133)
@@ -61,7 +61,7 @@ angle_sort	-	psp_ge.c	level kind (d1-upkept); inlined (no symbol [M]). Callers: 
 # psp_ge_level_carve_suspend (:9076)	36	psp_geo_suspend (psp_geo.c:1852)
 #
 # staying callers of deleted rows: caller<TAB>line:callee compiled out under PSP_DRAWBOX<TAB>note (line:callee at Sierra-III 0527b0e6, d1-delete's base; the notes' lines are f2565eb6's)
-# defer_replay	1799:psp_ge_level_detail 1805:psp_ge_draw_level 1835:psp_ge_queue_level_transparent	the replay's level cases; the function stays
+# defer_replay	1799:psp_ge_level_detail 1805:psp_ge_draw_level	the replay's level cases; the function stays (its see-through case stays with the pair)
 # frame_end_show	29857:level_stream_get 29859:level_stream_get 30176:carve_report	also compile out 26878 level_streams_trim, 26879 arena_frame_end, 26880 level_copies_follow, 26882 stream_room_frame_end: the only calls into the functions below marked 'dead'
 # psp_ge_forget_level	18495:stream_free 18496:stream_free 18497:copy_free 18498:copy_free 18499:copy_free 18500:copy_free	the function stays
 # psp_ge_forget_map	18538:carve_close	the function stays

@@ -781,11 +781,9 @@ void psp_ge_widget_texture(unsigned int key);
 void psp_ge_widget_occlusion(int visible);
 void psp_ge_widget_sprite(float const *point, float radius, float scale_x, float scale_y, float rotation,
 	unsigned long color);
-#if !defined(PSP_DRAWBOX) /* d1-delete (drawbox_d1.list) */
 void psp_ge_queue_level_transparent(const void *vertices, int vertex_count, const unsigned short *indices,
 	long triangle_count, unsigned int key, float u_scale, float v_scale, float u_offset, float v_offset, short blend,
 	const float *centroid);
-#endif
 void psp_ge_hud_zoom(float zoom);
 void psp_ge_ui_centered(int centered);
 void psp_ge_ui_space(int width, int height);
@@ -1842,14 +1840,12 @@ static void defer_replay(const defer_word *buffer, unsigned int used, int on_me)
 		case DEFER_WIDGET_SPRITE:
 			psp_ge_widget_sprite(defer_copy_back(w + 5, &rest, 3), w[0].f, w[1].f, w[2].f, w[3].f, w[4].u);
 			break;
-#if !defined(PSP_DRAWBOX)
 		case DEFER_QUEUE_LEVEL_TRANSPARENT:
 			overlay_answers = w[14].i ? (const unsigned char *)(w + 15) : NULL;
 			psp_ge_queue_level_transparent(w[0].p, w[1].i, (const unsigned short *)w[2].p, w[3].i, w[4].u, w[5].f,
 				w[6].f, w[7].f, w[8].f, (short)w[9].i, defer_copy_back(w + 10, &rest, 3));
 			overlay_answers = NULL;
 			break;
-#endif
 		case DEFER_HUD_ZOOM:
 			psp_ge_hud_zoom(w[0].f);
 			break;
@@ -22698,8 +22694,9 @@ static void psp_ge_queue_level_transparent_body(const void *vertices, int vertex
 	/* d1-rd-see: LEVEL's material, its lowest..highest vertices decoded
 	into the frame's list (drawbox_see_stream), origin the held origin. A
 	list LEVEL can't give (not its material, not pooled: wider than the
-	lattice reaches, b30's sea; no list room) takes the old copy as off
-	does, never dropped (d1rdsee3-emu: step 2 drew no sea) */
+	lattice reaches, b30's sea; no list room) is dropped since d1-delete
+	(the foreman 18:05: the old copy's fallback goes with level_stream_get),
+	counted on 'drawbox see:' (missed, past, no room; d1-wide pools the sea) */
 	{
 		unsigned long dbo_m = drawbox_see_missed, dbo_r = drawbox_see_no_room;
 
@@ -22715,11 +22712,10 @@ static void psp_ge_queue_level_transparent_body(const void *vertices, int vertex
 		}
 	}
 	from_level = stream != NULL;
+	(void)from_level;
 #if defined(PSP_SEEDUMP)
 	seesite = 2;
 #endif
-	if (!stream)
-		stream = level_stream_get(vertices, NULL, vertex_count);
 #if defined(PSP_SEEDUMP)
 	seedump_from_level = from_level;
 #endif
@@ -22934,11 +22930,11 @@ void psp_ge_queue_level_transparent(const void *vertices, int vertex_count, cons
 	from LEVEL (drawbox_see_stream), so a copy pretouched here is never found:
 	on c20 11 such sources were built 16-73 times each to frame 300 with no
 	hit, filling the copies' room until copy_alloc let walls 57 and 66 go
-	before their draw at 61. The rare fallback (no list room) takes the old
-	copy unpretouched */
-	if (!drawbox_level_find(vertices))
-#endif
+	before their draw at 61. Since d1-delete there's no old copy at all, so
+	no pretouch (level_pretouch is on drawbox_d1.list) */
+#else
 	level_pretouch(vertices, NULL, vertex_count, key);
+#endif
 	GE_DEFER(defer_queue_level_transparent(vertices, vertex_count, indices, triangle_count, key, u_scale, v_scale,
 		u_offset, v_offset, blend, centroid)); /* build 112: gedefer */
 	GE_BENCH_SKIP();
@@ -30368,7 +30364,7 @@ static void frame_end_show(void)
 				drawbox_see_answer_wide = drawbox_see_answer_past = 0;
 				/* d1-wide part 4: the old path's use in the window */
 				if (dbo_calls || dbo_fb_missed || dbo_fb_no_room || dbo_fb_other)
-					platform_log("drawbox old: %lu level draws asked: %lu copies built, %lu no room, %lu left (copy found, pretouch off or ME busy); see-through fallback to level_stream_get: %lu not LEVEL's, %lu no list room, %lu other",
+					platform_log("drawbox old: %lu level draws asked: %lu copies built, %lu no room, %lu left (copy found, pretouch off or ME busy); see-through lists dropped: %lu not LEVEL's, %lu no list room, %lu other",
 						dbo_calls, dbo_built, level_pretouch_missed, dbo_calls - dbo_built - level_pretouch_missed,
 						dbo_fb_missed, dbo_fb_no_room, dbo_fb_other);
 				dbo_calls = dbo_built = dbo_fb_missed = dbo_fb_no_room = dbo_fb_other = 0;
