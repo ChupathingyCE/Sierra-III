@@ -884,7 +884,19 @@ def compile_one(item):
         extra = extra + ["-flto", "-ffat-lto-objects", "-fno-common"]
     os.makedirs(os.path.dirname(obj), exist_ok=True)
     drawbox = ["-DPSP_DRAWBOX=1"] if DRAWBOX and rel.replace("\\", "/").startswith("psp/src/") else []
+    # PSP_DRAWBOX_SEEFLOAT=1 (d1-rd-see's bisect): the flush draws every
+    # see-through level draw from the scratch floats, as at step 2
+    if drawbox and os.environ.get("PSP_DRAWBOX_SEEFLOAT", "") == "1":
+        drawbox = drawbox + ["-DPSP_DRAWBOX_SEEFLOAT=1"]
+    # PSP_DRAWBOX_HELDEXACT=1 (d1-rd-see's bisect): the held origin follows
+    # the eye exactly (off's ge_eye), a hop every frame it moves
+    if drawbox and os.environ.get("PSP_DRAWBOX_HELDEXACT", "") == "1":
+        drawbox = drawbox + ["-DPSP_DRAWBOX_HELDEXACT=1"]
     extra = extra + drawbox
+    # PSP_SEEDUMP=1 (d1-rd-see's dump, off and on builds alike): psp_ge.c logs
+    # every see-through level call of frames 301 and 601 as queued
+    if os.environ.get("PSP_SEEDUMP", "") == "1" and rel.replace("\\", "/").startswith("psp/src/"):
+        extra = extra + ["-DPSP_SEEDUMP=1"]
     defines = ["-Dmain=halo_main"] if src.endswith("shell/shell_xbox.c") else []
     if src.endswith("psp_bakecheck.c"):
         defines.append("-DPSP_BAKE_FORMAT=%d" % BAKE_FORMAT)
@@ -938,7 +950,9 @@ def compile_one(item):
                ["-DPSP_MP_HOST=1"] if MULTIPLAYER and MP_HOST else []) + (
                pgo_flags(rel) if opt == "-O2" else []) + (
                ["-DPSP_DITHERSHIFT=1"] if DITHERSHIFT and src.endswith("psp_ge.c") else []) + (
-               ["-DPSP_DRAWLIST=1"] if DRAWLIST and src.endswith("psp_ge.c") else []) + drawbox + (
+               ["-DPSP_DRAWLIST=1"] if DRAWLIST and src.endswith("psp_ge.c") else []) + (
+               # d1-rd-see's dump: :895 puts it in extra, which this command never takes
+               ["-DPSP_SEEDUMP=1"] if os.environ.get("PSP_SEEDUMP", "") == "1" and src.endswith("psp_ge.c") else []) + drawbox + (
                ["-DPSP_RECON=1"] if RECON else []) + (
                ["-DPSP_PADPATH=1"] if PADPATH else []) + (
                ["-DPSP_FRAMEPIC=1"] if FRAMEPIC else []) + (

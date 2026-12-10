@@ -29,13 +29,6 @@ void drawbox_level_free(void);
 /* the material matrix table rewritten from a new held origin (spec section 4) */
 void drawbox_level_matrices(float const origin[3]);
 
-/* the held origin moved to held_at (a point of the 8-unit grid; also called
- * once when it is first set): the level's material matrix table is relative
- * to it and is rewritten here */
-void drawbox_level_origin_hop(const float held_at[3]);
-/* calls of drawbox_level_origin_hop since the map began, for the 300-frame line */
-unsigned long drawbox_level_hop_count(void);
-
 /* the level pass (d1-pass; spec section 1, step 2): CALLs the opaque chunks'
  * baked lists of the frame's visible clusters (rendered_clusters' indices) */
 void drawbox_level_pass(short const *clusters, long cluster_count);
@@ -66,5 +59,38 @@ int drawbox_level_drawn(void const *vertex_buffer);
 /* psp_ge.c: the pass as the GE layer's call, written down with the frame's
  * other draws (gedefer) and carried out in their order (d1-pass step 4b) */
 void psp_ge_level_pass(short const *clusters, long cluster_count);
+/* d1-access-a: object lighting's two lookups, answered from LEVEL's material
+ * table and the pack (psp_ge_level_vertex_texcoords and _lighting's answers):
+ * 1 with the words, 0 when the key or index isn't LEVEL's */
+int drawbox_level_get_texcoords(unsigned int key, int vertex_index, float *uv, float *lightmap_uv);
+int drawbox_level_get_vertex_lighting(unsigned int key, int vertex_index, unsigned int *normal, unsigned int *radiosity);
+/* d1-lookup: the copy's pointer readers' material by the vertices pointer
+ * they hold (level_stream_find's key; NULL if none), and a pooled vertex
+ * decoded on the CPU: u v x y z, positions from the held origin; 0 when the
+ * material isn't pooled or the index is past its pool */
+struct drawbox_material;
+struct drawbox_material const *drawbox_level_find(const void *vertices);
+int drawbox_level_decode(struct drawbox_material const *material, int index, float out[5]);
+/* d1-rd-see: a pooled material's draw words (its compact vertices,
+ * DRAWBOX_COMPACT_BYTES each; the texture scale compact_begin's sceGuTexScale
+ * takes; its DRAWBOX_MATRIX_WORDS model matrix words, CALLed) and its vertex
+ * count: 0 when the material isn't pooled. And LEVEL's held origin, the one
+ * drawbox_level_decode's positions are given from (0 until d1-origin) */
+int drawbox_level_draw_words(struct drawbox_material const *material, const void **pool, float uv_scale[2],
+	const unsigned int **matrix_words);
+void drawbox_level_origin(float origin[3]);
+/* d1-origin: the held origin moved to held_at (a point of the 8-unit grid;
+ * also called once when it is first set): the level's material matrix table
+ * is relative to it and is rewritten here (drawbox_level_matrices) */
+void drawbox_level_origin_hop(const float held_at[3]);
+/* calls of drawbox_level_origin_hop since the map began, for the 300-frame line */
+unsigned long drawbox_level_hop_count(void);
+/* d1-normals: a pooled vertex's normal, the pack's word as the copy keeps it
+ * (stream->normals, psp_ge.c's level_stream_get); 0 when the material isn't
+ * pooled or the index is past its pool */
+unsigned int drawbox_level_normal(struct drawbox_material const *material, int index);
+/* d1-rd-shadow: a pooled material's lattice origin, in the world (its pool's
+ * vertex word s is at origin + s / 256 in the world); 0 when not pooled */
+int drawbox_level_compact_origin(struct drawbox_material const *material, float origin[3]);
 
 #endif
