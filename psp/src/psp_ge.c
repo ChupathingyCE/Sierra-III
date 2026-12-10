@@ -3311,10 +3311,13 @@ kind stops LEVEL_RESERVE bytes earlier, so what is drawn before the level
 can't leave it nothing (run 3's 0 level draws). Keep word "nolevelreserve":
 as before */
 enum { KIND_OTHER, KIND_SKY, KIND_LEVEL, KIND_LIGHT, KIND_LEVEL_SEETHROUGH, KIND_MODEL, KIND_SEETHROUGH_QUEUE,
-	KIND_DECAL, KIND_SPRITE, KIND_WIDGET, KIND_SHADOW, KIND_SEETHROUGH_FLUSH, KIND_SCREEN, KIND_HUD, KINDS };
+	KIND_DECAL, KIND_SPRITE, KIND_WIDGET, KIND_SHADOW, KIND_SEETHROUGH_FLUSH, KIND_SCREEN, KIND_HUD,
+	/* "layertrace" only: the level's detail, glow and fog apart from its base */
+	KIND_LEVEL_DETAIL, KIND_LEVEL_GLOW, KIND_LEVEL_FOG, KINDS };
 static const char *const kind_names[KINDS] = { "other", "sky", "level", "lights", "level see-through (stencil bake)",
-	"models", "see-through queued", "decals", "sprites (particles)", "flares", "shadows", "see-through drawn", "screen quads", "HUD" };
-static const char kind_letters[KINDS] = { 'o', 'k', 'L', 'l', 'B', 'M', 'q', 'd', 'p', 'f', 's', 'T', 'Q', 'H' };
+	"models", "see-through queued", "decals", "sprites (particles)", "flares", "shadows", "see-through drawn", "screen quads", "HUD",
+	"level detail", "level glow", "level fog" };
+static const char kind_letters[KINDS] = { 'o', 'k', 'L', 'l', 'B', 'M', 'q', 'd', 'p', 'f', 's', 'T', 'Q', 'H', 'D', 'G', 'F' };
 #define LEVEL_RESERVE 0x18000 /* 96 KB */
 /* The decals' and particles' room. The light pass comes before them in the
 frame, and where many dynamic lights reach a lot of level (a10's lit
@@ -3427,6 +3430,100 @@ static void ge_kind(int kind)
 		level_begun = 1;
 }
 
+/* "layertrace" (d1-layertrace): the level's layers, counted and timed the same
+way on both sides (PSP_DRAWBOX and the old level draw). psp_ge_layer_kind marks
+where a layer's emit starts and ends: the CPU time between two marks goes to
+the layer then running, and the base, detail, glow and fog also change the
+draw's kind, so gebusy2's line times each on the GE (the lights and see-through
+draws have kinds of their own already). Each CPU keeps its own counts on lines
+of its own, only ever added to; the report reads the ME's uncached and prints
+what was added since the last one. drawbox_level.c holds the same numbers.
+Off: one test a mark, no change to the list */
+enum { LT_BASE, LT_DETAIL, LT_GLOW, LT_LIGHTS, LT_SEETHROUGH, LT_FOG, LT_LAYERS };
+enum { LTC_BASE, LTC_DETAIL, LTC_DETAIL_CHUNKS, LTC_GLOW, LTC_LIGHTS, LTC_SEE_LEVEL, LTC_SEE_PARTS, LTC_SEE_DRAWN,
+	LTC_FOG, LTC_COUNTS };
+struct layertrace_side
+{
+	unsigned long long ticks[LT_LAYERS]; /* [0] main CPU, us; [1] ME, cycles */
+	unsigned long counts[LTC_COUNTS];
+	int now; /* the layer running, plus 1; 0 for none */
+	unsigned int mark;
+} __attribute__((aligned(64)));
+static struct layertrace_side layertrace_sides[2];
+static int layertrace_on = -1;
+
+/* the layer running from here on, -1 for none; returns the one before */
+int psp_ge_layer_kind(int layer)
+{
+	static const signed char kinds[LT_LAYERS] = { KIND_LEVEL, KIND_LEVEL_DETAIL, KIND_LEVEL_GLOW, -1, -1, KIND_LEVEL_FOG };
+	struct layertrace_side *side;
+	unsigned int now;
+	int me, was;
+
+	if (__builtin_expect(layertrace_on <= 0, 1))
+		return -1;
+	me = psp_on_me();
+	side = &layertrace_sides[me];
+	now = replay_clock(me);
+	was = side->now - 1;
+	if (was >= 0)
+		side->ticks[was] += now - side->mark;
+	if (layer >= 0 && kinds[layer] >= 0)
+		ge_kind(kinds[layer]);
+	side->now = layer + 1;
+	side->mark = replay_clock(me); /* the kind's change itself in no layer */
+	return was;
+}
+
+void psp_ge_layer_count(int what, unsigned long n)
+{
+	if (layertrace_on > 0)
+		layertrace_sides[psp_on_me()].counts[what] += n;
+}
+
+static void layertrace_report(unsigned int frames)
+{
+	extern float psp_me_cycles_per_us(void);
+	static unsigned long long ticks_before[2][LT_LAYERS];
+	static unsigned long counts_before[2][LTC_COUNTS], counts_all[LTC_COUNTS];
+	float us[LT_LAYERS], n[LTC_COUNTS], rate = psp_me_cycles_per_us();
+	int me, k;
+
+	if (layertrace_on <= 0 || !frames)
+		return;
+	memset(us, 0, sizeof(us));
+	memset(n, 0, sizeof(n));
+	for (me = 0; me < 2; me++)
+	{
+		const volatile struct layertrace_side *side = me ?
+			(const volatile struct layertrace_side *)(0x40000000u | (unsigned int)&layertrace_sides[1]) : &layertrace_sides[0];
+
+		for (k = 0; k < LT_LAYERS; k++)
+		{
+			unsigned long long t = side->ticks[k];
+
+			if (!me || rate > 0.0f)
+				us[k] += (float)(t - ticks_before[me][k]) / (me ? rate : 1.0f) / (float)frames;
+			ticks_before[me][k] = t;
+		}
+		for (k = 0; k < LTC_COUNTS; k++)
+		{
+			unsigned long c = side->counts[k];
+
+			n[k] += (float)(c - counts_before[me][k]) / (float)frames;
+			counts_all[k] += c - counts_before[me][k];
+			counts_before[me][k] = c;
+		}
+	}
+	platform_log("GE: layertrace: CPU us and draws a frame: base %.0f us %.1f; detail %.0f us %.1f draws %.1f chunks; "
+		"glow %.0f us %.1f; lights %.0f us %.1f; see-through %.0f us level %.1f parts %.1f drawn %.1f; fog %.0f us %.1f; "
+		"in all: base %lu detail %lu chunks %lu glow %lu fog %lu",
+		us[LT_BASE], n[LTC_BASE], us[LT_DETAIL], n[LTC_DETAIL], n[LTC_DETAIL_CHUNKS], us[LT_GLOW], n[LTC_GLOW],
+		us[LT_LIGHTS], n[LTC_LIGHTS], us[LT_SEETHROUGH], n[LTC_SEE_LEVEL], n[LTC_SEE_PARTS], n[LTC_SEE_DRAWN],
+		us[LT_FOG], n[LTC_FOG], counts_all[LTC_BASE], counts_all[LTC_DETAIL], counts_all[LTC_DETAIL_CHUNKS],
+		counts_all[LTC_GLOW], counts_all[LTC_FOG]);
+}
+
 static void ge_kinds_frame_begin(void)
 {
 	memset(kind_frame_bytes, 0, sizeof(kind_frame_bytes));
@@ -3458,6 +3555,12 @@ static void ge_kinds_frame_begin(void)
 		light_reserve_on = !psp_keep("nolightreserve");
 	if (pdc_mark < 0)
 		pdc_mark = psp_keep("pdcmark");
+	if (layertrace_on < 0)
+	{
+		layertrace_on = psp_keep("layertrace") ? 1 : 0;
+		if (layertrace_on)
+			platform_log("GE: layertrace on (a layertrace: line every 300 frames; gebusy2 times level detail, glow and fog apart)");
+	}
 }
 
 /* build 107: when the list is full, the smallest models on the screen go
@@ -11429,6 +11532,8 @@ static void submerged_pass(const struct level_stream *stream, const unsigned sho
 	if (eye_height < 0.0f)
 		return;
 	start = ge_clock();
+	int layer = psp_ge_layer_kind(LT_FOG);
+	psp_ge_layer_count(LTC_FOG, 1);
 	/* a draw whose triangles were all cut has no kept range */
 	count = kept_count > 0 ? highest - lowest + 1 : 0;
 	submerged_draws++;
@@ -11444,6 +11549,7 @@ static void submerged_pass(const struct level_stream *stream, const unsigned sho
 		{
 			submerged_dropped++;
 			submerged_us += ge_clock() - start;
+			psp_ge_layer_kind(layer);
 			return;
 		}
 		if (compact)
@@ -11542,13 +11648,14 @@ static void submerged_pass(const struct level_stream *stream, const unsigned sho
 		sceGuDepthFunc(GU_GEQUAL);
 	}
 	submerged_us += ge_clock() - start;
+	psp_ge_layer_kind(layer);
 }
 
 #if !defined(PSP_DRAWBOX) /* d1-delete: level_glow_pass, psp_ge_draw_level_body go (drawbox_d1.list) */
 static void level_glow_pass(const struct level_stream *stream, const unsigned short *draw, long kept_count,
 	struct cut_store *pieces, int cut_count, float slope, int textured)
 {
-	int which, begun = 0;
+	int which, begun = 0, layer = -1;
 
 	if (level_glow_off < 0)
 	{
@@ -11564,6 +11671,7 @@ static void level_glow_pass(const struct level_stream *stream, const unsigned sh
 			continue;
 		if (!begun)
 		{
+			layer = psp_ge_layer_kind(LT_GLOW);
 			/* over the triangles the base pass drew (depth equal), as the
 			base's own: its coordinates and its level of detail */
 			sceGuEnable(GU_TEXTURE_2D);
@@ -11583,6 +11691,7 @@ static void level_glow_pass(const struct level_stream *stream, const unsigned sh
 		sceGuColor(0xFF000000 | level_glow_color[which]);
 		draw_pass_angled(stream->base, draw, (int)kept_count * 3, pieces, cut_count, 0, slope, 0);
 		level_glow_passes++;
+		psp_ge_layer_count(LTC_GLOW, 1);
 	}
 	if (!begun)
 		return;
@@ -11595,6 +11704,7 @@ static void level_glow_pass(const struct level_stream *stream, const unsigned sh
 	sceGuColor(0xFFFFFFFF);
 	if (!textured)
 		sceGuDisable(GU_TEXTURE_2D);
+	psp_ge_layer_kind(layer);
 }
 
 static void psp_ge_draw_level_body(const void *vertices, const void *lightmap_vertices, int vertex_count,
@@ -12067,6 +12177,8 @@ static void psp_ge_draw_level_body(const void *vertices, const void *lightmap_ve
 			int pass;
 			float far = fog_far < DETAIL_FAR ? fog_far : DETAIL_FAR;
 			float near = fog_near < DETAIL_NEAR ? fog_near : DETAIL_NEAR;
+			int layer = psp_ge_layer_kind(LT_DETAIL);
+			unsigned long passes_before = detail_passes;
 
 			/* build 56: the detail maps a level and a half blurrier. They
 			tile tens of times across a surface, and the GE's choice of level
@@ -12161,6 +12273,9 @@ static void psp_ge_draw_level_body(const void *vertices, const void *lightmap_ve
 			sceGuFog(fog_near, fog_far, fog_color);
 			sceGuDepthMask(GU_FALSE);
 			sceGuDepthFunc(GU_GEQUAL);
+			psp_ge_layer_count(LTC_DETAIL, detail_passes - passes_before);
+			psp_ge_layer_count(LTC_DETAIL_CHUNKS, detail_passes != passes_before);
+			psp_ge_layer_kind(layer);
 		}
 		level_detail_us += probe_clock() - probe_mark;
 		level_glow_pass(stream, draw, kept_count, &pieces_store, cut_count, base_slope, 1);
@@ -12256,7 +12371,11 @@ void psp_ge_draw_level(const void *vertices, const void *lightmap_vertices, int 
 	unsigned int start = ge_clock();
 
 	ge_category = GE_SKIP_LEVEL;
+	int layer = psp_ge_layer_kind(LT_BASE);
+	unsigned long drawn_before = draws_this_frame;
 	psp_ge_draw_level_body(vertices, lightmap_vertices, vertex_count, indices, triangle_count, color, base_key, lightmap_key, alpha_tested);
+	psp_ge_layer_count(LTC_BASE, draws_this_frame - drawn_before);
+	psp_ge_layer_kind(layer);
 	ge_category = 0;
 	ge_entry_us[0] += ge_clock() - start;
 }
@@ -12283,7 +12402,9 @@ void psp_ge_level_pass(const short *clusters, long cluster_count)
 	unsigned int start = ge_clock();
 
 	ge_category = GE_SKIP_LEVEL;
+	int layer = psp_ge_layer_kind(LT_BASE); /* the pass marks its own layers inside */
 	drawbox_level_pass(clusters, cluster_count);
+	psp_ge_layer_kind(layer);
 	ge_category = 0;
 	ge_entry_us[0] += ge_clock() - start;
 }
@@ -12501,7 +12622,7 @@ void psp_ge_level_chunk_glow(const void *shader, const unsigned int colors[2], c
 {
 	const unsigned short *draw = kept ? kept : indices;
 	unsigned int count = kept ? kept_count : index_count, at;
-	int which, begun = 0;
+	int which, begun = 0, layer = -1;
 
 	if (level_glow_off < 0)
 	{
@@ -12522,6 +12643,7 @@ void psp_ge_level_chunk_glow(const void *shader, const unsigned int colors[2], c
 			continue;
 		if (!begun)
 		{
+			layer = psp_ge_layer_kind(LT_GLOW);
 			sceGuSendCommandi(0x1e /* texture */, 1);
 			sceGuTexFunc(GU_TFX_MODULATE, GU_TCC_RGB);
 			sceGuTexWrap(GU_REPEAT, GU_REPEAT);
@@ -12542,6 +12664,7 @@ void psp_ge_level_chunk_glow(const void *shader, const unsigned int colors[2], c
 			sceGuDrawArray(GU_TRIANGLES, GU_TEXTURE_32BITF | GU_VERTEX_32BITF | GU_TRANSFORM_3D, (int)corner_count, NULL,
 				corners);
 		level_glow_passes++;
+		psp_ge_layer_count(LTC_GLOW, 1);
 	}
 	if (!begun)
 		return;
@@ -12553,6 +12676,7 @@ void psp_ge_level_chunk_glow(const void *shader, const unsigned int colors[2], c
 	sceGuDepthMask(GU_FALSE);
 	sceGuDepthFunc(GU_GEQUAL);
 	sceGuColor(0xFFFFFFFF);
+	psp_ge_layer_kind(layer);
 }
 
 /* d1-wide cause 2: submerged_pass (the planar fog below the plane) for one of
@@ -12615,6 +12739,8 @@ void psp_ge_level_chunk_submerged(const unsigned short *indices, unsigned int in
 		submerged_us += ge_clock() - start;
 		return;
 	}
+	int layer = psp_ge_layer_kind(LT_FOG);
+	psp_ge_layer_count(LTC_FOG, 1);
 	if (vertices)
 		shorts = list_take((int)(vertices * sizeof(*shorts)));
 	if (corner_count)
@@ -12623,6 +12749,7 @@ void psp_ge_level_chunk_submerged(const unsigned short *indices, unsigned int in
 	{
 		submerged_dropped++;
 		submerged_us += ge_clock() - start;
+		psp_ge_layer_kind(layer);
 		return;
 	}
 	for (i = 0; i < vertices + corner_count; i++)
@@ -12701,6 +12828,7 @@ void psp_ge_level_chunk_submerged(const unsigned short *indices, unsigned int in
 	sceGuDepthMask(GU_FALSE);
 	sceGuDepthFunc(GU_GEQUAL);
 	submerged_us += ge_clock() - start;
+	psp_ge_layer_kind(layer);
 }
 
 /* d1-wide round 11 (H5): whether the old draw turns the dither off for a
@@ -20264,7 +20392,10 @@ void psp_ge_queue_transparent(void *vertices, int vertex_count, int uncompressed
 	ge_kind(KIND_SEETHROUGH_QUEUE); /* build 103 */
 	unsigned int start = ge_clock();
 
+	int layer = psp_ge_layer_kind(LT_SEETHROUGH);
 	psp_ge_queue_transparent_body(vertices, vertex_count, uncompressed, indices, index_count, strip, key, u_scale, v_scale, u_offset, v_offset, blend, centroid);
+	psp_ge_layer_count(LTC_SEE_PARTS, 1);
+	psp_ge_layer_kind(layer);
 	seethrough_next_tint = 0xFFFFFFFF; /* build 116: this call's tint is used */
 	seethrough_next_shader = 0;
 	seethrough_next_doubled = 0;
@@ -22942,7 +23073,11 @@ void psp_ge_queue_level_transparent(const void *vertices, int vertex_count, cons
 	seedump_stream = NULL;
 #endif
 
+	int layer = psp_ge_layer_kind(LT_SEETHROUGH);
+	unsigned long level_drawn_before = level_transparent_draws;
 	psp_ge_queue_level_transparent_body(vertices, vertex_count, indices, triangle_count, key, u_scale, v_scale, u_offset, v_offset, blend, centroid);
+	psp_ge_layer_count(LTC_SEE_LEVEL, level_transparent_draws - level_drawn_before);
+	psp_ge_layer_kind(layer);
 #if defined(PSP_SEEDUMP)
 	seedump_note(vertices, vertex_count, indices, triangle_count, key, u_scale, v_scale, blend, seedump_first);
 #endif
@@ -23407,7 +23542,11 @@ static void transparent_flush(void)
 	/* mekinds: the record so far to its own kind, the flush to its own */
 	if (timed && replay_timing_kind >= 0)
 		replay_kinds_add(replay_timing_side, replay_timing_kind, &replay_timing_mark);
+	int layer = psp_ge_layer_kind(LT_SEETHROUGH);
+	unsigned long flushed_before = transparent_drawn;
 	transparent_flush_body();
+	psp_ge_layer_count(LTC_SEE_DRAWN, transparent_drawn - flushed_before);
+	psp_ge_layer_kind(layer);
 	if (timed)
 		replay_kinds_add(replay_timing_side, REPLAY_FLUSH, &replay_timing_mark);
 	ge_kind(kind);
@@ -27366,7 +27505,11 @@ void psp_ge_light_draw(const void *vertices, int vertex_count, const unsigned sh
 	light_call_start = start; /* 119c's probe */
 	light_post_start = 0;
 	memcpy(position, light.position, sizeof(position));
+	int layer = psp_ge_layer_kind(LT_LIGHTS);
+	unsigned long lit_before = lights_drawn;
 	psp_ge_light_draw_body(vertices, vertex_count, indices, triangle_count, base_key);
+	psp_ge_layer_count(LTC_LIGHTS, lights_drawn - lit_before);
+	psp_ge_layer_kind(layer);
 	memcpy(light.position, position, sizeof(position));
 	end = ge_clock();
 	if (light_post_start)
@@ -30264,6 +30407,7 @@ static void frame_end_show(void)
 			ge_kinds_report(); /* build 103 */
 			CENSUS(census_report());
 			replay_kinds_report(300); /* mekinds */
+			layertrace_report(300);
 			ge_reads_report(frames); /* build 115 */
 			vm_report(); /* build 116 */
 			/* build 112: every 300 frames, with the skinning plans' heap */

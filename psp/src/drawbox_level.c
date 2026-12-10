@@ -147,6 +147,13 @@ unsigned int psp_ge_fog_color_now(void);
 void psp_ge_fog_dist_now(float *near_d, float *far_d);
 extern real periodic_function_evaluate(short function, real input);
 void psp_ge_level_glow_colors(void const *shader, float const *primary, float const *secondary, unsigned int out[2]);
+/* "layertrace": psp_ge.c's layer marks and counts, its numbers */
+int psp_ge_layer_kind(int layer);
+void psp_ge_layer_count(int what, unsigned long n);
+#define LT_DETAIL 1
+#define LTC_BASE 0
+#define LTC_DETAIL 1
+#define LTC_DETAIL_CHUNKS 2
 void psp_ge_level_chunk_glow(void const *shader, unsigned int const colors[2], float const uv_scale[2],
 	float const uv_offset[2], void const *base_pool, unsigned short const *indices, unsigned int index_count, unsigned short const *kept,
 	unsigned int kept_count, void const *corners, unsigned int corner_count);
@@ -1672,8 +1679,12 @@ void drawbox_level_pass(short const *clusters, long cluster_count)
 			{
 				if (chunk_detail_near(chunk, material, frame->far_d))
 				{
+					int layer = psp_ge_layer_kind(LT_DETAIL);
 					int drawn = detail_chunk(chunk, material, frame, fog_restore, base->dither_det);
 
+					psp_ge_layer_count(LTC_DETAIL, (unsigned long)drawn);
+					psp_ge_layer_count(LTC_DETAIL_CHUNKS, drawn > 0);
+					psp_ge_layer_kind(layer);
 					pass_counts.detail_chunks += drawn > 0;
 					pass_counts.detail_draws += (unsigned long)drawn;
 				}
@@ -1710,6 +1721,7 @@ void drawbox_level_pass(short const *clusters, long cluster_count)
 			submerged_chunk(chunk, material, base->dither_sub);
 		}
 	}
+	psp_ge_layer_count(LTC_BASE, calls);
 	if (calls)
 	{
 		/* the lists' base offset and level mode back to the frame's */
