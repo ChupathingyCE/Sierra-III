@@ -4351,10 +4351,20 @@ static void **seelet_owner = NULL;
 static void seelayer_note(int layer, int wall, unsigned int key, unsigned int tris, unsigned int skipped,
 	unsigned int kept, unsigned int cut);
 #endif
+#ifdef PSP_DRAWBOX
+/* "gecontent" (s1f-src round 10, below): what both CPUs read, uncached: [0]
+on, [1] its heap block, [2] this frame saves a shot, [3] the frame list's
+start, [4] drawbox_level's live mallocs */
+static unsigned int gecontent_head[16] __attribute__((aligned(64)));
+#define GECONTENT_HEAD ((volatile unsigned int *)((unsigned int)gecontent_head | 0x40000000u))
+#endif
 static void list_cached_frame_start(int in_vram)
 {
 #if defined(PSP_SEEDUMP)
 	seege_frame_start(); /* the frame list's real start (show3_room moves gu_list->start) */
+#endif
+#ifdef PSP_DRAWBOX
+	GECONTENT_HEAD[3] = (unsigned int)gu_list->start & 0x0FFFFFFFu;
 #endif
 	if (list_all_cached < 0)
 		list_all_cached = psp_keep("listcachedall") && !psp_keep("gemeon") && !psp_keep("listuncached");
@@ -5082,6 +5092,26 @@ static volatile int boot_frozen = 0;
 /* the buffer being drawn (relative to VRAM), swapped each frame */
 static void *draw_buffer = (void *)0;
 static unsigned long frames = 0, draws_this_frame = 0, triangles_this_frame = 0;
+#ifdef PSP_DRAWBOX
+/* s1f-src round 12 (under "gecontent"): the swaps counted, a load's frames
+apart from the game's, and the buffer the level pass drew into on the last
+shot's frame; screenshot() prints them */
+static unsigned int flips_all, flips_load, flips_since_load, flips_level_fbp;
+
+static void flip_count(int loading)
+{
+	flips_all++;
+	if (loading)
+	{
+		flips_load++;
+		flips_since_load = 0;
+		return;
+	}
+	if (!flips_since_load++ && flips_load && GECONTENT_HEAD[0])
+		(platform_log)("flip: load frames ended at frame %lu flips %u loadflips %u draw %08x", frames, flips_all,
+			flips_load, (unsigned int)draw_buffer);
+}
+#endif
 
 /* the frame in hand, for log lines that name one (phasemark, psp_platform.c) */
 unsigned long psp_ge_frame_number(void)
@@ -5227,6 +5257,9 @@ static float planar_far = 0.0f;
 static unsigned int planar_color = 0;
 static int planar_fog_off = -1;
 static unsigned long planar_fog_windows = 0;
+#ifdef PSP_DRAWBOX
+static void shot_state_log(long now); /* "shotstate", below the screen flash */
+#endif
 
 /* build 114: "drawdistN" (B9): the far clip at N world units outside
 cutscenes, the fog closing at it (render.c, psp_fixups.py FIXES_114); 0 off */
@@ -6842,6 +6875,9 @@ static void show3_ask(void)
 	psp_display_hold = 1;
 	draw_buffer = sceGuSwapBuffers();
 	psp_display_hold = 0;
+#ifdef PSP_DRAWBOX
+	flip_count(0);
+#endif
 	show2_asked = 1;
 	sceKernelWakeupThread(inflight_thread);
 }
@@ -7004,6 +7040,10 @@ static float window_begin_main(const float *position, float z_near, float z_far)
 			if (shot_run_left > 0)
 			{
 				psp_screenshot_requested = 1;
+#ifdef PSP_DRAWBOX
+				shot_state_log(now);
+				drawbox_level_lightsum_log(now);
+#endif
 				shots_asked++;
 				shot_run_left--;
 			}
@@ -12583,6 +12623,520 @@ void psp_ge_draw_level(const void *vertices, const void *lightmap_vertices, int 
 #endif /* d1-delete: level_pretouch, psp_ge_draw_level */
 
 #ifdef PSP_DRAWBOX
+/* "gesum" (s1f-src round 9, H17: a10 after a reload draws differently while
+play, the frame-wide state and object lighting are equal): the GE words the
+level pass sends, walked as the GE reads them (CALLs and JUMPs followed) right
+after the pass wrote them, by whichever CPU wrote them: per command id how
+many and a sum of the arguments, printed for each frame that takes a shot.
+Addresses move with placement, so only 16 bits go in: a vertex or index
+address (0x01, 0x02) off the CALLed list it is in, a texture or CLUT one
+(0xA0-0xB1) its low 16; BASE, JUMP and CALL are counted only. All of it is
+read and written uncached */
+struct gesum_acc
+{
+	unsigned int on, passes, words, unended, count[256], sum[256];
+};
+static unsigned int gesum_mem[(sizeof(struct gesum_acc) / 4 + 15) & ~15u] __attribute__((aligned(64)));
+#define GESUM ((volatile struct gesum_acc *)((unsigned int)gesum_mem | 0x40000000u))
+
+/* the main CPU's, before any replay asks */
+static void gesum_settle(void)
+{
+	static int asked = 0;
+
+	if (asked)
+		return;
+	asked = 1;
+	sceKernelDcacheWritebackInvalidateRange(gesum_mem, sizeof(gesum_mem));
+	GESUM->on = psp_keep("gesum") != 0;
+}
+
+static void __attribute__((noinline, cold)) gesum_walk(unsigned int from, unsigned int to)
+{
+	volatile struct gesum_acc *acc = GESUM;
+	unsigned int view = to & 0x40000000u, at = from & 0x0FFFFFFFu, stop = to & 0x0FFFFFFFu, base = 0, walked = 0;
+	unsigned int list_low = (unsigned int)display_list & 0x0FFFFFFFu, list_high = list_low + (unsigned int)display_list_size;
+	unsigned int back[8], list_at[8];
+	int depth = 0, ended = 0;
+
+	while (walked < 200000u)
+	{
+		unsigned int word, cmd, arg, full, kept;
+
+		if (depth == 0 && at == stop)
+		{
+			ended = 1;
+			break;
+		}
+		if (!((at >= 0x08000000u && at < 0x0C000000u) || (at >= 0x04000000u && at < 0x04200000u)))
+			break;
+		word = *(volatile const unsigned int *)(at | (depth == 0 || (at >= list_low && at < list_high) ? view : 0x40000000u));
+		walked++;
+		at += 4;
+		cmd = word >> 24;
+		arg = word & 0xFFFFFFu;
+		full = ((base & 0x0F0000u) << 8) | arg;
+		kept = arg;
+		if (cmd == 0x01 || cmd == 0x02)
+			kept = (depth ? full - list_at[depth - 1] : full) & 0xFFFFu;
+		else if (cmd >= 0xA0 && cmd <= 0xB1)
+			kept = arg & 0xFFFFu;
+		else if (cmd == 0x08 || cmd == 0x09 || cmd == 0x0A || cmd == 0x10)
+			kept = 0;
+		acc->count[cmd]++;
+		acc->sum[cmd] += kept;
+		if (cmd == 0x10)
+			base = arg;
+		else if (cmd == 0x08)
+			at = full & ~3u;
+		else if (cmd == 0x0A)
+		{
+			if (depth == 8)
+				break;
+			back[depth] = at;
+			at = list_at[depth] = full & ~3u;
+			depth++;
+		}
+		else if (cmd == 0x0B)
+		{
+			if (depth == 0)
+				break;
+			at = back[--depth];
+		}
+		else if (cmd == 0x0C || cmd == 0x0F)
+			break;
+	}
+	acc->passes++;
+	acc->words += walked;
+	acc->unended += !ended;
+}
+
+/* the main CPU's, once the frame's list is finished; shot: this frame's
+picture is saved. Lines of 20 ids (a log line is cut at 512) */
+static void __attribute__((noinline, cold)) gesum_frame_end(int shot)
+{
+	volatile struct gesum_acc *acc = GESUM;
+	int k;
+
+	if (!acc->on)
+		return;
+	if (shot)
+	{
+		static int shots = 0;
+		char line[480];
+		int used = 0, ids = 0, part = 0;
+
+		for (k = 0; k < 256; k++)
+		{
+			if (acc->count[k])
+			{
+				used += snprintf(line + used, sizeof(line) - used, " %02x:%u:%08x", k, acc->count[k], acc->sum[k]);
+				ids++;
+			}
+			if (ids == 20 || (k == 255 && (ids || !part)))
+			{
+				line[used] = 0;
+				platform_log("gesum: shot %d part %d passes %u words %u unended %u%s", shots, part, acc->passes,
+					acc->words, acc->unended, line);
+				used = ids = 0;
+				part++;
+			}
+		}
+		shots++;
+	}
+	acc->passes = acc->words = acc->unended = 0;
+	for (k = 0; k < 256; k++)
+		acc->count[k] = acc->sum[k] = 0;
+}
+
+/* "gecontent" (s1f-src round 10: the level pass's GE words are equal on a
+clean and a wrong picture, so what they point at, or what they inherit): for
+each frame that takes a shot, one line with, for the level pass,
+vtx, idx (H18): how many vertices and indices its PRIMs read, and a hash of
+  their bytes (the vertex type's fields, not its padding);
+addr, none (H19): its vertex, index and texture addresses found in one of
+  drawbox_level's live mallocs (hash of the malloc's number and the offset),
+  and those in none (hash of their low 16 bits);
+tex, clut (H20): the textures its PRIMs draw with (level 0, buffer width x
+  height) and the CLUTs it loads, and a hash of their bytes;
+stNN (H21): the GE state at the pass's first word, ids NN to NN+1f: how many
+  are set and a hash of each one's last argument, addresses and jumps left
+  out. It is read off the lists (last frame's walked whole at its end, then
+  this frame's up to the pass), not asked of the GE, which has not got there
+  yet when the word is written;
+bad: reads outside RAM and VRAM. Uncached throughout.
+Round 11 (st80 alone differs): a line for each id 0x80-0x9f set at the pass's
+first word, "gest80: shot S id II arg A ...": its last argument, how many
+frames back the word that set it was written (age 0: this frame's list), the
+CALL depth, that list's start (the frame's, or the CALL's target), the word's
+byte offset from it, and the words around it, the setting one in brackets */
+struct gecontent_set
+{
+	unsigned int frame, depth, list, offset, word[5];
+};
+
+struct gecontent
+{
+	unsigned int state[256]; /* 0x80000000 | the id's last argument */
+	unsigned int vaddr, iaddr, texture_new;
+	unsigned int passes, words, unended, bad;
+	unsigned int n[6], h[6]; /* vtx idx addr none tex clut */
+	unsigned int st_n[8], st_h[8];
+	/* ids 0x80-0x9f: who set each last, and both as the pass found them */
+	unsigned int frames, pass_frame, pass_value[32];
+	struct gecontent_set set[32], pass_set[32];
+};
+
+const unsigned int *drawbox_level_live_mallocs(void);
+
+static int gecontent_in_ram(unsigned int at, unsigned int bytes)
+{
+	return (at >= 0x08000000u && at < 0x0C000000u && bytes <= 0x0C000000u - at) ||
+		(at >= 0x04000000u && at < 0x04200000u && bytes <= 0x04200000u - at);
+}
+
+static unsigned int gecontent_mix(unsigned int hash, unsigned int value)
+{
+	return (hash ^ value) * 16777619u;
+}
+
+static void gecontent_bytes(struct gecontent *g, int which, unsigned int at, unsigned int bytes)
+{
+	const volatile unsigned char *from;
+	unsigned int hash = g->h[which], k;
+
+	at &= 0x0FFFFFFFu;
+	if (!gecontent_in_ram(at, bytes))
+	{
+		g->bad++;
+		return;
+	}
+	from = (const volatile unsigned char *)(at | 0x40000000u);
+	for (k = 0; k < bytes; k++)
+		hash = gecontent_mix(hash, from[k]);
+	g->h[which] = hash;
+}
+
+static void gecontent_place(struct gecontent *g, unsigned int address)
+{
+	const volatile unsigned int *table = (const volatile unsigned int *)GECONTENT_HEAD[4];
+	unsigned int k;
+
+	address &= 0x0FFFFFFFu;
+	for (k = 0; table && k < table[0]; k++)
+	{
+		unsigned int offset = address - (table[4 + 3 * k] & 0x0FFFFFFFu);
+
+		if (offset < table[5 + 3 * k]) /* a free slot has 0 bytes */
+		{
+			g->n[2]++;
+			g->h[2] = gecontent_mix(gecontent_mix(g->h[2], table[6 + 3 * k]), offset);
+			return;
+		}
+	}
+	g->n[3]++;
+	g->h[3] = gecontent_mix(g->h[3], address & 0xFFFFu);
+}
+
+/* a PRIM: the texture it draws with (once a bind), its indices and vertices;
+then the address moves on as the GE moves it */
+static void __attribute__((noinline, cold)) gecontent_prim(struct gecontent *g, unsigned int count, int content)
+{
+	unsigned int type = g->state[0x12] & 0xFFFFFFu;
+	unsigned int field[5], per[5], at[5], size = 0, largest = 1, morphs = ((type >> 18) & 7) + 1;
+	unsigned int index_kind = (type >> 11) & 3, index_size = index_kind == 3 ? 4 : index_kind;
+	unsigned int color = (type >> 2) & 7, k, i, m;
+
+	/* weights, texture coordinates, color, normal, position, each aligned to
+	its own element */
+	per[0] = (type >> 9) & 3;
+	field[0] = ((type >> 14) & 7) + 1;
+	per[1] = type & 3;
+	field[1] = 2;
+	per[2] = color == 7 ? 3 : color >= 4 ? 2 : 0;
+	field[2] = 1;
+	per[3] = (type >> 5) & 3;
+	field[3] = 3;
+	per[4] = (type >> 7) & 3;
+	field[4] = 3;
+	for (k = 0; k < 5; k++)
+	{
+		unsigned int element = per[k] == 3 ? 4 : per[k];
+
+		at[k] = 0;
+		if (!element)
+		{
+			field[k] = 0;
+			continue;
+		}
+		size = (size + element - 1) & ~(element - 1);
+		at[k] = size;
+		field[k] *= element;
+		size += field[k];
+		if (element > largest)
+			largest = element;
+	}
+	size = (size + largest - 1) & ~(largest - 1);
+
+	if (content && g->texture_new && (g->state[0x1E] & 1))
+	{
+		unsigned int shape = g->state[0xB8], format = g->state[0xC3] & 0xF;
+		unsigned int bits = format == 3 || format == 7 ? 32 : format == 4 || format == 8 ? 4 :
+			format == 5 || format == 9 || format == 10 ? 8 : 16;
+		unsigned int width = g->state[0xA8] & 0x7FF, height = 1u << ((shape >> 8) & 0xF);
+		unsigned int address = (g->state[0xA0] & 0xFFFFF0u) | ((g->state[0xA8] & 0x0F0000u) << 8);
+
+		if (!width)
+			width = 1u << (shape & 0xF);
+		g->texture_new = 0;
+		g->n[4]++;
+		gecontent_bytes(g, 4, address, width * height * bits / 8);
+	}
+	for (i = 0; content && i < count; i++)
+	{
+		unsigned int vertex = i;
+
+		if (index_kind)
+		{
+			unsigned int from = (g->iaddr + i * index_size) & 0x0FFFFFFFu;
+
+			if (!gecontent_in_ram(from, index_size))
+			{
+				g->bad++;
+				break;
+			}
+			if (index_kind == 1)
+				vertex = *(const volatile unsigned char *)(from | 0x40000000u);
+			else if (index_kind == 2)
+				vertex = *(const volatile unsigned short *)(from | 0x40000000u);
+			else
+				vertex = *(const volatile unsigned int *)(from | 0x40000000u);
+			g->n[1]++;
+			g->h[1] = gecontent_mix(g->h[1], vertex);
+		}
+		g->n[0]++;
+		for (m = 0; m < morphs; m++)
+			for (k = 0; k < 5; k++)
+				if (field[k])
+					gecontent_bytes(g, 0, g->vaddr + (vertex * morphs + m) * size + at[k], field[k]);
+	}
+	if (index_kind)
+		g->iaddr += count * index_size;
+	else
+		g->vaddr += count * size * morphs;
+}
+
+/* the word at "at" set an id 0x80-0x9f, in the list that starts at "list" */
+static void __attribute__((noinline, cold)) gecontent_who(struct gecontent *g, unsigned int id, unsigned int at,
+	unsigned int list, int depth, unsigned int view)
+{
+	struct gecontent_set *set = &g->set[id - 0x80];
+	int k;
+
+	set->frame = g->frames;
+	set->depth = (unsigned int)depth;
+	set->list = list;
+	set->offset = at - list;
+	for (k = 0; k < 5; k++)
+	{
+		unsigned int near = at + (unsigned int)((k - 2) * 4);
+
+		set->word[k] = gecontent_in_ram(near, 4) ? *(volatile const unsigned int *)(near | view) : 0;
+	}
+}
+
+/* walked as gesum_walk walks, but past a SIGNAL's END; content: read what the
+words point at. 1 if it got to stop */
+static int __attribute__((noinline, cold)) gecontent_walk(struct gecontent *g, unsigned int from, unsigned int stop,
+	unsigned int view, int content)
+{
+	unsigned int at = from & 0x0FFFFFFFu, walked = 0, last = 0;
+	unsigned int list_low = (unsigned int)display_list & 0x0FFFFFFFu, list_high = list_low + (unsigned int)display_list_size;
+	unsigned int back[8], target[8];
+	int depth = 0;
+
+	stop &= 0x0FFFFFFFu;
+	while (walked < 400000u)
+	{
+		unsigned int word, cmd, arg, full, word_view;
+
+		if (depth == 0 && at == stop)
+			return 1;
+		if (!gecontent_in_ram(at, 4))
+			break;
+		word_view = depth == 0 || (at >= list_low && at < list_high) ? view : 0x40000000u;
+		word = *(volatile const unsigned int *)(at | word_view);
+		walked++;
+		if (content)
+			g->words++;
+		at += 4;
+		cmd = word >> 24;
+		arg = word & 0xFFFFFFu;
+		full = ((g->state[0x10] & 0x0F0000u) << 8) | arg;
+		g->state[cmd] = 0x80000000u | arg;
+		if (cmd - 0x80u < 32u)
+			gecontent_who(g, cmd, at - 4, depth ? target[depth - 1] : GECONTENT_HEAD[3], depth, word_view);
+		if (cmd == 0x01)
+		{
+			g->vaddr = full;
+			if (content)
+				gecontent_place(g, full);
+		}
+		else if (cmd == 0x02)
+		{
+			g->iaddr = full;
+			if (content)
+				gecontent_place(g, full);
+		}
+		else if (cmd == 0x04)
+			gecontent_prim(g, arg & 0xFFFFu, content);
+		else if (cmd == 0xA0 || cmd == 0xB8 || cmd == 0xC3)
+			g->texture_new = 1;
+		else if (cmd == 0xA8)
+		{
+			g->texture_new = 1;
+			if (content)
+				gecontent_place(g, (g->state[0xA0] & 0xFFFFFFu) | ((arg & 0x0F0000u) << 8));
+		}
+		else if (cmd == 0xC4 && content)
+		{
+			g->n[5]++;
+			gecontent_bytes(g, 5, (g->state[0xB0] & 0xFFFFF0u) | ((g->state[0xB1] & 0x0F0000u) << 8), (arg & 0x3F) * 32);
+		}
+		else if (cmd == 0x08)
+			at = full & ~3u;
+		else if (cmd == 0x0A)
+		{
+			if (depth == 8)
+				break;
+			target[depth] = full & 0x0FFFFFFCu;
+			back[depth++] = at;
+			at = full & ~3u;
+		}
+		else if (cmd == 0x0B)
+		{
+			if (depth == 0)
+				break;
+			at = back[--depth];
+		}
+		else if (cmd == 0x0F || (cmd == 0x0C && last != 0x0E))
+			break;
+		last = cmd;
+	}
+	return 0;
+}
+
+/* the level pass, right after it wrote its words from..to */
+static void __attribute__((noinline, cold)) gecontent_pass(unsigned int from, unsigned int to)
+{
+	struct gecontent *g = (struct gecontent *)GECONTENT_HEAD[1];
+	unsigned int view = to & 0x40000000u, k;
+
+	g->unended += !gecontent_walk(g, GECONTENT_HEAD[3], from, view, 0);
+	if (!g->passes) /* the frame's first level pass, as the line's */
+	{
+		g->pass_frame = g->frames;
+		for (k = 0; k < 32; k++)
+		{
+			g->pass_value[k] = g->state[0x80 + k];
+			g->pass_set[k] = g->set[k];
+		}
+	}
+	for (k = 0; k < 256; k++)
+	{
+		/* addresses, jumps and ends: placement's, not state */
+		if (!g->state[k] || k == 0x01 || k == 0x02 || (k >= 0x08 && k <= 0x0C) || k == 0x0F || k == 0x10 ||
+				k == 0x13 || k == 0x14 || (k >= 0xA0 && k <= 0xA7) || k == 0xB0 || k == 0xB1)
+			continue;
+		g->st_n[k >> 5]++;
+		g->st_h[k >> 5] = gecontent_mix(gecontent_mix(g->st_h[k >> 5], k),
+			k >= 0xA8 && k <= 0xAF ? g->state[k] & 0xFFFFu : g->state[k]);
+	}
+	g->texture_new = 1;
+	g->unended += !gecontent_walk(g, from, to, view, 1);
+	g->passes++;
+}
+
+/* the main CPU's, before any replay asks */
+static void gecontent_settle(void)
+{
+	extern volatile int psp_screenshot_requested;
+	static int asked = 0;
+
+	if (!asked)
+	{
+		unsigned int bytes = (sizeof(struct gecontent) + 63) & ~63u;
+		char *raw;
+
+		asked = 1;
+		sceKernelDcacheWritebackInvalidateRange(gecontent_head, sizeof(gecontent_head));
+		raw = psp_keep("gecontent") ? malloc(bytes + 64) : NULL;
+		if (raw)
+		{
+			void *block = (void *)(((unsigned int)raw + 63) & ~63u);
+
+			memset(block, 0, bytes);
+			sceKernelDcacheWritebackInvalidateRange(block, bytes);
+			GECONTENT_HEAD[1] = (unsigned int)block | 0x40000000u;
+			GECONTENT_HEAD[0] = 1;
+			platform_log("gecontent: on");
+		}
+	}
+	if (GECONTENT_HEAD[0])
+	{
+		GECONTENT_HEAD[2] = (unsigned int)psp_screenshot_requested;
+		GECONTENT_HEAD[4] = (unsigned int)drawbox_level_live_mallocs();
+	}
+}
+
+/* the main CPU's, once the frame's list is finished at end: the whole list
+walked into the state, then the shot's line */
+static void __attribute__((noinline, cold)) gecontent_frame_end(int shot, unsigned int end)
+{
+	static const char *const name[6] = { "vtx", "idx", "addr", "none", "tex", "clut" };
+	static int shots = 0;
+	struct gecontent *g;
+	int k;
+
+	if (!GECONTENT_HEAD[0])
+		return;
+	g = (struct gecontent *)GECONTENT_HEAD[1];
+	gecontent_walk(g, GECONTENT_HEAD[3], end, 0x40000000u, 0);
+	if (shot)
+	{
+		char line[480];
+		int used = 0;
+
+		for (k = 0; k < 6; k++)
+			used += snprintf(line + used, sizeof(line) - used, " %s:%u:%08x", name[k], g->n[k], g->h[k]);
+		used += snprintf(line + used, sizeof(line) - used, " bad:%u:0", g->bad);
+		for (k = 0; k < 8; k++)
+			used += snprintf(line + used, sizeof(line) - used, " st%02x:%u:%08x", k * 32, g->st_n[k], g->st_h[k]);
+		platform_log("gecontent: shot %d part 0 passes %u words %u unended %u%s", shots, g->passes, g->words,
+			g->unended, line);
+		/* round 12: 0x9c, the frame buffer pointer at the level pass's first
+		word; all ones with no level pass this frame */
+		flips_level_fbp = g->passes ? g->pass_value[0x9c - 0x80] & 0xFFFFFFu : 0xFFFFFFFFu;
+		for (k = 0; g->passes && k < 32; k++)
+		{
+			const struct gecontent_set *set = &g->pass_set[k];
+
+			if (g->pass_value[k])
+				platform_log("gest80: shot %d id %02x arg %06x age %u depth %u list %08x off %x words %08x %08x "
+					"[%08x] %08x %08x", shots, 0x80 + k, g->pass_value[k] & 0xFFFFFFu, g->pass_frame - set->frame,
+					set->depth, set->list, set->offset, set->word[0], set->word[1], set->word[2], set->word[3],
+					set->word[4]);
+		}
+		shots++;
+	}
+	g->frames++;
+	g->passes = g->words = g->unended = g->bad = 0;
+	for (k = 0; k < 6; k++)
+		g->n[k] = g->h[k] = 0;
+	for (k = 0; k < 8; k++)
+		g->st_n[k] = g->st_h[k] = 0;
+}
+
 /* d1-pass step 4b: the draw box's level pass (drawbox_level_pass: the visible
 clusters' opaque chunks, CALLs to their baked lists), called once a window by
 structure_render_lightmaps before the old lightmap draws (psp_fixups.py,
@@ -12594,7 +13148,11 @@ void psp_ge_level_pass(const short *clusters, long cluster_count)
 	/* fault 1: the slots and switches set here, on the main CPU as the pass
 	is written down (or carried out at once), never in a replay */
 	if (!PSP_ME_WORK() && !defer_replaying)
+	{
+		gesum_settle();
+		gecontent_settle();
 		drawbox_level_pass_prepare(clusters, cluster_count);
+	}
 	GE_DEFER(defer_level_pass(clusters, cluster_count));
 	GE_BENCH_SKIP();
 	if (!frame_open || !clusters || cluster_count <= 0 || list_full())
@@ -12604,7 +13162,12 @@ void psp_ge_level_pass(const short *clusters, long cluster_count)
 
 	ge_category = GE_SKIP_LEVEL;
 	int layer = psp_ge_layer_kind(LT_BASE); /* the pass marks its own layers inside */
+	unsigned int list_from = (unsigned int)gu_list->current;
 	drawbox_level_pass(clusters, cluster_count);
+	if (GESUM->on)
+		gesum_walk(list_from, (unsigned int)gu_list->current);
+	if (GECONTENT_HEAD[0] && GECONTENT_HEAD[2])
+		gecontent_pass(list_from, (unsigned int)gu_list->current);
 	psp_ge_layer_kind(layer);
 	ge_category = 0;
 	ge_entry_us[0] += ge_clock() - start;
@@ -13178,6 +13741,11 @@ void psp_ge_model_begin(const float *node_matrices, int node_matrix_count, float
 	may also hold) */
 	if (!model_switch.read && !psp_on_me())
 		model_switches();
+#ifdef PSP_DRAWBOX
+	/* "lightsum": where the game's call is recorded, not where it's replayed */
+	if (DEFER_RECORDING() && !psp_on_me())
+		drawbox_level_lightsum_model(ambient, light_count, light0, light1);
+#endif
 	if (DEFER_RECORDING() &&
 		defer_model_begin(node_matrices, node_matrix_count, u_scale, v_scale, ambient, light_count, light0, light1))
 		return;
@@ -27740,6 +28308,30 @@ where the Xbox's only lifts what is darker than it. Keep word
 
 static unsigned long flashes_drawn = 0;
 static int flash_nearest = -1;
+#ifdef PSP_DRAWBOX
+static short flash_last_type;
+static float flash_last_intensity, flash_last_argb[4];
+
+/* "shotstate" (s1f-src round 7: a10 after a reload draws the whole view
+lighter on one side): the frame-wide draw state as each shot is asked for, the
+last frame's. Fog as the GE has it, the planar and below-the-plane fog, the
+clear colour, the last model's ambient, and the last screen flash drawn (the
+game's fades come through it) with how many have been drawn */
+static void __attribute__((noinline, cold)) shot_state_log(long now)
+{
+	static int on = -1;
+
+	if (on < 0)
+		on = psp_keep("shotstate");
+	if (!on)
+		return;
+	platform_log("shotstate: game %ld fog %.2f %.2f %06x changes %lu planar %.2f %06x clear %06x sub %06x %.3f "
+		"ambient %08x flashes %lu last %d %.3f argb %.3f %.3f %.3f %.3f", now, fog_near, fog_far, fog_color & 0xFFFFFF,
+		fog_changes, planar_far, planar_color & 0xFFFFFF, window_clear_color & 0xFFFFFF, submerged_color,
+		submerged_density, model_ambient, flashes_drawn, (int)flash_last_type, flash_last_intensity, flash_last_argb[0],
+		flash_last_argb[1], flash_last_argb[2], flash_last_argb[3]);
+}
+#endif
 
 /* a flash colour channel as a byte, clamped */
 static unsigned int flash_byte(float value)
@@ -27757,6 +28349,11 @@ void psp_ge_screen_flash(short type, float intensity, float const *argb)
 	if (!frame_open || type <= 0 || intensity <= 0.0f || list_full())
 		return;
 	transparent_flush();
+#ifdef PSP_DRAWBOX
+	flash_last_type = type;
+	flash_last_intensity = intensity;
+	memcpy(flash_last_argb, argb, sizeof(flash_last_argb));
+#endif
 	a = argb[0] * intensity; r = argb[1] * intensity; g = argb[2] * intensity; b = argb[3] * intensity;
 	color = ((unsigned int)PSP_CLAMP_255((int)(a * 255.0f)) << 24) | (PSP_CLAMP_255((int)(b * 255.0f)) << 16) |
 		(PSP_CLAMP_255((int)(g * 255.0f)) << 8) | PSP_CLAMP_255((int)(r * 255.0f));
@@ -29648,6 +30245,9 @@ void psp_ge_loading_frame(const struct psp_loading_view *view)
 	if (loading_shots > 0 && loading_frames % (unsigned long)loading_shots == 1)
 		screenshot();
 	draw_buffer = sceGuSwapBuffers();
+#ifdef PSP_DRAWBOX
+	flip_count(1);
+#endif
 }
 
 /* the settle (phase 1): over the level's first view, inside its open frame
@@ -29787,6 +30387,24 @@ static void screenshot(void)
 		sceIoDclose(folder);
 	}
 	snprintf(path, sizeof(path), PSP_DATA_ROOT "/shots/shot%03d_t%d.bmp", number, (int)seconds);
+#ifdef PSP_DRAWBOX
+	if (GECONTENT_HEAD[0])
+	{
+		/* s1f-src round 12: src, what this shot reads; draw, the swap's draw
+		buffer now; shown, what the display scans; level, where the level pass
+		of the last gecontent shot drew. src and draw and level are offsets in
+		VRAM but src, an address */
+		extern long psp_game_time_peek(void);
+		void *shown = NULL;
+		int width = 0, format = 0;
+
+		sceDisplayGetFrameBuf(&shown, &width, &format, 0);
+		(platform_log)("flip: shot%03d frame %lu time %ld flips %u loadflips %u sinceload %u src %08x asked %08x draw %08x "
+			"shown %08x level %06x", number, show_frame_number, psp_game_time_peek(), flips_all, flips_load,
+			flips_since_load, (unsigned int)frame, (unsigned int)shot_buffer, (unsigned int)draw_buffer,
+			(unsigned int)shown, flips_level_fbp);
+	}
+#endif
 #if defined(PSP_SEEDUMP)
 	/* which stream frame a shot shows, to set it beside the dump's 301 and 601 */
 	platform_log("seedump: shot%03d stream_frame %u frames %lu", number, (unsigned int)ge_hot.stream_frame, frames);
@@ -30146,7 +30764,12 @@ static void show_picture(int show3)
 	if (show3)
 		psp_display_release(); /* (the swap's pointers moved at the ask) */
 	else
+	{
 		draw_buffer = sceGuSwapBuffers();
+#ifdef PSP_DRAWBOX
+		flip_count(0);
+#endif
+	}
 	frame_end_us[1] += sceKernelGetSystemTimeLow() - mark;
 	/* build 118: how long each frame stayed on the screen, in display
 	refreshes (60 a second): frames are shown at refreshes, so a frame
@@ -30239,6 +30862,10 @@ static void frame_end_show(void)
 		shot before this one is shown */
 		show_shot = psp_screenshot_requested;
 		psp_screenshot_requested = 0;
+#ifdef PSP_DRAWBOX
+		gesum_frame_end(show_shot);
+		gecontent_frame_end(show_shot, (unsigned int)gu_list->current);
+#endif
 		/* geshow2: the GE's tail waited out and the frame shown by the
 		forwarding thread, while this thread goes on; the rest here is the
 		game thread's (the tables the record path reads) */

@@ -32,6 +32,9 @@ struct structure_bsp;
 void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index) { (void)bsp; (void)bsp_index; }
 void drawbox_level_free(void) {}
 void drawbox_level_release(void) {}
+void drawbox_level_lightsum_model(float const *ambient, int light_count, float const *light0, float const *light1)
+{ (void)ambient; (void)light_count; (void)light0; (void)light1; }
+void drawbox_level_lightsum_log(long now) { (void)now; }
 void drawbox_level_glow_time(float seconds) { (void)seconds; }
 void drawbox_level_pass(short const *clusters, long cluster_count) { (void)clusters; (void)cluster_count; }
 void drawbox_level_pass_prepare(short const *clusters, long cluster_count) { (void)clusters; (void)cluster_count; }
@@ -77,6 +80,105 @@ int drawbox_level_compact_origin(struct drawbox_material const *material, float 
  * free with allocated 0 never returned; skipping it, the bake ran on to its
  * exitat), so the unit never hands free a null */
 #define DRAWBOX_FREE(p) do { if (p) free(p); } while (0)
+
+/* "fill0" / "fillff" (s1f-src round 8, H15: a10's picture after a reload
+ * moves with timing or layout, an unwritten read?): every block this unit
+ * mallocs is filled with 0x00 or 0xFF before its first use */
+static unsigned long drawbox_filled_mallocs, drawbox_filled_bytes; /* printed at each shot */
+static int drawbox_filled_with = -1;
+
+/* "gecontent" (s1f-src round 10, H19): this unit's live mallocs, for psp_ge.c
+ * to place the level pass's addresses in, uncached: [0] slots used, [1]
+ * mallocs made, [2] not kept (no slot), then from [4] (start, bytes, the
+ * malloc's number) a slot; 0 bytes is a free one */
+#define DRAWBOX_LIVE_SLOTS 1023
+static unsigned int *drawbox_live;
+
+const unsigned int *drawbox_level_live_mallocs(void)
+{
+	return drawbox_live;
+}
+
+static void drawbox_live_add(void *block, size_t bytes)
+{
+	unsigned int k;
+
+	drawbox_live[1]++;
+	for (k = 0; k < drawbox_live[0] && drawbox_live[5 + 3 * k]; k++)
+		;
+	if (k == DRAWBOX_LIVE_SLOTS)
+	{
+		drawbox_live[2]++;
+		return;
+	}
+	drawbox_live[4 + 3 * k] = (unsigned int)block;
+	drawbox_live[5 + 3 * k] = (unsigned int)bytes;
+	drawbox_live[6 + 3 * k] = drawbox_live[1];
+	if (k == drawbox_live[0])
+		drawbox_live[0] = k + 1;
+}
+
+static void *drawbox_fill_malloc(size_t bytes)
+{
+	int psp_keep(const char *name);
+	void platform_log(const char *format, ...);
+	void sceKernelDcacheWritebackInvalidateRange(const void *p, unsigned int size);
+	static int fill = -2, track = -1;
+	void *block = malloc(bytes);
+
+	if (track == -1)
+	{
+		unsigned int size = ((4 + 3 * DRAWBOX_LIVE_SLOTS) * 4 + 63) & ~63u;
+		char *raw;
+
+		track = psp_keep("gecontent") != 0;
+		raw = track ? malloc(size + 64) : NULL;
+		if (raw)
+		{
+			void *table = (void *)(((unsigned int)raw + 63) & ~63u);
+
+			memset(table, 0, size);
+			sceKernelDcacheWritebackInvalidateRange(table, size);
+			drawbox_live = (unsigned int *)((unsigned int)table | 0x40000000u);
+		}
+	}
+	if (block && drawbox_live)
+		drawbox_live_add(block, bytes);
+	if (fill == -2)
+	{
+		fill = psp_keep("fill0") ? 0x00 : psp_keep("fillff") ? 0xFF : -1;
+		if (fill >= 0)
+			platform_log("s1fill: drawbox_level's mallocs filled with 0x%02x", fill);
+	}
+	if (block && fill >= 0)
+	{
+		memset(block, fill, bytes);
+		drawbox_filled_with = fill;
+		drawbox_filled_mallocs++;
+		drawbox_filled_bytes += bytes;
+	}
+	return block;
+}
+/* (the engine's headers make malloc a macro, debug_malloc: the call above
+ * went through it, so free still finds its header) */
+#undef malloc
+#define malloc(bytes) drawbox_fill_malloc(bytes)
+
+static void drawbox_live_free(void *block)
+{
+	unsigned int k;
+
+	for (k = 0; drawbox_live && block && k < drawbox_live[0]; k++)
+		if (drawbox_live[5 + 3 * k] && drawbox_live[4 + 3 * k] == (unsigned int)block)
+		{
+			drawbox_live[5 + 3 * k] = 0;
+			break;
+		}
+	free(block);
+}
+/* (likewise the engine's free, debug_free) */
+#undef free
+#define free(block) drawbox_live_free(block)
 
 /* d1-heapB: LEVEL's normal, 2 B a vertex: the pack's 11:11:10 word unpacked
  * (psp_ge.c's unpack_normal), put on the octahedron (|x|+|y|+|z| = 1, the
@@ -3895,12 +3997,33 @@ static int s1form_bake(short bsp_index, unsigned int bake_start)
 		sceKernelDcacheWritebackRange(&level, sizeof(level));
 		for (c = 0; c < count; c++)
 			total += s1step.span_at[2 * c + 1];
+		/* round 7 (H11): the hit gives the main thread up once, no wait */
+		if (psp_keep("s1formyield"))
+		{
+			extern int sceKernelDelayThread(unsigned int us);
+
+			sceKernelDelayThread(0);
+			platform_log("s1form: bsp %d yielded once (s1formyield)", (int)bsp_index);
+		}
 		if (psp_keep("s1formwait"))
 		{
 			extern int sceKernelDelayThread(unsigned int us);
 
 			sceKernelDelayThread(total / 10);
 			platform_log("s1form: bsp %d waited us %u (s1formwait)", (int)bsp_index, total / 10);
+		}
+		/* round 8 (H14, a race at the load): the wait at three lengths */
+		{
+			unsigned int ms = psp_keep("s1wait50") ? 50 : psp_keep("s1wait500") ? 500 :
+				psp_keep("s1wait2000") ? 2000 : 0;
+
+			if (ms)
+			{
+				extern int sceKernelDelayThread(unsigned int us);
+
+				sceKernelDelayThread(ms * 1000);
+				platform_log("s1form: bsp %d waited ms %u (s1wait)", (int)bsp_index, ms);
+			}
 		}
 		if (psp_keep("s1formhold"))
 		{
@@ -4915,6 +5038,63 @@ static int vertex_words(struct drawbox_material const *material, int vertex_inde
 	}
 }
 
+/* "lightsum"(s1f-src round 8, H16: after the reload the whole view darkens,
+ * characters too, with the frame-wide state equal): what object lighting got
+ * since the last shot. The level's vertex data it read (object_lights.c via
+ * the two lookups below) and the lighting it gave each model, each as a count
+ * and a 32-bit sum of per-item hashes, so the order doesn't matter */
+static struct
+{
+	unsigned long lookups, failed, models;
+	unsigned int level_sum, model_sum;
+} lightsum;
+
+static int lightsum_on(void)
+{
+	static int on = -1;
+
+	if (on < 0)
+		on = psp_keep("lightsum") != 0;
+	return on;
+}
+
+static unsigned int lightsum_hash(unsigned int hash, void const *data, unsigned int bytes)
+{
+	unsigned char const *at = (unsigned char const *)data;
+
+	while (bytes--)
+		hash = (hash ^ *at++) * 16777619u;
+	return hash;
+}
+
+void drawbox_level_lightsum_model(float const *ambient, int light_count, float const *light0, float const *light1)
+{
+	unsigned int hash = 2166136261u;
+
+	if (!lightsum_on())
+		return;
+	if (ambient)
+		hash = lightsum_hash(hash, ambient, 3 * sizeof(float));
+	if (light_count > 0 && light0)
+		hash = lightsum_hash(hash, light0, 6 * sizeof(float));
+	if (light_count > 1 && light1)
+		hash = lightsum_hash(hash, light1, 6 * sizeof(float));
+	lightsum.models++;
+	lightsum.model_sum += hash;
+}
+
+void drawbox_level_lightsum_log(long now)
+{
+	if (!lightsum_on())
+		return;
+	platform_log("lightsum: game %ld bsp %d level lookups %lu failed %lu sum %08x models %lu sum %08x", now,
+		(int)level.bsp_index, lightsum.lookups, lightsum.failed, lightsum.level_sum, lightsum.models, lightsum.model_sum);
+	memset(&lightsum, 0, sizeof(lightsum));
+	if (drawbox_filled_with >= 0)
+		platform_log("s1fill: game %ld 0x%02x mallocs filled %lu bytes %lu", now, drawbox_filled_with,
+			drawbox_filled_mallocs, drawbox_filled_bytes);
+}
+
 /* a miss reads everything either reader asks: the base record's normal (at 12)
  * and uv (its last 8 bytes) in one read where they're 20 bytes apart or less,
  * and a vertex-lit material's 8-byte lightmap record (radiosity, then uv) */
@@ -5255,7 +5435,7 @@ static struct lightcache_entry const *lightcache_get(unsigned int key, int verte
 	return set;
 }
 
-int drawbox_level_get_texcoords(unsigned int key, int vertex_index, float *uv, float *lightmap_uv)
+static int get_texcoords(unsigned int key, int vertex_index, float *uv, float *lightmap_uv)
 {
 	struct drawbox_material const *material;
 	int hit;
@@ -5287,7 +5467,24 @@ int drawbox_level_get_texcoords(unsigned int key, int vertex_index, float *uv, f
 	return 1;
 }
 
-int drawbox_level_get_vertex_lighting(unsigned int key, int vertex_index, unsigned int *normal, unsigned int *radiosity)
+int drawbox_level_get_texcoords(unsigned int key, int vertex_index, float *uv, float *lightmap_uv)
+{
+	int got = get_texcoords(key, vertex_index, uv, lightmap_uv);
+
+	if (lightsum_on())
+	{
+		unsigned int hash = lightsum_hash(2166136261u, &vertex_index, sizeof(vertex_index));
+
+		if (got)
+			hash = lightsum_hash(lightsum_hash(hash, uv, 8), lightmap_uv, 8);
+		lightsum.lookups++;
+		lightsum.failed += !got;
+		lightsum.level_sum += hash;
+	}
+	return got;
+}
+
+static int get_vertex_lighting(unsigned int key, int vertex_index, unsigned int *normal, unsigned int *radiosity)
 {
 	struct drawbox_material const *material;
 	int hit;
@@ -5323,6 +5520,23 @@ int drawbox_level_get_vertex_lighting(unsigned int key, int vertex_index, unsign
 	*normal = entry->normal;
 	*radiosity = entry->radiosity;
 	return 1;
+}
+
+int drawbox_level_get_vertex_lighting(unsigned int key, int vertex_index, unsigned int *normal, unsigned int *radiosity)
+{
+	int got = get_vertex_lighting(key, vertex_index, normal, radiosity);
+
+	if (lightsum_on())
+	{
+		unsigned int hash = lightsum_hash(2166136261u ^ 1u, &vertex_index, sizeof(vertex_index));
+
+		if (got)
+			hash = lightsum_hash(lightsum_hash(hash, normal, 4), radiosity, 4);
+		lightsum.lookups++;
+		lightsum.failed += !got;
+		lightsum.level_sum += hash;
+	}
+	return got;
 }
 
 /* d1-lookup: the copy's pointer readers' lookup (level_stream_find's key:
