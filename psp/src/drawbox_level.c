@@ -59,9 +59,6 @@ int drawbox_level_unheld_used(struct drawbox_material const *material, const uns
 { (void)material; (void)indices; (void)reader; return (int)index_count; }
 int drawbox_level_s1readers(void) { return 0; }
 int drawbox_level_s1readers_for(struct drawbox_material const *material) { (void)material; return 0; }
-int drawbox_level_s1test(void) { return 0; }
-int drawbox_level_decode_block(struct drawbox_material const *material, int index, float out[5])
-{ (void)material; (void)index; (void)out; return 0; }
 void drawbox_level_origin(float origin[3]) { origin[0] = origin[1] = origin[2] = 0.0f; }
 unsigned int drawbox_level_normal(struct drawbox_material const *material, int index) { (void)material; (void)index; return 0; }
 int drawbox_level_compact_origin(struct drawbox_material const *material, float origin[3], float *step)
@@ -2988,11 +2985,6 @@ static unsigned long s1readers_number_bytes;
  * material from the block, never a home. Set in s1readers_homes_take (main
  * thread), written back for the ME */
 static int s1seeblock;
-/* s1-readers (10), round 7 test words (foreman 09:3x, H4-H6): 1 "s1bakeswap"
- * the shadow and light wall bake swap done, its stream read from the block;
- * 2 "s1lightblock" shadow and light read every material from the block;
- * "s1allblock" both and s1seeblock. Set with s1seeblock */
-static int s1testwords;
 
 static int s1readers_on(void)
 {
@@ -3231,22 +3223,10 @@ static void s1readers_homes_take(short bsp_index)
 	}
 	sceKernelDcacheWritebackRange(level.materials, (unsigned int)level.material_count * sizeof *level.materials);
 	sceKernelDcacheWritebackRange(&s1readers, sizeof(s1readers)); /* s1-readers (4): set for the ME */
-	s1seeblock = psp_keep("s1seeblock") || psp_keep("s1allblock"); /* s1-readers (9), (10) */
-	s1testwords = (psp_keep("s1bakeswap") || psp_keep("s1allblock") ? 1 : 0) |
-		(psp_keep("s1lightblock") || psp_keep("s1allblock") ? 2 : 0);
+	s1seeblock = psp_keep("s1seeblock"); /* s1-readers (9) */
 	sceKernelDcacheWritebackRange(&s1seeblock, sizeof(s1seeblock));
-	sceKernelDcacheWritebackRange(&s1testwords, sizeof(s1testwords));
 	if (s1seeblock)
 		platform_log("s1seeblock: bsp %d see and answer read the block", (int)bsp_index);
-	if (s1testwords)
-		platform_log("s1testwords: bsp %d bakeswap %d lightblock %d", (int)bsp_index, s1testwords & 1,
-			(s1testwords >> 1) & 1);
-}
-
-/* s1-readers (10): the round 7 test words' bits (s1testwords), 0 when off */
-int drawbox_level_s1test(void)
-{
-	return s1readers_on() ? s1testwords : 0;
 }
 
 /* s1-readers (2): placed chunk n's pool numbers into the home table (set:
@@ -6250,14 +6230,14 @@ int drawbox_level_s1readers_for(struct drawbox_material const *material)
 	return s1readers_on() && material && material->drawn && !s1seeblock;
 }
 
-static int drawbox_level_decode_at(struct drawbox_material const *material, int index, float out[5], int block)
+int drawbox_level_decode(struct drawbox_material const *material, int index, float out[5])
 {
 	short const *c;
 	int axis;
 
 	if (!material || material->base_at == DRAWBOX_NONE || index < 0 || index >= material->count)
 		return 0;
-	if (!block)
+	if (s1readers_on() && material->drawn && !s1seeblock) /* s1-readers (8): drawn 0 reads its block pool; (9) */
 	{
 		/* s1-readers (3): from its home in a held span, never the block */
 		c = (short const *)s1readers_home_vertex(material, (unsigned int)index);
@@ -6271,19 +6251,6 @@ static int drawbox_level_decode_at(struct drawbox_material const *material, int 
 	for (axis = 0; axis < 3; axis++)
 		out[2 + axis] = material->compact_origin[axis] + (float)c[2 + axis] * material->step - level.origin[axis];
 	return 1;
-}
-
-int drawbox_level_decode(struct drawbox_material const *material, int index, float out[5])
-{
-	/* s1-readers (8): drawn 0 reads its block pool; (9) under s1seeblock all do */
-	return drawbox_level_decode_at(material, index, out,
-		!(s1readers_on() && material && material->drawn && !s1seeblock));
-}
-
-/* s1-readers (10): always the block pool (a reader the test words send there) */
-int drawbox_level_decode_block(struct drawbox_material const *material, int index, float out[5])
-{
-	return drawbox_level_decode_at(material, index, out, 1);
 }
 
 /* d1-rd-see: the see-through queue's level-1 draw words (drawbox_level.h) */

@@ -104,10 +104,6 @@ int drawbox_level_s1readers(void);
 /* s1-readers (8): 1 when that material reads held spans (s1block3b and drawn);
  * a drawn-0 material the see and answer readers get keeps its block pool */
 int drawbox_level_s1readers_for(struct drawbox_material const *material);
-/* s1-readers (10), round 7 test words: bit 1 s1bakeswap, bit 2 s1lightblock
- * (s1allblock sets both and s1seeblock); the block decode they read through */
-int drawbox_level_s1test(void);
-int drawbox_level_decode_block(struct drawbox_material const *material, int index, float out[5]);
 /* psp_ge.c: the 's1readers:' line at a bsp's end, its reader counts zeroed */
 void psp_ge_s1readers_line(int bsp, unsigned long home_bytes, unsigned long number_bytes, unsigned long home_far,
 	unsigned long rehomed);
