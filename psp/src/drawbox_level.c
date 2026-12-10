@@ -2799,7 +2799,11 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 	if (psp_keep("groundcount"))
 		groundcount_begin(bsp, materials);
 	if (psp_keep("s1ground"))
+	{
 		ground_begin((int)bsp_index, materials);
+		if (psp_keep("s1notup"))
+			ground_notup_begin();
+	}
 	FOR_EACH_MATERIAL(bsp, k, material)
 	{
 		struct drawbox_material *pool = &level.materials[k];
@@ -2971,6 +2975,7 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 				unpack_normal(((unsigned int const *)vertex)[3], n);
 				if (n[2] >= 0.7f)
 					ground_add(k, i, vertex[0], vertex[1]);
+				ground_bake_normal(k, n[2], lit); /* s1-notup: returns at once without its word */
 			}
 		for (i = 0; i < added; i++)
 			((unsigned short *)(level.block + at))[count + i] =
@@ -3465,8 +3470,17 @@ int drawbox_level_get_vertex_lighting(unsigned int key, int vertex_index, unsign
 
 	if (groundcount.block && material)
 		groundcount_ask((long)(material - level.materials), vertex_index);
-	if (ground_on && material)
-		ground_ask((long)(material - level.materials), vertex_index, pass_counts.frames);
+	if (ground_on && material && ground_ask((long)(material - level.materials), vertex_index, pass_counts.frames) &&
+		ground_notup_on)
+	{
+		/* s1-notup: the asked vertex's n.z, read as the answer below reads it */
+		float n[3] = {0.0f, 0.0f, 0.0f};
+		int have = vertex_words(material, vertex_index, 12, word, 4, 0);
+
+		if (have)
+			unpack_normal(word[0], n);
+		ground_notup((long)(material - level.materials), have, n[2]);
+	}
 	if (!material || !vertex_words(material, vertex_index, 12, word, 4, 0))
 		return 0;
 	*normal = word[0];

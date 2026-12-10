@@ -15,6 +15,7 @@
  * real form) and each leaf's first entry. All malloc + memset, freed under
  * if (pointer) (the drawbox heap stops on free(NULL)). */
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -26,6 +27,7 @@ void platform_log(char const *format, ...);
 #define GROUND_DEPTH_MOST 16
 #define GROUND_ENTRY_BYTES 24
 #define GROUND_FREE(p) do { if (p) free(p); } while (0)
+#define GROUND_CALLERS 8
 
 struct ground_add_record { unsigned int id; float x, y; };
 struct ground_sort_record { unsigned int code, at; };
@@ -51,7 +53,20 @@ static struct
 	float low[2], scale[2];
 	int depth, deep, most;
 	unsigned long last_frame, asked, found, lost, not_up;
+	/* s1-notup (keep word "s1notup"): n.z buckets 0 up (>= 0.7), 1 0.3..0.7,
+	 * 2 -0.3..0.3, 3 below -0.3, 4 normal unread; per material 8 counts:
+	 * the bake's vertices in buckets 0-3, then the not-up asks in 0-3 */
+	unsigned long *notup_material; /* materials * 8 */
+	unsigned char *notup_lit;      /* materials: vertex_lit */
+	unsigned long bake[4], ask_bucket[5], caller_other;
+	unsigned int caller_at[GROUND_CALLERS];
+	unsigned long caller_count[GROUND_CALLERS];
 } ground;
+
+/* s1-notup: psp_ge_level_vertex_lighting's return address, stored before it
+ * asks drawbox_level_get_vertex_lighting (the engine's caller, not psp_ge's) */
+unsigned int ground_caller;
+int ground_notup_on; /* ground_notup_begin's counts are held */
 
 void ground_free(void)
 {
@@ -64,8 +79,11 @@ void ground_free(void)
 	GROUND_FREE(ground.leaf_key);
 	GROUND_FREE(ground.leaf_count);
 	GROUND_FREE(ground.leaf_first);
+	GROUND_FREE(ground.notup_material);
+	GROUND_FREE(ground.notup_lit);
 	memset(&ground, 0, sizeof(ground));
 	ground_on = 0;
+	ground_notup_on = 0;
 }
 
 static void *ground_take(unsigned int bytes)
@@ -128,6 +146,118 @@ void ground_add(long k, long i, float x, float y)
 	a->y = y;
 	if (i + 1 > ground.pool_count[k])
 		ground.pool_count[k] = i + 1;
+}
+
+/* s1-notup: after ground_begin, the per-material counts */
+void ground_notup_begin(void)
+{
+	if (!ground_on)
+		return;
+	ground.notup_material = (unsigned long *)ground_take((unsigned int)ground.materials * 8 * sizeof(unsigned long));
+	ground.notup_lit = (unsigned char *)ground_take((unsigned int)ground.materials);
+	if (!ground.notup_material || !ground.notup_lit)
+	{
+		ground_give_up("the not-up counts", (unsigned int)ground.materials * (8 * sizeof(unsigned long) + 1));
+		return;
+	}
+	ground_notup_on = 1;
+}
+
+static int ground_bucket(float nz)
+{
+	return nz >= 0.7f ? 0 : nz >= 0.3f ? 1 : nz >= -0.3f ? 2 : 3;
+}
+
+/* s1-notup: each raw vertex of pool k at the bake, by its unpacked n.z */
+void ground_bake_normal(long k, float nz, int lit)
+{
+	int b;
+
+	if (!ground_notup_on || k < 0 || k >= ground.materials)
+		return;
+	b = ground_bucket(nz);
+	ground.bake[b]++;
+	ground.notup_material[k * 8 + b]++;
+	ground.notup_lit[k] = (unsigned char)(lit != 0);
+}
+
+/* s1-notup: a not-up ask (ground_ask returned 1), its n.z if read (have) and
+ * the engine caller ground_caller holds */
+void ground_notup(long k, int have, float nz)
+{
+	int b = have ? ground_bucket(nz) : 4, c;
+
+	if (!ground_notup_on)
+		return;
+	ground.ask_bucket[b]++;
+	if (b < 4 && k >= 0 && k < ground.materials)
+		ground.notup_material[k * 8 + 4 + b]++;
+	for (c = 0; c < GROUND_CALLERS; c++)
+		if (ground.caller_at[c] == ground_caller || !ground.caller_count[c])
+		{
+			ground.caller_at[c] = ground_caller;
+			ground.caller_count[c]++;
+			return;
+		}
+	ground.caller_other++;
+}
+
+/* s1-notup: three lines beside s1ground's frame line, at the same counts.
+ * Classes: verts = asked materials' not-up vertices; tight = theirs only in
+ * the buckets they were asked in */
+static void ground_notup_print(unsigned long frame)
+{
+	char text[440];
+	int c, n = 0, top;
+	long k, materials_asked = 0;
+	unsigned long verts = 0, tight = 0;
+	long best[8];
+
+	if (!ground_notup_on)
+		return;
+	n += snprintf(text + n, sizeof(text) - (size_t)n, "s1notup: frame %lu: not-up %lu callers", frame, ground.not_up);
+	for (c = 0; c < GROUND_CALLERS && ground.caller_count[c] && n < 380; c++)
+		n += snprintf(text + n, sizeof(text) - (size_t)n, " 0x%08x:%lu", ground.caller_at[c], ground.caller_count[c]);
+	platform_log("%s other %lu; n.z 0.3-0.7 %lu -0.3-0.3 %lu below %lu up %lu unread %lu", text, ground.caller_other,
+		ground.ask_bucket[1], ground.ask_bucket[2], ground.ask_bucket[3], ground.ask_bucket[0], ground.ask_bucket[4]);
+	for (top = 0; top < 8; top++)
+		best[top] = -1;
+	for (k = 0; k < ground.materials; k++)
+	{
+		unsigned long const *m = &ground.notup_material[k * 8];
+		unsigned long asks = m[4] + m[5] + m[6] + m[7];
+		int b;
+
+		if (!asks)
+			continue;
+		materials_asked++;
+		verts += m[1] + m[2] + m[3];
+		for (b = 0; b < 4; b++)
+			if (m[4 + b])
+				tight += m[b];
+		for (top = 0; top < 8; top++)
+		{
+			unsigned long const *o = best[top] < 0 ? NULL : &ground.notup_material[best[top] * 8];
+
+			if (!o || asks > o[4] + o[5] + o[6] + o[7])
+			{
+				memmove(&best[top + 1], &best[top], (size_t)(7 - top) * sizeof(best[0]));
+				best[top] = k;
+				break;
+			}
+		}
+	}
+	platform_log("s1notup: frame %lu: bsp %d materials-asked %ld class verts %lu tight %lu", frame, ground.bsp,
+		materials_asked, verts, tight);
+	n = snprintf(text, sizeof(text), "s1notup: frame %lu: top (k lit asks/0.3-0.7,-0.3-0.3,below verts)", frame);
+	for (top = 0; top < 8 && best[top] >= 0 && n < 380; top++)
+	{
+		unsigned long const *m = &ground.notup_material[best[top] * 8];
+
+		n += snprintf(text + n, sizeof(text) - (size_t)n, " %ld %d %lu,%lu,%lu/%lu,%lu,%lu", best[top],
+			ground.notup_lit[best[top]], m[5], m[6], m[7], m[1], m[2], m[3]);
+	}
+	platform_log("%s", text);
 }
 
 /* the point's full-depth Morton code: x and y over the up vertices' box to
@@ -205,6 +335,10 @@ void ground_end(void)
 
 	if (!ground_on)
 		return;
+	if (ground_notup_on)
+		platform_log("s1notup: bsp %d: vertices %lu up %lu n.z 0.3-0.7 %lu -0.3-0.3 %lu below %lu", ground.bsp,
+			ground.bake[0] + ground.bake[1] + ground.bake[2] + ground.bake[3], ground.bake[0], ground.bake[1],
+			ground.bake[2], ground.bake[3]);
 	count = ground.add_count;
 	for (k = 0; k < ground.materials; k++)
 	{
@@ -275,25 +409,28 @@ void ground_end(void)
 }
 
 /* the light lookup asks pool k's vertex: found in the leaf the walk ends
- * in, lost (the walk ends in a leaf without it) or not up */
-void ground_ask(long k, int vertex_index, unsigned long frame)
+ * in, lost (the walk ends in a leaf without it) or not up (returns 1) */
+int ground_ask(long k, int vertex_index, unsigned long frame)
 {
 	unsigned int id, code;
 	unsigned short slot;
 	long lo, hi, leaf, e, end;
 
 	if (!ground.entries)
-		return;
+		return 0;
 	if (frame != ground.last_frame && frame / 300 != ground.last_frame / 300)
+	{
 		platform_log("s1ground: frame %lu: asked %lu found %lu lost %lu not-up %lu", frame, ground.asked, ground.found,
 			ground.lost, ground.not_up);
+		ground_notup_print(frame);
+	}
 	ground.last_frame = frame;
 	ground.asked++;
 	if (k < 0 || k >= ground.materials || vertex_index < 0 || vertex_index >= ground.pool_count[k] ||
 		!(slot = ground.vertex_map[ground.pool_offset[k] + vertex_index]))
 	{
 		ground.not_up++;
-		return;
+		return 1;
 	}
 	id = ((unsigned int)k << 20) | (unsigned int)vertex_index;
 	code = ground_code(ground.entry_xy[2 * (slot - 1)], ground.entry_xy[2 * (slot - 1) + 1]);
@@ -326,9 +463,10 @@ void ground_ask(long k, int vertex_index, unsigned long frame)
 			if (have == id)
 			{
 				ground.found++;
-				return;
+				return 0;
 			}
 		}
 	}
 	ground.lost++;
+	return 0;
 }
