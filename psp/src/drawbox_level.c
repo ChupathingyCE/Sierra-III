@@ -3531,14 +3531,230 @@ static void s1block_parts_take(short bsp_index)
 	platform_log("s1block: bsp %d: parts table %u B for %ld chunks", (int)bsp_index, bytes, level.chunk_count);
 }
 
+/* s1f-streamwrite: one cluster's span, built by s1span_build_one for both
+ * s1span_print (all kept or freed) and s1span_stream (each written to the pack
+ * and freed at once). bytes and chunks come from s1span_size; the rest are the
+ * built span's parts, for the lines */
+struct s1span_one
+{
+	unsigned int bytes, chunks, record_bytes, vertices, vertex_bytes, index_bytes, mismatches;
+};
+
+/* the lines' figures, over a bsp's spans (largest_at -1: none built) */
+struct s1span_tally
+{
+	unsigned int sum, largest, f2, records, mismatches, normals, failed;
+	/* the largest span's parts, in bytes (vertices: how many) */
+	unsigned int big_chunks, big_records, big_vertices, big_vertex_bytes, big_index_bytes;
+	long largest_at;
+};
+
+/* cluster c's span's bytes (and its chunks), seen and remap the scratch for
+ * most vertices: pass 1 */
+static unsigned int s1span_size(long c, unsigned char *seen, unsigned int most, unsigned short *remap,
+	unsigned int *chunks)
+{
+	struct drawbox_cluster const *cluster = &level.clusters[c];
+	struct s1span_header header;
+	unsigned int bytes = DRAWBOX_ALIGN(sizeof header), n;
+
+	*chunks = 0;
+	for (n = 0; n < cluster->chunk_count && cluster->first_chunk + n < (unsigned int)level.chunk_count; n++)
+	{
+		struct drawbox_chunk const *chunk = &level.chunks[cluster->first_chunk + n];
+		struct drawbox_material const *pool = s1span_pool(chunk);
+
+		(*chunks)++;
+		bytes += DRAWBOX_ALIGN(sizeof *chunk);
+		if (chunk->list_at != DRAWBOX_NONE)
+			bytes += DRAWBOX_ALIGN(chunk->list_words * 4);
+		if (pool)
+		{
+			unsigned int distinct = s1span_number(chunk, pool, seen, most, remap);
+
+			bytes += DRAWBOX_ALIGN(distinct * DRAWBOX_COMPACT_BYTES) * (pool->lightmap_at != DRAWBOX_NONE ? 2 : 1) +
+				DRAWBOX_ALIGN(chunk->index_count * (distinct <= 256 ? 1 : 2));
+			if (s1readers_on())
+				bytes += s1span_numbers_bytes(DRAWBOX_ALIGN(distinct * DRAWBOX_COMPACT_BYTES));
+		}
+	}
+	return bytes;
+}
+
+/* cluster c's span built (one->bytes and one->chunks from s1span_size) into a
+ * new malloc, 15 bytes over and the span on a 16-byte step when pad, with its
+ * proof (every index read back names the pool's vertex's bytes); the malloc
+ * returned (NULL: no memory), the span in *out */
+static char *s1span_build_one(long c, struct s1span_one *one, int pad, unsigned char *seen, unsigned int most,
+	unsigned short *remap, char **out)
+{
+	struct drawbox_cluster const *cluster = &level.clusters[c];
+	struct s1span_header header;
+	unsigned int bytes = one->bytes, chunks = one->chunks, at, n;
+	char *span, *raw;
+
+	one->record_bytes = one->vertices = one->vertex_bytes = one->index_bytes = one->mismatches = 0;
+	raw = (char *)malloc(bytes + (pad ? 15 : 0));
+	if (!raw)
+		return NULL;
+	span = pad ? (char *)DRAWBOX_ALIGN((unsigned int)raw) : raw;
+	memset(span, 0, bytes);
+	header.chunk_count = chunks;
+	header.bytes = bytes;
+	memcpy(span, &header, sizeof header);
+	at = DRAWBOX_ALIGN(sizeof header);
+	for (n = 0; n < chunks; n++)
+	{
+		struct drawbox_chunk const *chunk = &level.chunks[cluster->first_chunk + n];
+		struct drawbox_material const *pool = s1span_pool(chunk);
+		struct drawbox_chunk copy = *chunk;
+		unsigned int record_at = at, list_at = DRAWBOX_NONE, index_at = DRAWBOX_NONE;
+		unsigned int vertex_at = 0, lightmap_at = 0, distinct = 0, wide = 0, j, numbers_at = 0;
+		unsigned short const *index = (unsigned short const *)(level.block + chunk->index_at);
+		int lit = pool && pool->lightmap_at != DRAWBOX_NONE;
+
+		at += DRAWBOX_ALIGN(sizeof copy);
+		if (chunk->list_at != DRAWBOX_NONE)
+		{
+			list_at = at;
+			at += DRAWBOX_ALIGN(chunk->list_words * 4);
+		}
+		one->record_bytes += at - record_at;
+		if (pool)
+		{
+			distinct = s1span_number(chunk, pool, seen, most, remap);
+			wide = distinct > 256;
+			vertex_at = at;
+			at += DRAWBOX_ALIGN(distinct * DRAWBOX_COMPACT_BYTES);
+			if (lit)
+			{
+				lightmap_at = at;
+				at += DRAWBOX_ALIGN(distinct * DRAWBOX_COMPACT_BYTES);
+			}
+			one->vertices += distinct;
+			one->vertex_bytes += at - vertex_at;
+			index_at = at;
+			at += DRAWBOX_ALIGN(chunk->index_count * (wide ? 2 : 1));
+			one->index_bytes += at - index_at;
+			if (s1readers_on())
+			{
+				unsigned int part = s1span_numbers_bytes(DRAWBOX_ALIGN(distinct * DRAWBOX_COMPACT_BYTES));
+
+				numbers_at = at;
+				memset(span + numbers_at, 0xff, part);
+				at += part;
+				s1readers_number_bytes += part;
+			}
+			for (j = 0; j < chunk->index_count; j++)
+			{
+				unsigned int v = index[j], to;
+
+				if (v >= (unsigned int)pool->count)
+					continue; /* the check below counts it */
+				to = remap[v];
+				memcpy(span + vertex_at + to * DRAWBOX_COMPACT_BYTES,
+					level.block + pool->base_at + v * DRAWBOX_COMPACT_BYTES, DRAWBOX_COMPACT_BYTES);
+				if (lit)
+					memcpy(span + lightmap_at + to * DRAWBOX_COMPACT_BYTES,
+						level.block + pool->lightmap_at + v * DRAWBOX_COMPACT_BYTES, DRAWBOX_COMPACT_BYTES);
+				if (numbers_at)
+					((unsigned short *)(span + numbers_at))[to] = (unsigned short)v;
+				if (wide)
+					((unsigned short *)(span + index_at))[j] = (unsigned short)to;
+				else
+					((unsigned char *)(span + index_at))[j] = (unsigned char)to;
+			}
+		}
+		copy.index_at = index_at;
+		copy.list_at = list_at;
+		memcpy(span + record_at, &copy, sizeof copy);
+		if (list_at != DRAWBOX_NONE)
+		{
+			memcpy(span + list_at, level.block + chunk->list_at, chunk->list_words * 4);
+			s1span_list((unsigned int *)(span + list_at), chunk, pool, list_at,
+				pool ? index_at : 0, vertex_at, lightmap_at);
+		}
+		/* the proof: every index, read back from the span, names the pool's
+		 * vertex's bytes in both pools */
+		if (pool)
+			for (j = 0; j < chunk->index_count; j++)
+			{
+				unsigned int v = index[j];
+				unsigned int to = wide ? ((unsigned short const *)(span + index_at))[j] :
+					((unsigned char const *)(span + index_at))[j];
+
+				if (v >= (unsigned int)pool->count || to >= distinct ||
+					memcmp(span + vertex_at + to * DRAWBOX_COMPACT_BYTES,
+						level.block + pool->base_at + v * DRAWBOX_COMPACT_BYTES, DRAWBOX_COMPACT_BYTES) ||
+					(lit && memcmp(span + lightmap_at + to * DRAWBOX_COMPACT_BYTES,
+						level.block + pool->lightmap_at + v * DRAWBOX_COMPACT_BYTES, DRAWBOX_COMPACT_BYTES)) ||
+					(numbers_at && ((unsigned short const *)(span + numbers_at))[to] != v))
+					one->mismatches++;
+			}
+	}
+	*out = span;
+	return raw;
+}
+
+/* a built span's figures into the tally */
+static void s1span_tally_add(struct s1span_tally *t, long c, struct s1span_one const *one)
+{
+	t->sum += one->bytes;
+	t->mismatches += one->mismatches;
+	t->normals += one->vertices * DRAWBOX_NORMAL_BYTES;
+	if (one->bytes > t->largest)
+	{
+		t->largest = one->bytes;
+		t->largest_at = c;
+		t->big_chunks = one->chunks;
+		t->big_records = one->record_bytes;
+		t->big_vertices = one->vertices;
+		t->big_vertex_bytes = one->vertex_bytes;
+		t->big_index_bytes = one->index_bytes;
+	}
+}
+
+/* s1span_print's two lines (s1span_stream prints them the same) */
+static void s1span_report(short bsp_index, struct s1span_tally const *t)
+{
+	platform_log("s1span: bsp %d: clusters %ld spans KB %u largest KB %u (cluster %ld) f2 KB %u records KB %u mismatches %u",
+		(int)bsp_index, level.cluster_count, t->sum / 1024, t->largest / 1024, t->largest_at, t->f2 / 1024,
+		t->records / 1024, t->mismatches);
+	platform_log("s1span: bsp %d: largest span, cluster %ld: chunks %u, records and lists %u B, vertices %u in %u B, "
+		"indices %u B; all spans' normal bytes %u KB, spans with no memory %u", (int)bsp_index, t->largest_at,
+		t->big_chunks, t->big_records, t->big_vertices, t->big_vertex_bytes, t->big_index_bytes, t->normals / 1024,
+		t->failed);
+}
+
+/* the most vertices a drawn material's pool holds, and the scratch for that
+ * many (0: no memory, logged; both freed) */
+static int s1span_scratch(short bsp_index, unsigned int *most, unsigned char **seen, unsigned short **remap)
+{
+	long k;
+
+	*most = 0;
+	for (k = 0; k < level.material_count; k++)
+		if (level.materials[k].base_at != DRAWBOX_NONE && (unsigned int)level.materials[k].count > *most)
+			*most = (unsigned int)level.materials[k].count;
+	*seen = (unsigned char *)malloc(*most / 8 + 1);
+	*remap = (unsigned short *)malloc((*most + 1) * sizeof(unsigned short));
+	if (!*seen || !*remap)
+	{
+		platform_log("s1span: bsp %d: no memory for %u vertices' numbers, skipped", (int)bsp_index, *most);
+		DRAWBOX_FREE(*seen);
+		DRAWBOX_FREE(*remap);
+		return 0;
+	}
+	return 1;
+}
+
 static void s1span_print(short bsp_index)
 {
-	unsigned int most = 0, sum = 0, largest = 0, f2 = 0, records = 0, mismatches = 0, normals = 0, failed = 0;
-	/* the largest span's parts, in bytes (vertices: how many) */
-	unsigned int big_chunks = 0, big_records = 0, big_vertices = 0, big_vertex_bytes = 0, big_index_bytes = 0;
+	struct s1span_tally tally;
+	unsigned int most;
 	unsigned char *seen;
 	unsigned short *remap;
-	long c, k, largest_at = -1;
+	long c;
 	/* s1-draw (1): under "s1draw" the spans are kept, not freed (each malloc'd
 	 * 15 bytes over and placed on a 16-byte step), and every chunk's list in its
 	 * span noted (malloc, never calloc: lesson bake-no-calloc) */
@@ -3571,148 +3787,24 @@ static void s1span_print(short bsp_index)
 			s1block_parts_take(bsp_index);
 		}
 	}
-	for (k = 0; k < level.material_count; k++)
-		if (level.materials[k].base_at != DRAWBOX_NONE && (unsigned int)level.materials[k].count > most)
-			most = (unsigned int)level.materials[k].count;
-	seen = (unsigned char *)malloc(most / 8 + 1);
-	remap = (unsigned short *)malloc((most + 1) * sizeof(unsigned short));
-	if (!seen || !remap)
-	{
-		platform_log("s1span: bsp %d: no memory for %u vertices' numbers, skipped", (int)bsp_index, most);
-		DRAWBOX_FREE(seen);
-		DRAWBOX_FREE(remap);
+	if (!s1span_scratch(bsp_index, &most, &seen, &remap))
 		return;
-	}
+	memset(&tally, 0, sizeof tally);
+	tally.largest_at = -1;
 	for (c = 0; c < level.cluster_count; c++)
 	{
-		struct drawbox_cluster const *cluster = &level.clusters[c];
-		struct s1span_header header;
-		unsigned int bytes = DRAWBOX_ALIGN(sizeof header), at, n, chunks = 0;
-		unsigned int record_bytes = 0, vertices = 0, vertex_bytes_here = 0, index_bytes = 0;
+		struct s1span_one one;
 		char *span, *raw;
 
-		f2 += heldset_f2[c];
-		records += heldset_records[c];
+		tally.f2 += heldset_f2[c];
+		tally.records += heldset_records[c];
 		/* the span's size */
-		for (n = 0; n < cluster->chunk_count && cluster->first_chunk + n < (unsigned int)level.chunk_count; n++)
-		{
-			struct drawbox_chunk const *chunk = &level.chunks[cluster->first_chunk + n];
-			struct drawbox_material const *pool = s1span_pool(chunk);
-
-			chunks++;
-			bytes += DRAWBOX_ALIGN(sizeof *chunk);
-			if (chunk->list_at != DRAWBOX_NONE)
-				bytes += DRAWBOX_ALIGN(chunk->list_words * 4);
-			if (pool)
-			{
-				unsigned int distinct = s1span_number(chunk, pool, seen, most, remap);
-
-				bytes += DRAWBOX_ALIGN(distinct * DRAWBOX_COMPACT_BYTES) * (pool->lightmap_at != DRAWBOX_NONE ? 2 : 1) +
-					DRAWBOX_ALIGN(chunk->index_count * (distinct <= 256 ? 1 : 2));
-				if (s1readers_on())
-					bytes += s1span_numbers_bytes(DRAWBOX_ALIGN(distinct * DRAWBOX_COMPACT_BYTES));
-			}
-		}
-		raw = (char *)malloc(bytes + (draw ? 15 : 0));
+		one.bytes = s1span_size(c, seen, most, remap, &one.chunks);
+		raw = s1span_build_one(c, &one, draw, seen, most, remap, &span);
 		if (!raw)
 		{
-			failed++;
+			tally.failed++;
 			continue;
-		}
-		span = draw ? (char *)DRAWBOX_ALIGN((unsigned int)raw) : raw;
-		memset(span, 0, bytes);
-		header.chunk_count = chunks;
-		header.bytes = bytes;
-		memcpy(span, &header, sizeof header);
-		at = DRAWBOX_ALIGN(sizeof header);
-		for (n = 0; n < chunks; n++)
-		{
-			struct drawbox_chunk const *chunk = &level.chunks[cluster->first_chunk + n];
-			struct drawbox_material const *pool = s1span_pool(chunk);
-			struct drawbox_chunk copy = *chunk;
-			unsigned int record_at = at, list_at = DRAWBOX_NONE, index_at = DRAWBOX_NONE;
-			unsigned int vertex_at = 0, lightmap_at = 0, distinct = 0, wide = 0, j, numbers_at = 0;
-			unsigned short const *index = (unsigned short const *)(level.block + chunk->index_at);
-			int lit = pool && pool->lightmap_at != DRAWBOX_NONE;
-
-			at += DRAWBOX_ALIGN(sizeof copy);
-			if (chunk->list_at != DRAWBOX_NONE)
-			{
-				list_at = at;
-				at += DRAWBOX_ALIGN(chunk->list_words * 4);
-			}
-			record_bytes += at - record_at;
-			if (pool)
-			{
-				distinct = s1span_number(chunk, pool, seen, most, remap);
-				wide = distinct > 256;
-				vertex_at = at;
-				at += DRAWBOX_ALIGN(distinct * DRAWBOX_COMPACT_BYTES);
-				if (lit)
-				{
-					lightmap_at = at;
-					at += DRAWBOX_ALIGN(distinct * DRAWBOX_COMPACT_BYTES);
-				}
-				vertices += distinct;
-				vertex_bytes_here += at - vertex_at;
-				index_at = at;
-				at += DRAWBOX_ALIGN(chunk->index_count * (wide ? 2 : 1));
-				index_bytes += at - index_at;
-				if (s1readers_on())
-				{
-					unsigned int part = s1span_numbers_bytes(DRAWBOX_ALIGN(distinct * DRAWBOX_COMPACT_BYTES));
-
-					numbers_at = at;
-					memset(span + numbers_at, 0xff, part);
-					at += part;
-					s1readers_number_bytes += part;
-				}
-				for (j = 0; j < chunk->index_count; j++)
-				{
-					unsigned int v = index[j], to;
-
-					if (v >= (unsigned int)pool->count)
-						continue; /* the check below counts it */
-					to = remap[v];
-					memcpy(span + vertex_at + to * DRAWBOX_COMPACT_BYTES,
-						level.block + pool->base_at + v * DRAWBOX_COMPACT_BYTES, DRAWBOX_COMPACT_BYTES);
-					if (lit)
-						memcpy(span + lightmap_at + to * DRAWBOX_COMPACT_BYTES,
-							level.block + pool->lightmap_at + v * DRAWBOX_COMPACT_BYTES, DRAWBOX_COMPACT_BYTES);
-					if (numbers_at)
-						((unsigned short *)(span + numbers_at))[to] = (unsigned short)v;
-					if (wide)
-						((unsigned short *)(span + index_at))[j] = (unsigned short)to;
-					else
-						((unsigned char *)(span + index_at))[j] = (unsigned char)to;
-				}
-			}
-			copy.index_at = index_at;
-			copy.list_at = list_at;
-			memcpy(span + record_at, &copy, sizeof copy);
-			if (list_at != DRAWBOX_NONE)
-			{
-				memcpy(span + list_at, level.block + chunk->list_at, chunk->list_words * 4);
-				s1span_list((unsigned int *)(span + list_at), chunk, pool, list_at,
-					pool ? index_at : 0, vertex_at, lightmap_at);
-			}
-			/* the proof: every index, read back from the span, names the pool's
-			 * vertex's bytes in both pools */
-			if (pool)
-				for (j = 0; j < chunk->index_count; j++)
-				{
-					unsigned int v = index[j];
-					unsigned int to = wide ? ((unsigned short const *)(span + index_at))[j] :
-						((unsigned char const *)(span + index_at))[j];
-
-					if (v >= (unsigned int)pool->count || to >= distinct ||
-						memcmp(span + vertex_at + to * DRAWBOX_COMPACT_BYTES,
-							level.block + pool->base_at + v * DRAWBOX_COMPACT_BYTES, DRAWBOX_COMPACT_BYTES) ||
-						(lit && memcmp(span + lightmap_at + to * DRAWBOX_COMPACT_BYTES,
-							level.block + pool->lightmap_at + v * DRAWBOX_COMPACT_BYTES, DRAWBOX_COMPACT_BYTES)) ||
-						(numbers_at && ((unsigned short const *)(span + numbers_at))[to] != v))
-						mismatches++;
-				}
 		}
 		if (draw)
 		{
@@ -3721,40 +3813,108 @@ static void s1span_print(short bsp_index)
 			 * the block draws until the step copies it into the pool) */
 			level.spans[c] = raw;
 			if (!step)
-				s1span_place(span, (unsigned int)span, level.span_list + cluster->first_chunk);
-			s1draw_counts.kept += bytes + 15;
+				s1span_place(span, (unsigned int)span, level.span_list + level.clusters[c].first_chunk);
+			s1draw_counts.kept += one.bytes + 15;
 		}
 		else
 			DRAWBOX_FREE(raw);
-		sum += bytes;
-		normals += vertices * DRAWBOX_NORMAL_BYTES;
-		if (bytes > largest)
-		{
-			largest = bytes;
-			largest_at = c;
-			big_chunks = chunks;
-			big_records = record_bytes;
-			big_vertices = vertices;
-			big_vertex_bytes = vertex_bytes_here;
-			big_index_bytes = index_bytes;
-		}
+		s1span_tally_add(&tally, c, &one);
 	}
 	DRAWBOX_FREE(seen);
 	DRAWBOX_FREE(remap);
 	if (draw)
 	{
 		/* the pass may be the ME's replay: the table it reads goes to memory */
-		s1draw_counts.no_memory = failed;
+		s1draw_counts.no_memory = tally.failed;
 		sceKernelDcacheWritebackRange(level.span_list, (unsigned int)level.chunk_count * sizeof(unsigned int));
 		sceKernelDcacheWritebackRange(&level, sizeof(level));
 		platform_log("s1draw: bsp %d: spans kept %ld, KB %u, no memory %u", (int)bsp_index,
-			level.cluster_count - (long)failed, s1draw_counts.kept / 1024, failed);
+			level.cluster_count - (long)tally.failed, s1draw_counts.kept / 1024, tally.failed);
 	}
-	platform_log("s1span: bsp %d: clusters %ld spans KB %u largest KB %u (cluster %ld) f2 KB %u records KB %u mismatches %u",
-		(int)bsp_index, level.cluster_count, sum / 1024, largest / 1024, largest_at, f2 / 1024, records / 1024, mismatches);
-	platform_log("s1span: bsp %d: largest span, cluster %ld: chunks %u, records and lists %u B, vertices %u in %u B, "
-		"indices %u B; all spans' normal bytes %u KB, spans with no memory %u", (int)bsp_index, largest_at, big_chunks,
-		big_records, big_vertices, big_vertex_bytes, big_index_bytes, normals / 1024, failed);
+	s1span_report(bsp_index, &tally);
+}
+
+/* s1f-streamwrite (s1blockdel): a first load's spans written to the pack as
+ * each is built, never all in RAM at once. The caller has made the span tables
+ * empty, as a hit's, and filled the extra clusters' spans[] and sizes[] (and
+ * placed the one written ahead). Pass 1 sizes every cluster (s1span_print's
+ * size loop); pass 2 builds each span as s1span_print does (bytes + 15, on a
+ * 16-byte step, the same proof), puts it and frees it at once; level.spans[c]
+ * stays NULL. s1span_print's lines are printed the same. 1: every span is in
+ * the pack (*written: their bytes); 0: logged, the caller falls back */
+static int s1span_stream(short bsp_index, unsigned int bsp, unsigned int count, unsigned int extra,
+	void const **spans, unsigned int *sizes, unsigned int *written)
+{
+	struct s1span_tally tally;
+	unsigned int most, chunks, c;
+	unsigned char *seen;
+	unsigned short *remap;
+	char const *why = NULL;
+
+	s1readers_number_bytes = 0;
+	if (!s1span_scratch(bsp_index, &most, &seen, &remap))
+	{
+		platform_log("s1blockdel: bsp %d stream failed at cluster 0 (no scratch)", (int)bsp_index);
+		return 0;
+	}
+	memset(&tally, 0, sizeof tally);
+	tally.largest_at = -1;
+	for (c = 0; c < count; c++)
+		sizes[c] = s1span_size((long)c, seen, most, remap, &chunks);
+	if (!s1pack_begin(bsp, count + extra, sizes))
+	{
+		why = "begin";
+		c = 0;
+	}
+	else
+		for (c = 0; c < count; c++)
+		{
+			struct s1span_one one;
+			char *span, *raw;
+			struct drawbox_cluster const *cluster = &level.clusters[c];
+
+			tally.f2 += heldset_f2[c];
+			tally.records += heldset_records[c];
+			/* pass 1's size, and its chunks (s1span_size's bound) */
+			one.bytes = sizes[c];
+			one.chunks = cluster->first_chunk >= (unsigned int)level.chunk_count ? 0 :
+				cluster->chunk_count < (unsigned int)level.chunk_count - cluster->first_chunk ? cluster->chunk_count :
+				(unsigned int)level.chunk_count - cluster->first_chunk;
+			raw =s1span_build_one((long)c, &one, 1, seen, most, remap, &span);
+			if (!raw)
+			{
+				why = "no memory";
+				break;
+			}
+			if (!s1pack_put(c, span))
+				why = "put";
+			DRAWBOX_FREE(raw);
+			if (why)
+				break;
+			s1span_tally_add(&tally, (long)c, &one);
+		}
+	/* the extra clusters: the index span at count; count + 1 was placed ahead,
+	 * so its put only advances */
+	for (; !why && c < count + extra; c++)
+		if (!s1pack_put(c, spans[c]))
+			why = "put";
+	DRAWBOX_FREE(seen);
+	DRAWBOX_FREE(remap);
+	/* (a begin that failed still ends: it clears the placed span) */
+	if (!s1pack_end() && !why)
+		why = "end";
+	if (why)
+	{
+		platform_log("s1blockdel: bsp %d stream failed at cluster %u (%s)", (int)bsp_index, c, why);
+		return 0;
+	}
+	*written = tally.sum;
+	s1span_report(bsp_index, &tally);
+	/* M: the most span bytes held at once; S: what s1span_print would have
+	 * kept in RAM till the step copied them (each span + 15) */
+	platform_log("s1blockdel: bsp %d streamed spans %u KB %u most span KB %u kept-before KB %u", (int)bsp_index,
+		count, tally.sum / 1024, (tally.largest + 15 + 1023) / 1024, (tally.sum + 15 * count) / 1024);
+	return 1;
 }
 
 /* s1-step (2): cluster a's p-th portal's other cluster, as d1-stepunion's walk
@@ -4441,6 +4601,61 @@ static unsigned int s1fetch_sum(void const *index, unsigned int index_bytes, uns
 	return h;
 }
 
+/* the tables s1span_print would make, empty: nothing placed till the step (a
+ * pack hit's, and s1span_stream's). 0: no memory, logged */
+static int s1form_tables_empty(short bsp_index, unsigned int count)
+{
+	level.spans = (char **)malloc(count * sizeof(char *));
+	level.span_list = (unsigned int *)malloc((unsigned int)level.chunk_count * sizeof(unsigned int));
+	if (!level.spans || !level.span_list)
+	{
+		DRAWBOX_FREE(level.spans);
+		DRAWBOX_FREE(level.span_list);
+		level.spans = NULL;
+		level.span_list = NULL;
+		platform_log("s1form: bsp %d: no memory for the span tables", (int)bsp_index);
+		return 0;
+	}
+	memset(level.spans, 0, count * sizeof(char *));
+	memset(level.span_list, 0, (unsigned int)level.chunk_count * sizeof(unsigned int));
+	s1draw_counts.kept = count * sizeof(char *) + (unsigned int)level.chunk_count * sizeof(unsigned int);
+	s1draw_counts.no_memory = 0;
+	s1block_parts_take(bsp_index);
+	sceKernelDcacheWritebackRange(level.span_list, (unsigned int)level.chunk_count * sizeof(unsigned int));
+	sceKernelDcacheWritebackRange(&level, sizeof(level));
+	return 1;
+}
+
+/* s1f-fetch (1): the two extra clusters' spans[] and sizes[] at count and
+ * count + 1. s1fetch_cells_bake ran before the block: the entries are in the
+ * pack already (placed ahead), the index in the heap. keep: s1cells stays
+ * this bsp's, for a fallback's second call */
+static void s1form_cells(short bsp_index, unsigned int count, void const **spans, unsigned int *sizes, int keep)
+{
+	unsigned long refused = 0;
+	unsigned int index_bytes = 0, entry_bytes = 0;
+	void const *index = NULL;
+
+	spans[count] = spans[count + 1] = NULL;
+	sizes[count] = sizes[count + 1] = 0;
+	if (s1cells.bsp_at == bsp_index + 1 &&
+		ground_stream_spans((int)bsp_index, &index, &index_bytes, &entry_bytes, &refused))
+	{
+		spans[count] = index;
+		sizes[count] = index_bytes;
+		sizes[count + 1] = entry_bytes;
+		platform_log("s1fetch: bsp %d written index KB %u entries KB %u leaves %u refused %lu sum %08x",
+			(int)bsp_index, (index_bytes + 1023) / 1024, (entry_bytes + 1023) / 1024,
+			(index_bytes - 16) / 6, refused, /* (16: the codes' frame) */
+			s1fetch_sum(index, index_bytes, s1cells.entries_at, entry_bytes));
+		s1pack_place(count + 1, s1cells.entries_at, entry_bytes);
+	}
+	else
+		platform_log("s1fetch: bsp %d no cells", (int)bsp_index);
+	if (!keep)
+		s1cells.bsp_at = 0;
+}
+
 static int s1form_bake(short bsp_index, unsigned int bake_start)
 {
 	unsigned int c, count = (unsigned int)level.cluster_count, offset, bytes, written = 0, span_ms = 0;
@@ -4483,88 +4698,89 @@ static int s1form_bake(short bsp_index, unsigned int bake_start)
 	}
 	else if (hit)
 	{
-		/* the tables s1span_print would make, empty: nothing placed till the step */
-		level.spans = (char **)malloc(count * sizeof(char *));
-		level.span_list = (unsigned int *)malloc((unsigned int)level.chunk_count * sizeof(unsigned int));
-		if (!level.spans || !level.span_list)
-		{
-			DRAWBOX_FREE(level.spans);
-			DRAWBOX_FREE(level.span_list);
-			level.spans = NULL;
-			level.span_list = NULL;
-			platform_log("s1form: bsp %d: no memory for the span tables", (int)bsp_index);
+		if (!s1form_tables_empty(bsp_index, count))
 			return 1;
-		}
-		memset(level.spans, 0, count * sizeof(char *));
-		memset(level.span_list, 0, (unsigned int)level.chunk_count * sizeof(unsigned int));
-		s1draw_counts.kept = count * sizeof(char *) + (unsigned int)level.chunk_count * sizeof(unsigned int);
-		s1draw_counts.no_memory = 0;
-		s1block_parts_take(bsp_index);
-		sceKernelDcacheWritebackRange(level.span_list, (unsigned int)level.chunk_count * sizeof(unsigned int));
-		sceKernelDcacheWritebackRange(&level, sizeof(level));
 	}
 	else
 	{
 		void const **spans;
 		unsigned int *sizes, at = sceKernelGetSystemTimeLow();
+		int streamed = 0;
 
-		s1span_print(bsp_index);
-		span_ms = (sceKernelGetSystemTimeLow() - at) / 1000;
-		if (!level.spans)
-			return 1;
-		spans = (void const **)malloc((count + extra) * sizeof(void *));
-		sizes = (unsigned int *)malloc((count + extra) * sizeof(unsigned int));
-		if (spans && sizes)
+		/* s1f-streamwrite: each span written to the pack as it is built, never
+		 * all in RAM; a failed stream falls back to the path below */
+		if (psp_keep("s1blockdel"))
 		{
-			if (extra)
+			spans = (void const **)malloc((count + extra) * sizeof(void *));
+			sizes = (unsigned int *)malloc((count + extra) * sizeof(unsigned int));
+			if (!spans || !sizes)
+				platform_log("s1blockdel: bsp %d stream failed at cluster 0 (no memory for %u sizes)", (int)bsp_index,
+					count + extra);
+			else if (!s1form_tables_empty(bsp_index, count))
+				platform_log("s1blockdel: bsp %d stream failed at cluster 0 (no tables)", (int)bsp_index);
+			else
 			{
-				/* s1fetch_cells_bake ran before the block: the entries are
-				 * in the pack already, the index in the heap */
-				unsigned long refused = 0;
-				unsigned int index_bytes = 0, entry_bytes = 0;
-				void const *index = NULL;
-
-				spans[count] = spans[count + 1] = NULL;
-				sizes[count] = sizes[count + 1] = 0;
-				if (s1cells.bsp_at == bsp_index + 1 &&
-					ground_stream_spans((int)bsp_index, &index, &index_bytes, &entry_bytes, &refused))
-				{
-					spans[count] = index;
-					sizes[count] = index_bytes;
-					sizes[count + 1] = entry_bytes;
-					platform_log("s1fetch: bsp %d written index KB %u entries KB %u leaves %u refused %lu sum %08x",
-						(int)bsp_index, (index_bytes + 1023) / 1024, (entry_bytes + 1023) / 1024,
-						(index_bytes - 16) / 6, refused, /* (16: the codes' frame) */
-						s1fetch_sum(index, index_bytes, s1cells.entries_at, entry_bytes));
-					s1pack_place(count + 1, s1cells.entries_at, entry_bytes);
-				}
+				memset(spans, 0, (count + extra) * sizeof(void *));
+				memset(sizes, 0, (count + extra) * sizeof(unsigned int));
+				if (extra)
+					s1form_cells(bsp_index, count, spans, sizes, 1);
+				streamed = s1span_stream(bsp_index, bsp, count, extra, spans, sizes, &written);
+				if (streamed && extra)
+					s1cells.bsp_at = 0;
 				else
-					platform_log("s1fetch: bsp %d no cells", (int)bsp_index);
-				s1cells.bsp_at = 0;
-			}
-			for (c = 0; c < count; c++)
-			{
-				struct s1span_header header;
-
-				spans[c] = NULL;
-				sizes[c] = 0;
-				if (level.spans[c])
 				{
-					spans[c] = (void const *)DRAWBOX_ALIGN((unsigned int)level.spans[c]);
-					memcpy(&header, spans[c], sizeof header);
-					sizes[c] = header.bytes;
-					written += header.bytes;
+					/* the empty tables go: s1span_print makes its own */
+					DRAWBOX_FREE(level.spans);
+					DRAWBOX_FREE(level.span_list);
+					level.spans = NULL;
+					level.span_list = NULL;
+					if (level.span_parts) /* the drawbox heap stops on free(NULL) */
+						DRAWBOX_FREE(level.span_parts);
+					level.span_parts = NULL;
+					written = 0;
 				}
 			}
-			s1pack_write_bsp(bsp, count + extra, spans, sizes);
+			DRAWBOX_FREE(spans);
+			DRAWBOX_FREE(sizes);
+			span_ms = (sceKernelGetSystemTimeLow() - at) / 1000;
 		}
-		DRAWBOX_FREE(spans);
-		DRAWBOX_FREE(sizes);
-		if (s1pack_spans(bsp) != count + extra)
+		if (!streamed)
 		{
-			/* kept in RAM, the step copies as before */
-			platform_log("s1form: bsp %d: not written to the pack, its spans kept in RAM", (int)bsp_index);
-			return 1;
+			at = sceKernelGetSystemTimeLow();
+			s1span_print(bsp_index);
+			span_ms = (sceKernelGetSystemTimeLow() - at) / 1000;
+			if (!level.spans)
+				return 1;
+			spans = (void const **)malloc((count + extra) * sizeof(void *));
+			sizes = (unsigned int *)malloc((count + extra) * sizeof(unsigned int));
+			if (spans && sizes)
+			{
+				if (extra)
+					s1form_cells(bsp_index, count, spans, sizes, 0);
+				for (c = 0; c < count; c++)
+				{
+					struct s1span_header header;
+
+					spans[c] = NULL;
+					sizes[c] = 0;
+					if (level.spans[c])
+					{
+						spans[c] = (void const *)DRAWBOX_ALIGN((unsigned int)level.spans[c]);
+						memcpy(&header, spans[c], sizeof header);
+						sizes[c] = header.bytes;
+						written += header.bytes;
+					}
+				}
+				s1pack_write_bsp(bsp, count + extra, spans, sizes);
+			}
+			DRAWBOX_FREE(spans);
+			DRAWBOX_FREE(sizes);
+			if (s1pack_spans(bsp) != count + extra)
+			{
+				/* kept in RAM, the step copies as before */
+				platform_log("s1form: bsp %d: not written to the pack, its spans kept in RAM", (int)bsp_index);
+				return 1;
+			}
 		}
 	}
 	s1step.span_at = (unsigned int *)malloc(2 * count * sizeof(unsigned int));
