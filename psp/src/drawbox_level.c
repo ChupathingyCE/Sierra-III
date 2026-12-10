@@ -432,6 +432,11 @@ static struct
 	/* d1-bspbake: the bytes malloc gave the held block (a bake's bytes + 15
 	 * fit when no more than this); kept across drawbox_level_release */
 	unsigned int capacity;
+	/* s1-draw: under "s1draw" each cluster's span, kept from s1span_print
+	 * (malloc'd, a cluster) and a chunk's list in it (its absolute address, a
+	 * chunk; 0 for none: the block's list is drawn) */
+	char **spans;
+	unsigned int *span_list;
 } level ={NULL, NULL, 0, NULL, 0, -1, NULL, 0, NULL, 0, NULL, 0, NULL, {0.0f, 0.0f, 0.0f},
 	NULL, NULL, 0, 0, NULL, NULL, 0, 0, NULL, 0, 0, NULL, NULL, 0};
 #define DRAWBOX_BOX_SHORTS 6
@@ -837,6 +842,22 @@ static void material_state(struct structure_bsp const *bsp, struct structure_lig
 		out->lightmap_key = (unsigned int)bitmap_group_try_and_get_bitmap(bsp->lightmap_group.index, lightmap->bitmap_index);
 }
 
+/* s1-draw: the kept spans freed (every free under if: free(NULL) stops this
+ * build, lesson free-null-any-close), from both the full free and the release
+ * a bsp switch and every bake begin with, before they clear level */
+static void s1draw_free(void)
+{
+	long c;
+
+	if (level.spans)
+	{
+		for (c = 0; c < level.cluster_count; c++)
+			DRAWBOX_FREE(level.spans[c]);
+		DRAWBOX_FREE(level.spans);
+	}
+	DRAWBOX_FREE(level.span_list);
+}
+
 void drawbox_level_free(void)
 {
 	/* bakesteps: each free, from the bake or an engine unload site (d1bake-boot
@@ -849,6 +870,7 @@ void drawbox_level_free(void)
 	if (steps)
 		platform_log("bakesteps: free, allocated %08x, level at %08x, %u bytes", (unsigned int)level.allocated,
 			(unsigned int)&level, (unsigned int)sizeof(level));
+	s1draw_free();
 	DRAWBOX_FREE(level.allocated);
 	DRAWBOX_FREE(level.runs);
 	if (steps)
@@ -876,6 +898,7 @@ void drawbox_level_release(void)
 	if (psp_keep("bakesteps"))
 		platform_log("bakesteps: release, allocated %08x, capacity %u", (unsigned int)allocated, capacity);
 	DRAWBOX_FREE(level.runs);
+	s1draw_free();
 	memset(&level, 0, sizeof(level));
 	level.allocated = allocated;
 	level.block = block;
@@ -922,6 +945,12 @@ static struct { unsigned long clusters, kb; } heldset_most;
  * last change, and the frame it changed */
 static unsigned int heldset_f2[DRAWBOX_HELDSET_CLUSTERS];
 static unsigned int heldset_records[DRAWBOX_HELDSET_CLUSTERS];
+/* s1-draw: level.span_list's low bit says the list's indices are 8-bit (its
+ * address is on a 16-byte step: S1DRAW_ADDRESS takes it off). The chunk counts
+ * are since the map began; kept and no_memory are the last bake's */
+#define S1DRAW_NARROW 1u
+#define S1DRAW_ADDRESS(word) ((word) & ~15u)
+static struct { unsigned long chunks, spans, narrow, lit, cut; unsigned int kept, no_memory; } s1draw_counts;
 static long stepunion_camera;
 static unsigned long stepunion_since;
 extern long psp_stepunion_cluster(void); /* render.c: render.cluster_index */
@@ -1009,6 +1038,31 @@ static void slot_refresh(unsigned int slot_offset)
  * order that keeps every middle state whole for a list the GE may still be
  * drawing: on, the JUMP first (a lone BASE is harmless, every address word
  * after it sets its own); off, the BASE first, then the JUMP */
+/* s1-draw (4): the same switch in the chunk's list in its span (same
+ * lightmap_switch offset; off JUMPs to the span list's five tail words), in the
+ * same order, flipped on its own state so it can never drift from the block's */
+static void s1draw_switch(unsigned int *list, struct drawbox_chunk const *chunk, int on)
+{
+	unsigned int *at = list + chunk->lightmap_switch, off[2];
+
+	if (on == (at[1] == GE_CMD(GE_NOP, 0)))
+		return;
+	if (on)
+	{
+		at[1] = GE_CMD(GE_NOP, 0);
+		sceKernelDcacheWritebackRange(at, 8);
+		at[0] = GE_CMD(GE_NOP, 0);
+	}
+	else
+	{
+		emit_address(off, GE_JUMP, list + chunk->list_words - 5);
+		at[0] = off[0];
+		sceKernelDcacheWritebackRange(at, 8);
+		at[1] = off[1];
+	}
+	sceKernelDcacheWritebackRange(at, 8);
+}
+
 static void lightmap_switch_set(struct drawbox_chunk const *chunk, unsigned int slot_offset)
 {
 	unsigned int *list, *at, *keys, off[2];
@@ -1020,7 +1074,9 @@ static void lightmap_switch_set(struct drawbox_chunk const *chunk, unsigned int 
 	k = (long)((slot_offset - (unsigned int)((char *)level.slots - level.block)) / (DRAWBOX_SLOT_WORDS * 4));
 	keys = level.slot_keys + DRAWBOX_SLOT_KEY_WORDS * k;
 	on = keys[2] != 0;
-	list = (unsigned int *)(level.block + chunk->list_at);
+	if (level.span_list && level.span_list[chunk - level.chunks])
+		s1draw_switch((unsigned int *)S1DRAW_ADDRESS(level.span_list[chunk - level.chunks]), chunk, on);
+	list =(unsigned int *)(level.block + chunk->list_at);
 	at = list + chunk->lightmap_switch;
 	is_on = at[1] == GE_CMD(GE_NOP, 0);
 	if (on == is_on)
@@ -1509,11 +1565,34 @@ void drawbox_level_pass_prepare(short const *clusters, long cluster_count)
 			 * testing again where it runs */
 			if (level.boxes && chunk_crosses(chunk, material))
 				crossing++;
+			/* s1-draw: counted here, on the main CPU (the pass may be the ME's
+			 * replay), by the pass's own test; the pass tests again where it runs */
+			if (level.span_list)
+			{
+				unsigned int span = level.span_list[chunk - level.chunks];
+
+				s1draw_counts.chunks++;
+				if (!span)
+					continue;
+				if (!pass_nocut && level.boxes && chunk_crosses(chunk, material))
+					s1draw_counts.cut++;
+				else
+				{
+					s1draw_counts.spans++;
+					s1draw_counts.narrow += span & S1DRAW_NARROW;
+					s1draw_counts.lit += material->lightmap_at != DRAWBOX_NONE;
+				}
+			}
 		}
 	}
 	pass_counts.crossing += crossing;
 	if (crossing > pass_counts.crossing_most)
 		pass_counts.crossing_most = crossing;
+	if (level.span_list && pass_counts.frames % 300 == 0)
+		platform_log("s1draw: frames %lu chunks from spans %lu of %lu, 8-bit %lu, lit %lu, cut on block %lu, "
+			"spans kept KB %u B %u, no memory %u", pass_counts.frames, s1draw_counts.spans, s1draw_counts.chunks,
+			s1draw_counts.narrow, s1draw_counts.lit, s1draw_counts.cut, s1draw_counts.kept / 1024, s1draw_counts.kept,
+			s1draw_counts.no_memory);
 	if (heldset_on)
 	{
 		if (held_clusters > heldset_most.clusters)
@@ -1738,7 +1817,7 @@ void drawbox_level_pass(short const *clusters, long cluster_count)
 		end = chunk + cluster->chunk_count;
 		for (; chunk < end; chunk++)
 		{
-			unsigned int at;
+			unsigned int at, narrow;
 			float slope;
 
 			if (chunk->pass != DRAWBOX_PASS_OPAQUE || chunk->list_at == DRAWBOX_NONE || chunk->list_words == 0)
@@ -1759,8 +1838,17 @@ void drawbox_level_pass(short const *clusters, long cluster_count)
 			/* round 3 (2b): a chunk whose box needs the near, guard-band or far
 			 * cut this window draws its scratch list (scratch_list) */
 			scratch_cut.kept = NULL;
+			narrow = 0;
 			if (!pass_nocut && level.boxes && chunk_crosses(chunk, material))
 				at = scratch_list(chunk, material);
+			else if (level.span_list && level.span_list[chunk - level.chunks])
+			{
+				/* s1-draw (3): an uncut chunk draws its list in its cluster's
+				 * span (its own vertices and indices); a cut one, and detail,
+				 * glow and submerged, stay on the block */
+				at = S1DRAW_ADDRESS(level.span_list[chunk - level.chunks]);
+				narrow = level.span_list[chunk - level.chunks] & S1DRAW_NARROW;
+			}
 			slope = 0.0f;
 			if (base->on)
 			{
@@ -1774,6 +1862,11 @@ void drawbox_level_pass(short const *clusters, long cluster_count)
 			sceGuSendCommandi(GE_BASE, (int)((at >> 8) & 0xf0000u));
 			sceGuSendCommandi(GE_CALL, (int)(at & 0xffffffu));
 			calls++;
+			/* s1-draw (3): an 8-bit list leaves VTYPE at 8-bit indices; detail,
+			 * glow and submerged read the block's 16-bit ones and take the list
+			 * to have left it compact (detail_chunk's note) */
+			if (narrow)
+				sceGuSendCommandi(GE_VTYPE, (int)GE_COMPACT_VTYPE);
 			/* d1-detail (b): the detail passes, for a chunk with a bound map and a
 			 * box the fade's far end reaches (the old draw's near buckets) */
 			if (detail && (material->detail_slot_at[0] != DRAWBOX_NONE || material->detail_slot_at[1] != DRAWBOX_NONE))
@@ -2355,6 +2448,68 @@ static void s1span_list(unsigned int *words, struct drawbox_chunk const *chunk, 
 	}
 }
 
+/* s1-draw (2): a span placed at base (its address, on a 16-byte step): the
+ * inverse of s1span_list, record by record. Each list's IADDR, VADDR and JUMP
+ * (offsets into the span) get base added; its CALLs stay as they are (the
+ * bsp's own). A chunk whose vertices are 256 or fewer gets its VTYPE word at
+ * 8-bit indices: the span alone says which, as ALIGN(distinct x COMPACT_BYTES)
+ * (its vertex part, halved when lit) is no more than 256 x COMPACT_BYTES
+ * exactly when distinct is 256 or fewer, and the next record follows its
+ * indices. Writes span_list (when not NULL) a chunk from first: the list's
+ * address, S1DRAW_NARROW set for 8-bit; returns the chunks it saw */
+static unsigned int s1span_place(char *span, unsigned int base, unsigned int *span_list)
+{
+	struct s1span_header header;
+	unsigned int at = DRAWBOX_ALIGN(sizeof header), n;
+
+	memcpy(&header, span, sizeof header);
+	for (n = 0; n < header.chunk_count && at < header.bytes; n++)
+	{
+		struct drawbox_chunk record;
+		unsigned int next, narrow = 0;
+
+		memcpy(&record, span + at, sizeof record);
+		next = at + DRAWBOX_ALIGN(sizeof record);
+		if (record.list_at != DRAWBOX_NONE)
+			next += DRAWBOX_ALIGN(record.list_words * 4);
+		if (record.index_at != DRAWBOX_NONE)
+		{
+			int lit = record.material < level.material_count &&
+				level.materials[record.material].lightmap_at != DRAWBOX_NONE;
+
+			narrow = (record.index_at - next) / (lit ? 2 : 1) <= 256 * DRAWBOX_COMPACT_BYTES;
+			next = DRAWBOX_ALIGN(record.index_at + record.index_count * (narrow ? 1 : 2));
+		}
+		if (record.list_at != DRAWBOX_NONE)
+		{
+			unsigned int *words = (unsigned int *)(span + record.list_at);
+			unsigned int i;
+
+			for (i = 0; i + 1 < record.list_words; i++)
+			{
+				unsigned int op;
+
+				if (narrow && words[i] == GE_CMD(GE_VTYPE, GE_COMPACT_VTYPE))
+					words[i] = GE_CMD(GE_VTYPE, (GE_COMPACT_VTYPE & ~(3u << 11)) | (1u << 11));
+				if ((words[i] >> 24) != GE_BASE)
+					continue;
+				op = words[i + 1] >> 24;
+				if (op == GE_IADDR || op == GE_VADDR || op == GE_JUMP)
+				{
+					emit_address(words + i, op, (void const *)(base +
+						(((words[i] & 0x0f0000u) << 8) | (words[i + 1] & 0xffffffu))));
+					i++;
+				}
+			}
+			if (span_list && record.list_words != 0)
+				span_list[n] = (base + record.list_at) | (narrow ? S1DRAW_NARROW : 0);
+		}
+		at = next;
+	}
+	sceKernelDcacheWritebackRange(span, header.bytes);
+	return n;
+}
+
 static void s1span_print(short bsp_index)
 {
 	unsigned int most = 0, sum = 0, largest = 0, f2 = 0, records = 0, mismatches = 0, normals = 0, failed = 0;
@@ -2363,7 +2518,35 @@ static void s1span_print(short bsp_index)
 	unsigned char *seen;
 	unsigned short *remap;
 	long c, k, largest_at = -1;
+	/* s1-draw (1): under "s1draw" the spans are kept, not freed (each malloc'd
+	 * 15 bytes over and placed on a 16-byte step), and every chunk's list in its
+	 * span noted (malloc, never calloc: lesson bake-no-calloc) */
+	int draw = psp_keep("s1draw");
 
+	s1draw_counts.kept = s1draw_counts.no_memory = 0;
+	if (draw)
+	{
+		level.spans = (char **)malloc((unsigned int)level.cluster_count * sizeof(char *));
+		level.span_list = (unsigned int *)malloc((unsigned int)level.chunk_count * sizeof(unsigned int));
+		if (!level.spans || !level.span_list)
+		{
+			platform_log("s1draw: bsp %d: no memory for %ld spans' and %ld chunks' table, drawn from the block",
+				(int)bsp_index, level.cluster_count, level.chunk_count);
+			/* not s1draw_free: spans' pointers aren't cleared yet */
+			DRAWBOX_FREE(level.spans);
+			DRAWBOX_FREE(level.span_list);
+			level.spans = NULL;
+			level.span_list = NULL;
+			draw = 0;
+		}
+		else
+		{
+			memset(level.spans, 0, (unsigned int)level.cluster_count * sizeof(char *));
+			memset(level.span_list, 0, (unsigned int)level.chunk_count * sizeof(unsigned int));
+			s1draw_counts.kept = (unsigned int)level.cluster_count * sizeof(char *) +
+				(unsigned int)level.chunk_count * sizeof(unsigned int);
+		}
+	}
 	for (k = 0; k < level.material_count; k++)
 		if (level.materials[k].base_at != DRAWBOX_NONE && (unsigned int)level.materials[k].count > most)
 			most = (unsigned int)level.materials[k].count;
@@ -2382,7 +2565,7 @@ static void s1span_print(short bsp_index)
 		struct s1span_header header;
 		unsigned int bytes = DRAWBOX_ALIGN(sizeof header), at, n, chunks = 0;
 		unsigned int record_bytes = 0, vertices = 0, vertex_bytes_here = 0, index_bytes = 0;
-		char *span;
+		char *span, *raw;
 
 		f2 += heldset_f2[c];
 		records += heldset_records[c];
@@ -2404,12 +2587,13 @@ static void s1span_print(short bsp_index)
 					DRAWBOX_ALIGN(chunk->index_count * (distinct <= 256 ? 1 : 2));
 			}
 		}
-		span = (char *)malloc(bytes);
-		if (!span)
+		raw = (char *)malloc(bytes + (draw ? 15 : 0));
+		if (!raw)
 		{
 			failed++;
 			continue;
 		}
+		span = draw ? (char *)DRAWBOX_ALIGN((unsigned int)raw) : raw;
 		memset(span, 0, bytes);
 		header.chunk_count = chunks;
 		header.bytes = bytes;
@@ -2492,7 +2676,15 @@ static void s1span_print(short bsp_index)
 						mismatches++;
 				}
 		}
-		DRAWBOX_FREE(span);
+		if (draw)
+		{
+			/* s1-draw (1), (2): kept, placed where it lies, its lists noted */
+			level.spans[c] = raw;
+			s1span_place(span, (unsigned int)span, level.span_list + cluster->first_chunk);
+			s1draw_counts.kept += bytes + 15;
+		}
+		else
+			DRAWBOX_FREE(raw);
 		sum += bytes;
 		normals += vertices * DRAWBOX_NORMAL_BYTES;
 		if (bytes > largest)
@@ -2508,6 +2700,15 @@ static void s1span_print(short bsp_index)
 	}
 	DRAWBOX_FREE(seen);
 	DRAWBOX_FREE(remap);
+	if (draw)
+	{
+		/* the pass may be the ME's replay: the table it reads goes to memory */
+		s1draw_counts.no_memory = failed;
+		sceKernelDcacheWritebackRange(level.span_list, (unsigned int)level.chunk_count * sizeof(unsigned int));
+		sceKernelDcacheWritebackRange(&level, sizeof(level));
+		platform_log("s1draw: bsp %d: spans kept %ld, KB %u, no memory %u", (int)bsp_index,
+			level.cluster_count - (long)failed, s1draw_counts.kept / 1024, failed);
+	}
 	platform_log("s1span: bsp %d: clusters %ld spans KB %u largest KB %u (cluster %ld) f2 KB %u records KB %u mismatches %u",
 		(int)bsp_index, level.cluster_count, sum / 1024, largest / 1024, largest_at, f2 / 1024, records / 1024, mismatches);
 	platform_log("s1span: bsp %d: largest span, cluster %ld: chunks %u, records and lists %u B, vertices %u in %u B, "
