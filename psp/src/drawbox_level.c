@@ -154,6 +154,8 @@ void psp_ge_layer_count(int what, unsigned long n);
 #define LTC_BASE 0
 #define LTC_DETAIL 1
 #define LTC_DETAIL_CHUNKS 2
+#define LTC_BASE_MATERIALS 15 /* d1-lightwhy: psp_ge.c asserts it */
+void psp_ge_layer_seen(int what, unsigned int key);
 void psp_ge_level_chunk_glow(void const *shader, unsigned int const colors[2], float const uv_scale[2],
 	float const uv_offset[2], void const *base_pool, unsigned short const *indices, unsigned int index_count, unsigned short const *kept,
 	unsigned int kept_count, void const *corners, unsigned int corner_count);
@@ -1673,6 +1675,7 @@ void drawbox_level_pass(short const *clusters, long cluster_count)
 			sceGuSendCommandi(GE_BASE, (int)((at >> 8) & 0xf0000u));
 			sceGuSendCommandi(GE_CALL, (int)(at & 0xffffffu));
 			calls++;
+			psp_ge_layer_seen(LTC_BASE_MATERIALS, (unsigned int)chunk->material + 1u); /* d1-lightwhy */
 			/* d1-detail (b): the detail passes, for a chunk with a bound map and a
 			 * box the fade's far end reaches (the old draw's near buckets) */
 			if (detail && (material->detail_slot_at[0] != DRAWBOX_NONE || material->detail_slot_at[1] != DRAWBOX_NONE))

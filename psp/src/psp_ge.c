@@ -1990,7 +1990,7 @@ static void replay_kinds_report(unsigned int frames)
 }
 
 /* "layertrace": each render job's time by layer (below, with the layers) */
-static void layertrace_job_begin(void);
+static void layertrace_job_begin(int frame_start);
 static void layertrace_job_end(void);
 
 /* build 112: "gemeon" (with gedefer): the run carried out as the Media
@@ -2012,7 +2012,7 @@ unsigned int psp_ge_me_replay(const unsigned int *args, unsigned int *results)
 	if (args[4] != 3 || args[3] || args[5] == 0)
 		me_memo_run_start(1);
 	me_memo_in_job = 1;
-	layertrace_job_begin();
+	layertrace_job_begin(args[4] != 3 || args[3] || args[5] == 0);
 	if (args[4] == 3 && args[3])
 	{
 		/* mechunk: what the main CPU has published, as it publishes it,
@@ -3448,13 +3448,27 @@ what was added since the last one. drawbox_level.c holds the same numbers.
 Off: one test a mark, no change to the list */
 enum { LT_BASE, LT_DETAIL, LT_GLOW, LT_LIGHTS, LT_SEETHROUGH, LT_FOG, LT_LAYERS };
 enum { LTC_BASE, LTC_DETAIL, LTC_DETAIL_CHUNKS, LTC_GLOW, LTC_LIGHTS, LTC_SEE_LEVEL, LTC_SEE_PARTS, LTC_SEE_DRAWN,
-	LTC_FOG, LTC_COUNTS };
+	LTC_FOG,
+	/* d1-lightwhy: the lights layer's work and the base's materials, a frame
+	(drawbox_level.c's LTC_BASE_MATERIALS is the same number) */
+	LTC_WHY_PAIRS, LTC_WHY_LIGHTS, LTC_WHY_VERTICES, LTC_WHY_LOOKED, LTC_WHY_LIT, LTC_WHY_KEPT, LTC_BASE_MATERIALS,
+	LTC_COUNTS };
+_Static_assert(LTC_BASE_MATERIALS == 15, "drawbox_level.c's LTC_BASE_MATERIALS");
+/* d1-lightwhy: the lights layer's time by part, in the side's clock (setup is
+the call less the other four; see-fill and normals are within fetch) */
+enum { LW_FETCH, LW_SEE_FILL, LW_NORMALS, LW_SETUP, LW_LIGHT, LW_LIST, LW_PARTS };
+#define LW_SEEN 128 /* distinct keys a frame, each set; past it each counts as new */
 struct layertrace_side
 {
 	unsigned long long ticks[LT_LAYERS]; /* [0] main CPU, us; [1] ME, cycles */
 	unsigned long counts[LTC_COUNTS];
 	int now; /* the layer running, plus 1; 0 for none */
 	unsigned int mark;
+	/* d1-lightwhy: parts summed; this light call's stamps (0 for none); the
+	frame's lights and base materials seen (keys, 0 empty; cleared at a job's start) */
+	unsigned long long why[LW_PARTS];
+	unsigned int why_fetch, why_loop, why_loop_end;
+	unsigned int seen[2][LW_SEEN];
 } __attribute__((aligned(64)));
 static struct layertrace_side layertrace_sides[2];
 static int layertrace_on = -1;
@@ -3491,6 +3505,42 @@ void psp_ge_layer_count(int what, unsigned long n)
 		layertrace_sides[psp_on_me()].counts[what] += n;
 }
 
+/* d1-lightwhy: a key (a light, a base material) counted under what
+(LTC_WHY_LIGHTS or LTC_BASE_MATERIALS) the first time this frame's job meets it */
+void psp_ge_layer_seen(int what, unsigned int key)
+{
+	unsigned int *set, i, k;
+
+	if (__builtin_expect(layertrace_on <= 0, 1))
+		return;
+	set = layertrace_sides[psp_on_me()].seen[what == LTC_BASE_MATERIALS];
+	key = key ? key : 1;
+	for (i = (key ^ (key >> 7) ^ (key >> 17)) & (LW_SEEN - 1), k = 0; k < LW_SEEN; k++, i = (i + 1) & (LW_SEEN - 1))
+	{
+		if (set[i] == key)
+			return;
+		if (!set[i])
+		{
+			set[i] = key;
+			break;
+		}
+	}
+	layertrace_sides[psp_on_me()].counts[what]++;
+}
+
+/* d1-lightwhy: the side's clock now, or 0 with the trace off (one test) */
+static inline unsigned int lightwhy_clock(void)
+{
+	return __builtin_expect(layertrace_on <= 0, 1) ? 0 : replay_clock(psp_on_me());
+}
+
+/* d1-lightwhy: ticks since a stamp added to a part (nothing for a 0 stamp) */
+static inline void lightwhy_add(int part, unsigned int since)
+{
+	if (__builtin_expect(layertrace_on > 0, 0) && since)
+		layertrace_sides[psp_on_me()].why[part] += replay_clock(psp_on_me()) - since;
+}
+
 /* "layertrace": a render job (psp_ge_me_replay, whichever CPU runs it) split
 by layer: the side's ticks at entry and exit, the open layer closed first so
 its time counts in that job. Sums only ever added to; the worsts are of the
@@ -3518,7 +3568,7 @@ static void layertrace_close(struct layertrace_side *side, int me)
 	side->mark = now;
 }
 
-static void __attribute__((noinline)) layertrace_job_begin(void)
+static void __attribute__((noinline)) layertrace_job_begin(int frame_start)
 {
 	struct layertrace_job *job;
 	int me, k;
@@ -3531,6 +3581,8 @@ static void __attribute__((noinline)) layertrace_job_begin(void)
 	for (k = 0; k < LT_LAYERS; k++)
 		job->at_entry[k] = layertrace_sides[me].ticks[k];
 	job->entry = layertrace_sides[me].mark;
+	if (frame_start) /* d1-lightwhy: the frame's lights and materials start over */
+		memset(layertrace_sides[me].seen, 0, sizeof(layertrace_sides[me].seen));
 }
 
 static void __attribute__((noinline)) layertrace_job_end(void)
@@ -3671,6 +3723,34 @@ static void layertrace_report(unsigned int frames)
 		us[0][LT_SEETHROUGH], us[1][LT_SEETHROUGH], n[LTC_SEE_LEVEL], n[LTC_SEE_PARTS], n[LTC_SEE_DRAWN],
 		us[0][LT_FOG], us[1][LT_FOG], n[LTC_FOG], counts_all[LTC_BASE], counts_all[LTC_DETAIL], counts_all[LTC_DETAIL_CHUNKS],
 		counts_all[LTC_GLOW], counts_all[LTC_FOG]);
+	{
+		/* d1-lightwhy: the lights layer by part, and its work, a frame */
+		static unsigned long long why_before[2][LW_PARTS];
+		float w[2][LW_PARTS];
+
+		memset(w, 0, sizeof(w));
+		for (me = 0; me < 2; me++)
+		{
+			const volatile struct layertrace_side *side = me ?
+				(const volatile struct layertrace_side *)(0x40000000u | (unsigned int)&layertrace_sides[1]) : &layertrace_sides[0];
+
+			for (k = 0; k < LW_PARTS; k++)
+			{
+				unsigned long long t = side->why[k];
+
+				if (!me || rate > 0.0f)
+					w[me][k] = (float)(t - why_before[me][k]) / (me ? rate : 1.0f) / (float)frames;
+				why_before[me][k] = t;
+			}
+		}
+		platform_log("GE: layerwhy: us a frame main/ME: fetch %.0f/%.0f (see-fill %.0f/%.0f normals %.0f/%.0f) "
+			"setup %.0f/%.0f light %.0f/%.0f list %.0f/%.0f; a frame: pairs %.1f lights %.1f vertices %.0f "
+			"triangles looked %.0f lit %.0f kept %.0f; base draws %.1f materials %.1f",
+			w[0][LW_FETCH], w[1][LW_FETCH], w[0][LW_SEE_FILL], w[1][LW_SEE_FILL], w[0][LW_NORMALS], w[1][LW_NORMALS],
+			w[0][LW_SETUP], w[1][LW_SETUP], w[0][LW_LIGHT], w[1][LW_LIGHT], w[0][LW_LIST], w[1][LW_LIST],
+			n[LTC_WHY_PAIRS], n[LTC_WHY_LIGHTS], n[LTC_WHY_VERTICES], n[LTC_WHY_LOOKED], n[LTC_WHY_LIT], n[LTC_WHY_KEPT],
+			n[LTC_BASE], n[LTC_BASE_MATERIALS]);
+	}
 	layertrace_job_report(rate);
 }
 
@@ -12576,6 +12656,8 @@ void psp_ge_draw_level(const void *vertices, const void *lightmap_vertices, int 
 	unsigned long drawn_before = draws_this_frame;
 	psp_ge_draw_level_body(vertices, lightmap_vertices, vertex_count, indices, triangle_count, color, base_key, lightmap_key, alpha_tested);
 	psp_ge_layer_count(LTC_BASE, draws_this_frame - drawn_before);
+	if (draws_this_frame != drawn_before)
+		psp_ge_layer_seen(LTC_BASE_MATERIALS, base_key); /* d1-lightwhy */
 	psp_ge_layer_kind(layer);
 	ge_category = 0;
 	ge_entry_us[0] += ge_clock() - start;
@@ -26974,11 +27056,18 @@ static struct level_stream *drawbox_light_stream(const void *vertices, const uns
 		drawbox_light_no_room++;
 		return NULL;
 	}
+	/* d1-lightwhy: the vertices fetched, the fill and the normals timed apart */
+	unsigned int why_at = lightwhy_clock();
+
+	psp_ge_layer_count(LTC_WHY_VERTICES, highest - lowest + 1);
 	copy = drawbox_see_fill(material, lowest, highest, room, copy, &drawbox_light_past);
+	lightwhy_add(LW_SEE_FILL, why_at);
 	if (!copy)
 		return NULL;
+	why_at = lightwhy_clock();
 	for (i = lowest; i <= highest; i++)
 		normals[i - lowest] = drawbox_level_normal(material, (int)i);
+	lightwhy_add(LW_NORMALS, why_at);
 	copy->normals = normals - lowest;
 	if (drawboxcmp_on < 0)
 		drawboxcmp_on = psp_keep("drawboxcmp") != 0;
@@ -27023,6 +27112,82 @@ static int drawbox_light_compact_matrix(const struct level_stream *stream, const
 }
 #endif
 
+/* d1-lightwhy: a light call's start: this call's stamps cleared, its light
+(the state at psp_ge_light_draw's entry: position, radius, colour) counted
+once a frame; the side's clock, 0 with the trace off */
+static unsigned int __attribute__((noinline)) lightwhy_call_begin(void)
+{
+	struct layertrace_side *side;
+	unsigned int key = 0, i;
+	const unsigned int *w;
+
+	if (__builtin_expect(layertrace_on <= 0, 1))
+		return 0;
+	side = &layertrace_sides[psp_on_me()];
+	side->why_fetch = side->why_loop = side->why_loop_end = 0;
+	w = (const unsigned int *)light.position;
+	for (i = 0; i < 3; i++)
+		key = (key ^ w[i]) * 16777619u;
+	key = (key ^ *(const unsigned int *)&light.radius) * 16777619u;
+	w = (const unsigned int *)light.color;
+	for (i = 0; i < 3; i++)
+		key = (key ^ w[i]) * 16777619u;
+	psp_ge_layer_seen(LTC_WHY_LIGHTS, key);
+	return replay_clock(psp_on_me());
+}
+
+/* d1-lightwhy: the call's end: its time split into fetch, light (the
+triangle loop), list (after the loop) and setup (the rest) */
+static void __attribute__((noinline)) lightwhy_call_end(unsigned int start)
+{
+	struct layertrace_side *side;
+	unsigned int now, whole, lit = 0, list = 0, setup;
+
+	if (__builtin_expect(layertrace_on <= 0, 1) || !start)
+		return;
+	side = &layertrace_sides[psp_on_me()];
+	now = replay_clock(psp_on_me());
+	whole = now - start;
+	if (side->why_loop)
+	{
+		unsigned int loop_end = side->why_loop_end ? side->why_loop_end : now;
+
+		lit = loop_end - side->why_loop;
+		list = now - loop_end;
+	}
+	setup = whole > side->why_fetch + lit + list ? whole - side->why_fetch - lit - list : 0;
+	side->why[LW_FETCH] += side->why_fetch;
+	side->why[LW_SETUP] += setup;
+	side->why[LW_LIGHT] += lit;
+	side->why[LW_LIST] += list;
+}
+
+/* d1-lightwhy: the triangle loop starts (a pair: one material, one light) */
+static inline void lightwhy_loop_begin(void)
+{
+	if (__builtin_expect(layertrace_on > 0, 0))
+	{
+		struct layertrace_side *side = &layertrace_sides[psp_on_me()];
+
+		side->why_loop = replay_clock(psp_on_me());
+		side->counts[LTC_WHY_PAIRS]++;
+	}
+}
+
+/* d1-lightwhy: the triangle loop ends: its triangles looked at, lit, kept */
+static inline void lightwhy_loop_end(unsigned long looked, unsigned long lit, long kept)
+{
+	if (__builtin_expect(layertrace_on > 0, 0))
+	{
+		struct layertrace_side *side = &layertrace_sides[psp_on_me()];
+
+		side->why_loop_end = replay_clock(psp_on_me());
+		side->counts[LTC_WHY_LOOKED] += looked;
+		side->counts[LTC_WHY_LIT] += lit;
+		side->counts[LTC_WHY_KEPT] += (unsigned long)kept;
+	}
+}
+
 static void psp_ge_light_draw_body(const void *vertices, int vertex_count, const unsigned short *indices, long triangle_count,
 	unsigned int base_key)
 {
@@ -27048,11 +27213,16 @@ static void psp_ge_light_draw_body(const void *vertices, int vertex_count, const
 		return;
 	}
 	cut_store_begin(&light_pieces, cut_corners, MAXIMUM_CUT_CORNERS, CUT_OTHER);
+	unsigned int why_fetch_at = lightwhy_clock(); /* d1-lightwhy: fetch */
 #if defined(PSP_DRAWBOX)
 	stream = drawbox_light_stream(vertices, &indices, &triangle_count, &vertex_count);
 #else
 	stream = level_stream_find(vertices);
+	if (stream)
+		psp_ge_layer_count(LTC_WHY_VERTICES, (unsigned long)stream->count); /* d1-lightwhy: handed ready */
 #endif
+	if (why_fetch_at)
+		layertrace_sides[psp_on_me()].why_fetch = lightwhy_clock() - why_fetch_at;
 	if (!stream)
 		return;
 	/* the light from the copy's origin, as its positions are
@@ -27144,6 +27314,7 @@ static void psp_ge_light_draw_body(const void *vertices, int vertex_count, const
 
 	if (ring_look)
 		psp_me_ring_look_start();
+	lightwhy_loop_begin(); /* d1-lightwhy: light */
 	for (index = 0; index < triangle_count && kept_count < SCRATCH_TRIANGLES; index++)
 	{
 		const unsigned short *triangle = indices + 3 * index;
@@ -27444,6 +27615,7 @@ static void psp_ge_light_draw_body(const void *vertices, int vertex_count, const
 		light_emit(corners, out, &kept_count, &cut_count);
 		light_emit_exact = 0;
 	}
+	lightwhy_loop_end(probe_looked, probe_lit, kept_count); /* d1-lightwhy: list from here */
 #ifdef PSP_RECON
 	if (census_run_count)
 		census_light_run(census_run_count, census_run_nearest, census_radius_squared);
@@ -27708,7 +27880,9 @@ void psp_ge_light_draw(const void *vertices, int vertex_count, const unsigned sh
 	memcpy(position, light.position, sizeof(position));
 	int layer = psp_ge_layer_kind(LT_LIGHTS);
 	unsigned long lit_before = lights_drawn;
+	unsigned int why_start = lightwhy_call_begin();
 	psp_ge_light_draw_body(vertices, vertex_count, indices, triangle_count, base_key);
+	lightwhy_call_end(why_start);
 	psp_ge_layer_count(LTC_LIGHTS, lights_drawn - lit_before);
 	psp_ge_layer_kind(layer);
 	memcpy(light.position, position, sizeof(position));
