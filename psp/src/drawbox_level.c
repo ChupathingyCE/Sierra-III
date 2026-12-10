@@ -425,8 +425,8 @@ static struct
 	short *boxes;
 	unsigned short *order; /* in the block, d1-lookup: the materials with pack vertices by vertex_address */
 	long order_count;
-	/* d1-bspbake: the bytes the held block fits (malloc'd bytes + 15, less
-	 * the 16-byte round-up's worst case); kept across drawbox_level_release */
+	/* d1-bspbake: the bytes malloc gave the held block (a bake's bytes + 15
+	 * fit when no more than this); kept across drawbox_level_release */
 	unsigned int capacity;
 } level ={NULL, NULL, 0, NULL, 0, -1, NULL, 0, NULL, 0, NULL, 0, NULL, {0.0f, 0.0f, 0.0f},
 	NULL, NULL, 0, 0, NULL, NULL, 0, 0, NULL, 0, 0, NULL, NULL, 0};
@@ -2243,8 +2243,9 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 		return;
 	stride = psp_geo_level_stride();
 	if (steps)
-		platform_log("bakesteps: stride %u; freeing", stride);
-	drawbox_level_free();
+		platform_log("bakesteps: stride %u; releasing", stride);
+	/* d1-bspbake: the last bsp's contents go, its block is held for this one */
+	drawbox_level_release();
 	memset(&list_parts, 0, sizeof(list_parts));
 	if (steps)
 		platform_log("bakesteps: bsp %d at %08x: %ld lightmaps, %ld surfaces, %ld clusters, %ld leaves, %ld refs, stride %u",
@@ -2383,8 +2384,38 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 
 		psp_ge_display_list_take();
 	}
-	level.allocated = malloc(bytes + 15);
-	level.block = level.allocated ? (char *)(((unsigned int)level.allocated + 15u) & ~15u) : NULL;
+	{
+		/* d1-bspbake (lead 21:5x): the held block reused when this bsp fits
+		 * it, else freed and asked again (a grow). Last frame's lists CALL
+		 * into it, so before it is written the frame end's waits are taken
+		 * early (psp_ge_level_quiet: the frame out with the ME collected,
+		 * the shown list settled) */
+		extern int psp_ge_level_quiet(void);
+		const char *how = "new";
+		int waited = 0;
+
+		if (level.allocated)
+		{
+			waited = psp_ge_level_quiet();
+			if (bytes + 15u <= level.capacity)
+				how = "held";
+			else
+			{
+				how = "grew";
+				DRAWBOX_FREE(level.allocated);
+				level.allocated = NULL;
+				level.capacity = 0;
+			}
+		}
+		if (!level.allocated)
+		{
+			level.allocated = malloc(bytes + 15);
+			level.capacity = level.allocated ? bytes + 15u : 0;
+		}
+		level.block = level.allocated ? (char *)(((unsigned int)level.allocated + 15u) & ~15u) : NULL;
+		platform_log("drawbox level: bsp %d: block %s %u of %u%s", (int)bsp_index, how, bytes + 15u, level.capacity,
+			waited ? " (GE waited)" : "");
+	}
 	scratch = most_all > 0 ? (float *)malloc(most_all * 2 * DRAWBOX_GE_VERTEX_BYTES) : NULL;
 	/* d1-pool: the pack's bytes come in by a synchronous read into one reusable
 	 * buffer, the largest material's count * (stride + 8); psp_geo_lock, the
@@ -2396,7 +2427,8 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 			(unsigned int)level.block, most_all, (unsigned int)scratch, (unsigned int)pack_bytes);
 	if (!level.block || (most > 0 && (!scratch || !pack_bytes)))
 	{
-		platform_log("drawbox level: bsp %d: no memory for %u bytes", (int)bsp_index, bytes);
+		platform_log("drawbox level: bsp %d: no memory for %u bytes (block %s, scratch %s, pack %s)", (int)bsp_index, bytes,
+			level.block ? "ok" : "FAILED", most > 0 && !scratch ? "FAILED" : "ok", most > 0 && !pack_bytes ? "FAILED" : "ok");
 		DRAWBOX_FREE(pack_bytes);
 		DRAWBOX_FREE(scratch);
 		DRAWBOX_FREE(material_of);

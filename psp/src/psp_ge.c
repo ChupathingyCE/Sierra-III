@@ -31193,6 +31193,34 @@ void psp_ge_exit_drain(void)
 		waited < 200 ? "done" : "still busy", waited);
 }
 
+#ifdef PSP_DRAWBOX
+/* d1-bspbake: LEVEL's held block is about to be written by the next bsp's
+bake, and last frame's lists CALL into it. The frame end's own waits, taken
+early: the frame out with the Media Engine collected (inflight_sync, the
+geinflight wait a frame), then the shown list settled (show2_settle, as
+psp_ge_triangles_wait does before the engine triangles' ring reuses a range
+the last frame read). Without geinflight and geshow2 the frame end has
+already synced the GE, so both are no-ops. 1 if anything was waited for */
+int psp_ge_level_quiet(void)
+{
+	int waited = 0;
+
+	if (!ge_ready)
+		return 0;
+	if (inflight_pending)
+	{
+		inflight_sync();
+		waited = 1;
+	}
+	if (show2_owed)
+	{
+		show2_settle(SHOW2_OTHER);
+		waited = 1;
+	}
+	return waited;
+}
+#endif
+
 /* B41's sleepready and sleepdryN (psp_sleep.c), on the game thread with no
 frame of its own open (a frame's first window, a load's frame): everything
 the GE layer has out finished, so nothing of it runs while the PSP sleeps.
