@@ -2280,6 +2280,241 @@ static void pool_dump(long k, struct drawbox_material const *pool, char const *r
 		unsigned_error[0], unsigned_error[1]);
 }
 
+/* s1-span (bspform S1's pack form, briefs/d1_bspform.md "S1 build cut"),
+ * "s1span" under "heldset" (its f2 and records are the line's yardstick):
+ * prints only. Each cluster laid out as one span in a malloc'd buffer, every
+ * part on a 16-byte step: the header, then a chunk at a time its record, its
+ * list's words, its distinct vertices in first-use order (the base pool's, then
+ * the lightmap pool's when lit; no normals, L2) and its indices into them, a
+ * byte each when it has 256 or fewer, else two. The record's index_at and
+ * list_at and the list's IADDR, VADDR and JUMP are offsets into the span; its
+ * CALLs (matrix, bind slots, fog) stay on the bsp's own, which no span holds.
+ * The list's VTYPE still says 16-bit indices: the draw from spans sets it */
+struct s1span_header
+{
+	unsigned int chunk_count, bytes;
+};
+
+/* a chunk's pool under heldset's guards, or NULL: no vertices go in its span */
+static struct drawbox_material const *s1span_pool(struct drawbox_chunk const *chunk)
+{
+	struct drawbox_material const *pool;
+
+	if (chunk->material >= level.material_count)
+		return NULL;
+	pool = &level.materials[chunk->material];
+	return pool->drawn && pool->base_at != DRAWBOX_NONE ? pool : NULL;
+}
+
+/* the chunk's distinct vertices numbered in first-use order, in remap by pool
+ * index (seen: a bit each, most/8 + 1 bytes); how many */
+static unsigned int s1span_number(struct drawbox_chunk const *chunk, struct drawbox_material const *pool,
+	unsigned char *seen, unsigned int most, unsigned short *remap)
+{
+	unsigned short const *index = (unsigned short const *)(level.block + chunk->index_at);
+	unsigned int j, distinct = 0;
+
+	memset(seen, 0, most / 8 + 1);
+	for (j = 0; j < chunk->index_count; j++)
+		if (index[j] < (unsigned int)pool->count && !(seen[index[j] / 8] & (1 << (index[j] % 8))))
+		{
+			seen[index[j] / 8] |= 1 << (index[j] % 8);
+			remap[index[j]] = (unsigned short)distinct++;
+		}
+	return distinct;
+}
+
+/* the chunk's list in the span (words, already copied from the block): each
+ * address into the chunk's own parts rewritten as its offset in the span */
+static void s1span_list(unsigned int *words, struct drawbox_chunk const *chunk, struct drawbox_material const *pool,
+	unsigned int list_at, unsigned int index_at, unsigned int vertex_at, unsigned int lightmap_at)
+{
+	unsigned int block = (unsigned int)level.block;
+	unsigned int list_from = (block + chunk->list_at) & 0x0fffffffu;
+	unsigned int i;
+
+	for (i = 0; i + 1 < chunk->list_words; i++)
+	{
+		unsigned int op, address, to;
+
+		if ((words[i] >> 24) != GE_BASE)
+			continue;
+		op = words[i + 1] >> 24;
+		address = ((words[i] & 0x0f0000u) << 8) | (words[i + 1] & 0xffffffu);
+		if (op == GE_IADDR)
+			to = index_at;
+		else if (op == GE_VADDR)
+			to = pool && pool->lightmap_at != DRAWBOX_NONE && address == ((block + pool->lightmap_at) & 0x0fffffffu) ?
+				lightmap_at : vertex_at;
+		else if (op == GE_JUMP)
+			to = list_at + (address - list_from);
+		else
+			continue;
+		emit_address(words + i, op, (void const *)to);
+		i++;
+	}
+}
+
+static void s1span_print(short bsp_index)
+{
+	unsigned int most = 0, sum = 0, largest = 0, f2 = 0, records = 0, mismatches = 0, normals = 0, failed = 0;
+	/* the largest span's parts, in bytes (vertices: how many) */
+	unsigned int big_chunks = 0, big_records = 0, big_vertices = 0, big_vertex_bytes = 0, big_index_bytes = 0;
+	unsigned char *seen;
+	unsigned short *remap;
+	long c, k, largest_at = -1;
+
+	for (k = 0; k < level.material_count; k++)
+		if (level.materials[k].base_at != DRAWBOX_NONE && (unsigned int)level.materials[k].count > most)
+			most = (unsigned int)level.materials[k].count;
+	seen = (unsigned char *)malloc(most / 8 + 1);
+	remap = (unsigned short *)malloc((most + 1) * sizeof(unsigned short));
+	if (!seen || !remap)
+	{
+		platform_log("s1span: bsp %d: no memory for %u vertices' numbers, skipped", (int)bsp_index, most);
+		DRAWBOX_FREE(seen);
+		DRAWBOX_FREE(remap);
+		return;
+	}
+	for (c = 0; c < level.cluster_count; c++)
+	{
+		struct drawbox_cluster const *cluster = &level.clusters[c];
+		struct s1span_header header;
+		unsigned int bytes = DRAWBOX_ALIGN(sizeof header), at, n, chunks = 0;
+		unsigned int record_bytes = 0, vertices = 0, vertex_bytes_here = 0, index_bytes = 0;
+		char *span;
+
+		f2 += heldset_f2[c];
+		records += heldset_records[c];
+		/* the span's size */
+		for (n = 0; n < cluster->chunk_count && cluster->first_chunk + n < (unsigned int)level.chunk_count; n++)
+		{
+			struct drawbox_chunk const *chunk = &level.chunks[cluster->first_chunk + n];
+			struct drawbox_material const *pool = s1span_pool(chunk);
+
+			chunks++;
+			bytes += DRAWBOX_ALIGN(sizeof *chunk);
+			if (chunk->list_at != DRAWBOX_NONE)
+				bytes += DRAWBOX_ALIGN(chunk->list_words * 4);
+			if (pool)
+			{
+				unsigned int distinct = s1span_number(chunk, pool, seen, most, remap);
+
+				bytes += DRAWBOX_ALIGN(distinct * DRAWBOX_COMPACT_BYTES) * (pool->lightmap_at != DRAWBOX_NONE ? 2 : 1) +
+					DRAWBOX_ALIGN(chunk->index_count * (distinct <= 256 ? 1 : 2));
+			}
+		}
+		span = (char *)malloc(bytes);
+		if (!span)
+		{
+			failed++;
+			continue;
+		}
+		memset(span, 0, bytes);
+		header.chunk_count = chunks;
+		header.bytes = bytes;
+		memcpy(span, &header, sizeof header);
+		at = DRAWBOX_ALIGN(sizeof header);
+		for (n = 0; n < chunks; n++)
+		{
+			struct drawbox_chunk const *chunk = &level.chunks[cluster->first_chunk + n];
+			struct drawbox_material const *pool = s1span_pool(chunk);
+			struct drawbox_chunk copy = *chunk;
+			unsigned int record_at = at, list_at = DRAWBOX_NONE, index_at = DRAWBOX_NONE;
+			unsigned int vertex_at = 0, lightmap_at = 0, distinct = 0, wide = 0, j;
+			unsigned short const *index = (unsigned short const *)(level.block + chunk->index_at);
+			int lit = pool && pool->lightmap_at != DRAWBOX_NONE;
+
+			at += DRAWBOX_ALIGN(sizeof copy);
+			if (chunk->list_at != DRAWBOX_NONE)
+			{
+				list_at = at;
+				at += DRAWBOX_ALIGN(chunk->list_words * 4);
+			}
+			record_bytes += at - record_at;
+			if (pool)
+			{
+				distinct = s1span_number(chunk, pool, seen, most, remap);
+				wide = distinct > 256;
+				vertex_at = at;
+				at += DRAWBOX_ALIGN(distinct * DRAWBOX_COMPACT_BYTES);
+				if (lit)
+				{
+					lightmap_at = at;
+					at += DRAWBOX_ALIGN(distinct * DRAWBOX_COMPACT_BYTES);
+				}
+				vertices += distinct;
+				vertex_bytes_here += at - vertex_at;
+				index_at = at;
+				at += DRAWBOX_ALIGN(chunk->index_count * (wide ? 2 : 1));
+				index_bytes += at - index_at;
+				for (j = 0; j < chunk->index_count; j++)
+				{
+					unsigned int v = index[j], to;
+
+					if (v >= (unsigned int)pool->count)
+						continue; /* the check below counts it */
+					to = remap[v];
+					memcpy(span + vertex_at + to * DRAWBOX_COMPACT_BYTES,
+						level.block + pool->base_at + v * DRAWBOX_COMPACT_BYTES, DRAWBOX_COMPACT_BYTES);
+					if (lit)
+						memcpy(span + lightmap_at + to * DRAWBOX_COMPACT_BYTES,
+							level.block + pool->lightmap_at + v * DRAWBOX_COMPACT_BYTES, DRAWBOX_COMPACT_BYTES);
+					if (wide)
+						((unsigned short *)(span + index_at))[j] = (unsigned short)to;
+					else
+						((unsigned char *)(span + index_at))[j] = (unsigned char)to;
+				}
+			}
+			copy.index_at = index_at;
+			copy.list_at = list_at;
+			memcpy(span + record_at, &copy, sizeof copy);
+			if (list_at != DRAWBOX_NONE)
+			{
+				memcpy(span + list_at, level.block + chunk->list_at, chunk->list_words * 4);
+				s1span_list((unsigned int *)(span + list_at), chunk, pool, list_at,
+					pool ? index_at : 0, vertex_at, lightmap_at);
+			}
+			/* the proof: every index, read back from the span, names the pool's
+			 * vertex's bytes in both pools */
+			if (pool)
+				for (j = 0; j < chunk->index_count; j++)
+				{
+					unsigned int v = index[j];
+					unsigned int to = wide ? ((unsigned short const *)(span + index_at))[j] :
+						((unsigned char const *)(span + index_at))[j];
+
+					if (v >= (unsigned int)pool->count || to >= distinct ||
+						memcmp(span + vertex_at + to * DRAWBOX_COMPACT_BYTES,
+							level.block + pool->base_at + v * DRAWBOX_COMPACT_BYTES, DRAWBOX_COMPACT_BYTES) ||
+						(lit && memcmp(span + lightmap_at + to * DRAWBOX_COMPACT_BYTES,
+							level.block + pool->lightmap_at + v * DRAWBOX_COMPACT_BYTES, DRAWBOX_COMPACT_BYTES)))
+						mismatches++;
+				}
+		}
+		DRAWBOX_FREE(span);
+		sum += bytes;
+		normals += vertices * DRAWBOX_NORMAL_BYTES;
+		if (bytes > largest)
+		{
+			largest = bytes;
+			largest_at = c;
+			big_chunks = chunks;
+			big_records = record_bytes;
+			big_vertices = vertices;
+			big_vertex_bytes = vertex_bytes_here;
+			big_index_bytes = index_bytes;
+		}
+	}
+	DRAWBOX_FREE(seen);
+	DRAWBOX_FREE(remap);
+	platform_log("s1span: bsp %d: clusters %ld spans KB %u largest KB %u (cluster %ld) f2 KB %u records KB %u mismatches %u",
+		(int)bsp_index, level.cluster_count, sum / 1024, largest / 1024, largest_at, f2 / 1024, records / 1024, mismatches);
+	platform_log("s1span: bsp %d: largest span, cluster %ld: chunks %u, records and lists %u B, vertices %u in %u B, "
+		"indices %u B; all spans' normal bytes %u KB, spans with no memory %u", (int)bsp_index, largest_at, big_chunks,
+		big_records, big_vertices, big_vertex_bytes, big_index_bytes, normals / 1024, failed);
+}
+
 void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 {
 	struct structure_lightmap *lightmap;
@@ -2988,6 +3223,8 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 						largest = bytes;
 				}
 				DRAWBOX_FREE(seen);
+				if (psp_keep("s1span"))
+					s1span_print(bsp_index);
 				heldset_most.clusters = heldset_most.kb = 0;
 				heldset_on = 1;
 				platform_log("heldset: bsp %d: clusters %ld, sum %u KB, largest cluster %u KB", (int)bsp_index,
