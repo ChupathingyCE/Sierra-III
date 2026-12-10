@@ -43585,12 +43585,15 @@ static void psp_aime_restore(
 		void psp_stepdump_think(int step, long tag); /* objects.c (m-onetick step 4) */
 
 		void psp_stepdump_slice(int step, long tag); /* objects.c (m-onetick step 6) */
-		long psp_ht = copy->highest_timer < 0 ? 0 : copy->highest_timer > 127 ? 127 : copy->highest_timer;
+		long psp_ht = ai_globals->current_highest_service_timer;
 
 		psp_stepdump_think(102, psp_aime_stop_which);
-		/* step 6: any actor put back, and the slot's words with it */
+		/* step 6: any actor put back, and the slot's words as they now
+		stand (step 7: 0x20000 the round kept) */
+		psp_ht = psp_ht < 0 ? 0 : psp_ht > 127 ? 127 : psp_ht;
 		psp_stepdump_slice(21, (DATUM_INDEX_TO_ABSOLUTE_INDEX(psp_aime_current) & 0x3FF) |
-			((psp_aime_stop_which & 0x3F) << 10) | (copy->time_given ? 0x10000 : 0) | (psp_ht << 24));
+			((psp_aime_stop_which & 0x3F) << 10) | (ai_globals->time_given_this_frame ? 0x10000 : 0) |
+			(copy->slot_done ? 0x20000 : 0) | (psp_ht << 24));
 	}
 #endif
 }
