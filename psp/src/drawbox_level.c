@@ -347,6 +347,9 @@ struct drawbox_material
 	 * read uncached by the pass) */
 	char const *glow_shader;
 	unsigned int glow_color[2];
+	/* s1-readers (2): under "s1block3b" its first entry in level.homes (one a
+	 * pool vertex); DRAWBOX_NONE: none (not pooled, or no table) */
+	unsigned int home_at;
 };
 
 /* d1-pass step 4b: a lightmap's materials block (the tag's, in memory) and
@@ -546,6 +549,12 @@ static struct
 	/* s1-block (1): under "s1block", beside span_list, two words a chunk: its
 	 * span's vertex part and indices (absolute addresses; 0 for none) */
 	unsigned int *span_parts;
+	/* s1-readers (2): under "s1block3b" the home table, a word a pool vertex
+	 * of every pooled material (from its home_at): chunk << 16 | its slot in
+	 * that chunk's span vertex part, the first placed span holding it;
+	 * DRAWBOX_NONE when no held span does. home_bytes: its size */
+	unsigned int *homes;
+	unsigned int home_bytes;
 	/* s1-block (3): the records (materials, clusters, chunks, boxes, matrices,
 	 * slot keys and slots, detail keys and slots, the fog slot, order). Under
 	 * "s1block" their own area (records_bytes of it, held across bsps as the
@@ -1113,6 +1122,10 @@ static void s1draw_free(void)
 	if (level.span_parts) /* the drawbox heap stops on free(NULL) */
 		DRAWBOX_FREE(level.span_parts);
 	level.span_parts = NULL;
+	if (level.homes) /* s1-readers (2) */
+		DRAWBOX_FREE(level.homes);
+	level.homes = NULL;
+	level.home_bytes = 0;
 }
 static void groundcount_end(void); /* d1-groundcount, below */
 
@@ -2959,6 +2972,7 @@ static int s1readers_on(void)
 		s1readers = psp_keep("s1block") && psp_keep("s1block3b") ? 1 : 0;
 	return s1readers;
 }
+static void s1readers_home(unsigned int n, int set); /* s1-readers (2), below */
 
 /* the part's bytes for a vertex part (one half when lit) of half bytes */
 static unsigned int s1span_numbers_bytes(unsigned int half)
@@ -3121,6 +3135,7 @@ static unsigned int s1span_place(char *span, unsigned int base, unsigned int *sp
 					parts[0] = base + vertex_at;
 					parts[1] = record.index_at != DRAWBOX_NONE ? base + record.index_at : 0;
 					sceKernelDcacheWritebackRange(parts, 2 * sizeof(unsigned int));
+					s1readers_home((unsigned int)(span_list - level.span_list + n), 1);
 				}
 			}
 		}
@@ -3132,12 +3147,108 @@ static unsigned int s1span_place(char *span, unsigned int base, unsigned int *sp
 
 /* s1-block (1): the parts table beside a new span_list, under "s1block",
  * empty (s1span_place fills it; malloc, never calloc: lesson bake-no-calloc) */
+/* s1-readers (2): the home table, under s1readers_on: each pooled material
+ * (s1span_pool's guards, so exactly those whose spans carry pool numbers) gets
+ * home_at, its count of entries from there, all DRAWBOX_NONE till a span is
+ * placed (malloc, never calloc: lesson bake-no-calloc). Every other material,
+ * and all of them with no table, home_at DRAWBOX_NONE */
+static unsigned long s1readers_home_far; /* chunks past 0xffff: never homed */
+
+static void s1readers_homes_take(short bsp_index)
+{
+	unsigned int total = 0;
+	long k;
+
+	if (!s1readers_on() || !level.materials)
+		return;
+	if (level.homes) /* the drawbox heap stops on free(NULL) */
+		DRAWBOX_FREE(level.homes);
+	level.homes = NULL;
+	level.home_bytes = 0;
+	s1readers_home_far = 0;
+	for (k = 0; k < level.material_count; k++)
+	{
+		struct drawbox_material *material = &level.materials[k];
+
+		material->home_at = DRAWBOX_NONE;
+		if (material->drawn && material->base_at != DRAWBOX_NONE && material->count > 0)
+		{
+			material->home_at = total;
+			total += (unsigned int)material->count;
+		}
+	}
+	if (total)
+		level.homes = (unsigned int *)malloc(total * sizeof(unsigned int));
+	if (!level.homes)
+	{
+		for (k = 0; k < level.material_count; k++)
+			level.materials[k].home_at = DRAWBOX_NONE;
+		if (total)
+			platform_log("s1readers: bsp %d: no memory for %u pool vertices' homes", (int)bsp_index, total);
+	}
+	else
+	{
+		level.home_bytes = total * sizeof(unsigned int);
+		memset(level.homes, 0xff, level.home_bytes);
+		platform_log("s1readers: bsp %d: home table %u B for %u pool vertices", (int)bsp_index, level.home_bytes, total);
+	}
+	sceKernelDcacheWritebackRange(level.materials, (unsigned int)level.material_count * sizeof *level.materials);
+}
+
+/* s1-readers (2): placed chunk n's pool numbers into the home table (set:
+ * first holder wins) or, at its eviction, its entries out of it (!set: those
+ * still naming n; a vertex another held chunk also has reads unheld until a
+ * span holding it is placed again). Read from n's span through span_parts, so
+ * call it after s1span_place writes them and before s1step_evict clears them.
+ * The part sits at ALIGN(index end), its slots the vertex half / COMPACT_BYTES,
+ * and the indices are 8-bit exactly when the slots are 256 or fewer (as
+ * s1span_place's narrow). The table is the CPU's: decode reads it cached */
+static void s1readers_home(unsigned int n, int set)
+{
+	struct drawbox_chunk const *chunk;
+	struct drawbox_material const *pool;
+	unsigned short const *numbers;
+	unsigned int vertices, indices, slots, k, *home;
+
+	if (!level.homes || !level.span_parts || n >= (unsigned int)level.chunk_count)
+		return;
+	vertices = level.span_parts[2 * n];
+	indices = level.span_parts[2 * n + 1];
+	chunk = &level.chunks[n];
+	if (!indices || chunk->material >= level.material_count)
+		return;
+	pool = &level.materials[chunk->material];
+	if (pool->home_at == DRAWBOX_NONE)
+		return;
+	if (n > 0xffff)
+	{
+		if (set)
+			s1readers_home_far++;
+		return;
+	}
+	slots = (indices - vertices) / (pool->lightmap_at != DRAWBOX_NONE ? 2 : 1) / DRAWBOX_COMPACT_BYTES;
+	numbers = (unsigned short const *)DRAWBOX_ALIGN(indices + chunk->index_count * (slots <= 256 ? 1 : 2));
+	home = level.homes + pool->home_at;
+	for (k = 0; k < slots; k++)
+	{
+		unsigned int v = numbers[k];
+
+		if (v >= (unsigned int)pool->count)
+			continue; /* 0xffff: past distinct */
+		if (set && home[v] == DRAWBOX_NONE)
+			home[v] = n << 16 | k;
+		else if (!set && home[v] != DRAWBOX_NONE && home[v] >> 16 == n)
+			home[v] = DRAWBOX_NONE;
+	}
+}
+
 static void s1block_parts_take(short bsp_index)
 {
 	unsigned int bytes = (unsigned int)level.chunk_count * 2 * sizeof(unsigned int);
 
 	if (!psp_keep("s1block"))
 		return;
+	s1readers_homes_take(bsp_index);
 	level.span_parts = (unsigned int *)malloc(bytes);
 	if (!level.span_parts)
 	{
@@ -3527,6 +3638,10 @@ static void s1step_evict(long c)
 
 	if (end > (unsigned int)level.chunk_count)
 		end = (unsigned int)level.chunk_count;
+	if (level.homes) /* s1-readers (2): while span_parts and its pages still hold it */
+		for (n = cluster->first_chunk; n < end; n++)
+			if (level.span_list[n])
+				s1readers_home(n, 0);
 	for (n = cluster->first_chunk; n < end; n++)
 		level.span_list[n] = 0;
 	if (end > cluster->first_chunk)
