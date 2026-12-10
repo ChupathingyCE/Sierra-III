@@ -3461,6 +3461,9 @@ enum { LTC_BASE, LTC_DETAIL, LTC_DETAIL_CHUNKS, LTC_GLOW, LTC_LIGHTS, LTC_SEE_LE
 	/* d1-lighttouch: the distinct chunks the lights touch a frame, their
 	vertices (a chunk's first touch only), and keys the frame's table had no room for */
 	LTC_TOUCH_CHUNKS, LTC_TOUCH_VERTICES, LTC_TOUCH_OVER,
+	/* lp-l2: probe side lprobe2's draws, triangles, vertices (each call's
+	range, as the touched count takes them), and calls missed or unheld */
+	LTC_PROBE_DRAWS, LTC_PROBE_TRIANGLES, LTC_PROBE_VERTICES, LTC_PROBE_MISSED, LTC_PROBE_UNHELD,
 	LTC_COUNTS };
 _Static_assert(LTC_BASE_MATERIALS == 15, "drawbox_level.c's LTC_BASE_MATERIALS");
 /* d1-lightwhy: the lights layer's time by part, in the side's clock (setup is
@@ -3858,6 +3861,13 @@ static void layertrace_report(unsigned int frames)
 		platform_log("GE: layerwhy: touch: chunks %.1f vertices %.0f over %.1f a frame; touch most: chunks %u vertices %u at frame %u",
 			n[LTC_TOUCH_CHUNKS], n[LTC_TOUCH_VERTICES], n[LTC_TOUCH_OVER], chunks, vertices, frame);
 	}
+#if defined(PSP_DRAWBOX)
+	/* lp-l2 (briefs/d1_lightfix.md 'Probe (b)'): by the word, as the side that
+	draws may be the ME's */
+	if (psp_keep("lprobe2"))
+		platform_log("GE: layerwhy: lprobe2: draws %.1f triangles %.0f vertices %.0f missed %.1f unheld %.1f a frame",
+			n[LTC_PROBE_DRAWS], n[LTC_PROBE_TRIANGLES], n[LTC_PROBE_VERTICES], n[LTC_PROBE_MISSED], n[LTC_PROBE_UNHELD]);
+#endif
 	layertrace_job_report(rate);
 }
 
@@ -27760,6 +27770,131 @@ static inline void lightwhy_loop_end(unsigned long looked, unsigned long lit, lo
 	}
 }
 
+#if defined(PSP_DRAWBOX)
+/* lp-l2, keep word lprobe2: a probe of the GE's time for lights as a projected
+falloff, never for play (lead 2026-12-10 01:1x; briefs/d1_lightfix.md 'Probe
+(b)'). A light call draws all its triangles from LEVEL's pool, added over the
+frame: no per-triangle work, no decoded copy, no normals. The texture is a
+32x32 8-bit radial falloff, its coordinates from the position by the texture
+matrix: uv = 0.5 + (p - light position).xy / (2 * radius) */
+#define LPROBE2_SIZE 32
+static unsigned char lprobe2_texels[LPROBE2_SIZE * LPROBE2_SIZE] __attribute__((aligned(16)));
+static int lprobe2_on = -1, lprobe2_made = 0;
+
+static void lprobe2_make(void)
+{
+	int x, y;
+
+	for (y = 0; y < LPROBE2_SIZE; y++)
+		for (x = 0; x < LPROBE2_SIZE; x++)
+		{
+			float sx = (x + 0.5f) / (LPROBE2_SIZE / 2) - 1.0f, sy = (y + 0.5f) / (LPROBE2_SIZE / 2) - 1.0f;
+			float value = 1.0f - (sx * sx + sy * sy);
+
+			/* the edge black, as the clamp repeats it outward */
+			if (value < 0.0f || x == 0 || y == 0 || x == LPROBE2_SIZE - 1 || y == LPROBE2_SIZE - 1)
+				value = 0.0f;
+			lprobe2_texels[y * LPROBE2_SIZE + x] = (unsigned char)(int)(value * 255.0f + 0.5f);
+		}
+	/* the cones' grey ramp is the CLUT */
+	if (!cone_ramp[255])
+	{
+		for (x = 0; x < 256; x++)
+			cone_ramp[x] = 0xFF000000 | (x << 16) | (x << 8) | x;
+		ge_writeback(cone_ramp, sizeof(cone_ramp));
+	}
+	ge_writeback(lprobe2_texels, sizeof(lprobe2_texels));
+	lprobe2_made = 1;
+}
+
+static void __attribute__((noinline)) lprobe2_draw(const void *vertices, const unsigned short *indices,
+	long triangle_count)
+{
+	struct drawbox_material const *material = drawbox_level_find(vertices);
+	struct level_stream swap;
+	const void *pool = NULL;
+	const unsigned int *matrix_words = NULL;
+	unsigned short *whole;
+	unsigned int lowest, highest;
+	float uv_scale[2], lattice[3], held[3], step = 0.0f, k;
+	ScePspFMatrix4 m;
+	int pooled;
+
+	pooled = material ? drawbox_level_draw_words(material, &pool, uv_scale, &matrix_words) : 0;
+	if (pooled <= 0 || !drawbox_level_compact_origin(material, lattice, &step) || !(light.radius > 0.0f))
+	{
+		psp_ge_layer_count(LTC_PROBE_MISSED, 1);
+		return;
+	}
+	/* the bake's indices, as drawbox_light_stream swaps them */
+	memset(&swap, 0, sizeof(swap));
+	swap.bake = bake_wall_of((unsigned int)stream_key(vertices));
+	if (swap.bake && swap.bake->original + swap.bake->added == (unsigned int)pooled)
+		indices = bake_substitute(&swap, indices, &triangle_count, 0);
+	drawbox_level_origin(held);
+	if (held[0] != ge_eye[0] || held[1] != ge_eye[1] || held[2] != ge_eye[2])
+	{
+		psp_ge_layer_count(LTC_PROBE_UNHELD, 1);
+		return;
+	}
+	drawbox_see_range(indices, triangle_count, &lowest, &highest);
+	/* 21845 triangles: the GE's 16-bit count of indices */
+	whole = highest >= lowest && highest < (unsigned int)pooled && triangle_count <= 21845 ?
+		(unsigned short *)list_take((int)triangle_count * 3 * sizeof(unsigned short)) : NULL;
+	if (!whole)
+	{
+		psp_ge_layer_count(LTC_PROBE_MISSED, 1);
+		return;
+	}
+	/* into the list's memory, where the GE reads today's lit indices */
+	memcpy(whole, indices, (size_t)triangle_count * 3 * sizeof(unsigned short));
+	if (!lprobe2_made)
+		lprobe2_make();
+	/* the pool's s/32768 is the position: p = s/32768 * step * 32768 +
+	lattice, and the light's position is in the same frame; q stays 1 */
+	k = 0.5f / light.radius;
+	memset(&m, 0, sizeof(m));
+	m.x.x = step * 32768.0f * k;
+	m.y.y = step * 32768.0f * k;
+	m.w.x = 0.5f + (lattice[0] - light.position[0]) * k;
+	m.w.y = 0.5f + (lattice[1] - light.position[1]) * k;
+	m.w.z = 1.0f;
+	m.w.w = 1.0f;
+	sceGuEnable(GU_TEXTURE_2D);
+	sceGuClutMode(GU_PSM_8888, 0, 0xFF, 0);
+	sceGuClutLoad(256 / 8, cone_ramp);
+	sceGuTexMode(GU_PSM_T8, 0, 0, 0);
+	sceGuTexImage(0, LPROBE2_SIZE, LPROBE2_SIZE, LPROBE2_SIZE, lprobe2_texels);
+	sceGuTexFilter(GU_LINEAR, GU_LINEAR);
+	sceGuTexWrap(GU_CLAMP, GU_CLAMP);
+	sceGuTexMapMode(GU_TEXTURE_MATRIX, 0, 0);
+	sceGuTexProjMapMode(GU_POSITION);
+	sceGuSetMatrix(GU_TEXTURE, &m);
+	sceGuTexFunc(GU_TFX_MODULATE, GU_TCC_RGB);
+	sceGuDepthFunc(GU_EQUAL);
+	sceGuDepthMask(GU_TRUE);
+	ge_blend(1);
+	sceGuBlendFunc(GU_ADD, GU_FIX, GU_FIX, 0xFFFFFF, 0xFFFFFF);
+	sceGuFog(fog_near, fog_far, 0xFF000000);
+	sceGuColor(light_color(1.0f));
+	drawbox_shadow_compact_draw(pool, matrix_words, (int)triangle_count * 3, whole, held);
+	/* the falloff went behind psp_tex's memos: the next bind is sent */
+	psp_tex_memo_forget();
+	sceGuColor(0xFFFFFFFF);
+	world_model();
+	sceGuTexMapMode(GU_TEXTURE_COORDS, 0, 0);
+	sceGuFog(fog_near, fog_far, fog_color);
+	ge_blend(0);
+	sceGuDepthMask(GU_FALSE);
+	sceGuDepthFunc(GU_GEQUAL);
+	sceGuDisable(GU_TEXTURE_2D);
+	lights_drawn++;
+	psp_ge_layer_count(LTC_PROBE_DRAWS, 1);
+	psp_ge_layer_count(LTC_PROBE_TRIANGLES, (unsigned long)triangle_count);
+	psp_ge_layer_count(LTC_PROBE_VERTICES, highest - lowest + 1);
+}
+#endif
+
 static void psp_ge_light_draw_body(const void *vertices, int vertex_count, const unsigned short *indices, long triangle_count,
 	unsigned int base_key)
 {
@@ -27784,6 +27919,15 @@ static void psp_ge_light_draw_body(const void *vertices, int vertex_count, const
 		lights_skipped++;
 		return;
 	}
+#if defined(PSP_DRAWBOX)
+	if (lprobe2_on < 0)
+		lprobe2_on = psp_keep("lprobe2") != 0;
+	if (lprobe2_on)
+	{
+		lprobe2_draw(vertices, indices, triangle_count);
+		return;
+	}
+#endif
 	cut_store_begin(&light_pieces, cut_corners, MAXIMUM_CUT_CORNERS, CUT_OTHER);
 	unsigned int why_fetch_at = lightwhy_clock(); /* d1-lightwhy: fetch */
 #if defined(PSP_DRAWBOX)
