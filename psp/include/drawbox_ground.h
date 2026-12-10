@@ -2,7 +2,8 @@
  * cells, keep word "s1ground", prints only. drawbox_ground.c; drawbox_level.c
  * calls these from its bake's pool loop, its frees and the light lookup.
  * s1-notup (keep word "s1notup", with s1ground): the not-up asks' callers and
- * n.z buckets, and the bake's vertices in the same buckets. */
+ * n.z buckets, and the bake's vertices in the same buckets.
+ * s1f-cells: the cells hold the asked class (n.z >= -0.3) and real answers. */
 
 #ifndef DRAWBOX_GROUND_H
 #define DRAWBOX_GROUND_H
@@ -12,9 +13,13 @@ extern unsigned int ground_caller; /* set by psp_ge_level_vertex_lighting */
 extern int ground_notup_on; /* set by ground_notup_begin */
 
 void ground_begin(int bsp_index, long materials);
-void ground_add(long k, long i, float x, float y);
+/* s1f-cells: every bake vertex with its lookup words (the bake's pack read at
+ * the lookups' offsets); ground_add keeps those with nz >= -0.3 */
+void ground_add(long k, long i, float x, float y, float nz, unsigned int normal, unsigned int radiosity,
+	float const *uv, unsigned int lightmap_uv);
 void ground_end(void);
-int ground_ask(long k, int vertex_index, unsigned long frame);
+/* 1: not in the class. have: the live lookup read normal and radiosity */
+int ground_ask(long k, int vertex_index, unsigned long frame, int have, unsigned int normal, unsigned int radiosity);
 void ground_free(void);
 void ground_notup_begin(void);
 void ground_bake_normal(long k, float nz, int lit);

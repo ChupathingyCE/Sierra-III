@@ -13,7 +13,18 @@
  * Scratch kept only for this test, outside E and I: the vertex map (2 B a
  * vertex: entry + 1, 0 not up), each entry's x, y (the asking vertex's in the
  * real form) and each leaf's first entry. All malloc + memset, freed under
- * if (pointer) (the drawbox heap stops on free(NULL)). */
+ * if (pointer) (the drawbox heap stops on free(NULL)).
+ *
+ * s1f-cells (lead 02:0x rule 2, 03:5x not-up ruling; row s1notup_cells): the
+ * cells hold the asked class, n.z >= GROUND_CLASS_NZ (-0.3), with real answers
+ * from the bake's pack read at the light lookups' offsets. Up entries (n.z >=
+ * 0.7) 24 B: id, normal word, radiosity, base uv (2 floats), lightmap uv (2
+ * shorts); class entries (-0.3 <= n.z < 0.7) 12 B: id, normal word,
+ * radiosity. A node splits past 8 entries of either kind (depth cap 16); a
+ * leaf's entries up first, then class. The index's count byte is split 4+4
+ * bits (up high, class low), each saturating at 15 (only a depth-capped leaf
+ * can pass 15; counted as over15). Scratch also holds each leaf's byte offset
+ * and true counts; the vertex map is 4 B a vertex (the class passes 65534). */
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -25,11 +36,23 @@ void platform_log(char const *format, ...);
 
 #define GROUND_LEAF_MOST 8
 #define GROUND_DEPTH_MOST 16
-#define GROUND_ENTRY_BYTES 24
+#define GROUND_UP_BYTES 24
+#define GROUND_CLASS_BYTES 12
+#define GROUND_UP_NZ 0.7f
+#define GROUND_CLASS_NZ (-0.3f)
+#define GROUND_INDEX_BYTES 5
 #define GROUND_FREE(p) do { if (p) free(p); } while (0)
 #define GROUND_CALLERS 8
 
-struct ground_add_record { unsigned int id; float x, y; };
+struct ground_add_record
+{
+	unsigned int id;
+	float x, y;
+	unsigned int normal, radiosity;
+	float uv[2];
+	unsigned int lightmap_uv;
+	int up;
+};
 struct ground_sort_record { unsigned int code, at; };
 
 int ground_on;
@@ -42,17 +65,20 @@ static struct
 	long *pool_offset;  /* materials: its first slot in the vertex map */
 	struct ground_add_record *adds;
 	long add_count, add_room;
+	long up_count, failed;
 	/* after ground_end */
-	unsigned char *entries;      /* E * 24 */
-	float *entry_xy;             /* E * 2 (scratch) */
-	unsigned short *vertex_map;  /* vertices (scratch) */
+	unsigned char *entries;      /* 24 x up + 12 x class */
+	float *entry_xy;             /* E * 2, by the order written (scratch) */
+	unsigned int *vertex_map;    /* vertices: that order + 1, 0 not in the class (scratch) */
 	unsigned int *leaf_key;      /* L */
-	unsigned char *leaf_count;   /* L */
-	unsigned int *leaf_first;    /* L (scratch) */
-	long leaves, vertices, entry_count;
+	unsigned char *leaf_count;   /* L: up << 4 | class, each at most 15 */
+	unsigned int *leaf_first;    /* L: byte offset in entries (scratch) */
+	unsigned short *leaf_up, *leaf_class; /* L: true counts (scratch) */
+	long leaves, vertices, entry_count, written, over15;
+	unsigned long entry_bytes;
 	float low[2], scale[2];
-	int depth, deep, most;
-	unsigned long last_frame, asked, found, lost, not_up;
+	int depth, deep, most, most_up, most_class;
+	unsigned long last_frame, asked, found, lost, not_up, mismatch;
 	/* s1-notup (keep word "s1notup"): n.z buckets 0 up (>= 0.7), 1 0.3..0.7,
 	 * 2 -0.3..0.3, 3 below -0.3, 4 normal unread; per material 8 counts:
 	 * the bake's vertices in buckets 0-3, then the not-up asks in 0-3 */
@@ -79,6 +105,8 @@ void ground_free(void)
 	GROUND_FREE(ground.leaf_key);
 	GROUND_FREE(ground.leaf_count);
 	GROUND_FREE(ground.leaf_first);
+	GROUND_FREE(ground.leaf_up);
+	GROUND_FREE(ground.leaf_class);
 	GROUND_FREE(ground.notup_material);
 	GROUND_FREE(ground.notup_lit);
 	memset(&ground, 0, sizeof(ground));
@@ -118,12 +146,19 @@ void ground_begin(int bsp_index, long materials)
 	ground_on = 1;
 }
 
-void ground_add(long k, long i, float x, float y)
+void ground_add(long k, long i, float x, float y, float nz, unsigned int normal, unsigned int radiosity,
+	float const *uv, unsigned int lightmap_uv)
 {
 	struct ground_add_record *a;
 
-	if (!ground_on || k < 0 || k >= ground.materials || i < 0 || i >= (1L << 20))
+	if (!ground_on || nz < GROUND_CLASS_NZ)
 		return;
+	if (k < 0 || k >= ground.materials || i < 0 || i >= (1L << 20))
+	{
+		/* the words are the bake's checked pack read: only an id past its bits fails */
+		ground.failed++;
+		return;
+	}
 	if (ground.add_count == ground.add_room)
 	{
 		long room = ground.add_room * 2;
@@ -144,6 +179,13 @@ void ground_add(long k, long i, float x, float y)
 	a->id = ((unsigned int)k << 20) | (unsigned int)i;
 	a->x = x;
 	a->y = y;
+	a->normal = normal;
+	a->radiosity = radiosity;
+	a->up = nz >= GROUND_UP_NZ;
+	a->uv[0] = a->up ? uv[0] : 0.0f;
+	a->uv[1] = a->up ? uv[1] : 0.0f;
+	a->lightmap_uv = a->up ? lightmap_uv : 0u;
+	ground.up_count += a->up;
 	if (i + 1 > ground.pool_count[k])
 		ground.pool_count[k] = i + 1;
 }
@@ -290,22 +332,56 @@ static int ground_sort_compare(void const *a, void const *b)
  * its four quadrants in order */
 static void ground_node(struct ground_sort_record const *sorted, long from, long to, int depth, unsigned int key)
 {
-	long n = to - from;
+	long n = to - from, up = 0, e;
 	int q;
 
 	if (n <= 0)
 		return;
-	if (n <= GROUND_LEAF_MOST || depth == GROUND_DEPTH_MOST)
+	for (e = from; e < to; e++)
+		up += ground.adds[sorted[e].at].up;
+	if ((up <= GROUND_LEAF_MOST && n - up <= GROUND_LEAF_MOST) || depth == GROUND_DEPTH_MOST)
 	{
-		long l = ground.leaves++;
+		long l = ground.leaves++, class_n = n - up;
+		int pass;
 
 		ground.leaf_key[l] = key;
-		ground.leaf_count[l] = (unsigned char)(n > 255 ? 255 : n);
-		ground.leaf_first[l] = (unsigned int)from;
-		if (n > GROUND_LEAF_MOST)
+		ground.leaf_count[l] = (unsigned char)((up > 15 ? 15 : up) << 4 | (class_n > 15 ? 15 : class_n));
+		ground.leaf_first[l] = (unsigned int)ground.entry_bytes;
+		ground.leaf_up[l] = (unsigned short)(up > 65535 ? 65535 : up);
+		ground.leaf_class[l] = (unsigned short)(class_n > 65535 ? 65535 : class_n);
+		/* up entries first, then class, each in Morton order */
+		for (pass = 1; pass >= 0; pass--)
+			for (e = from; e < to; e++)
+			{
+				struct ground_add_record const *a = &ground.adds[sorted[e].at];
+				unsigned char *entry = ground.entries + ground.entry_bytes;
+				long kk = (long)(a->id >> 20), i = (long)(a->id & 0xfffffu);
+
+				if (a->up != pass)
+					continue;
+				memcpy(entry, &a->id, 4);
+				memcpy(entry + 4, &a->normal, 4);
+				memcpy(entry + 8, &a->radiosity, 4);
+				if (a->up)
+				{
+					memcpy(entry + 12, a->uv, 8);
+					memcpy(entry + 20, &a->lightmap_uv, 4);
+				}
+				ground.entry_bytes += a->up ? GROUND_UP_BYTES : GROUND_CLASS_BYTES;
+				ground.entry_xy[2 * ground.written] = a->x;
+				ground.entry_xy[2 * ground.written + 1] = a->y;
+				ground.vertex_map[ground.pool_offset[kk] + i] = (unsigned int)(++ground.written);
+			}
+		if (up > GROUND_LEAF_MOST || class_n > GROUND_LEAF_MOST)
 			ground.deep++;
+		if (up > 15 || class_n > 15)
+			ground.over15++;
 		if (n > ground.most)
 			ground.most = (int)n;
+		if (up > ground.most_up)
+			ground.most_up = (int)up;
+		if (class_n > ground.most_class)
+			ground.most_class = (int)class_n;
 		if (depth > ground.depth)
 			ground.depth = depth;
 		return;
@@ -332,6 +408,8 @@ void ground_end(void)
 	struct ground_sort_record *sorted;
 	float high[2];
 	unsigned int bytes;
+	long class_count;
+	unsigned long index_bytes;
 
 	if (!ground_on)
 		return;
@@ -346,12 +424,6 @@ void ground_end(void)
 		total += ground.pool_count[k];
 	}
 	ground.vertices = total;
-	if (count > 65534)
-	{
-		platform_log("s1ground: bsp %d: up %ld past the 2 B map, skipped", ground.bsp, count);
-		ground_free();
-		return;
-	}
 	ground.low[0] = ground.low[1] = 1e30f;
 	high[0] = high[1] = -1e30f;
 	for (e = 0; e < count; e++)
@@ -367,18 +439,23 @@ void ground_end(void)
 	ground.scale[1] = high[1] > ground.low[1] ? 65536.0f / (high[1] - ground.low[1]) : 0.0f;
 	bytes = (unsigned int)count * sizeof(*sorted);
 	sorted = (struct ground_sort_record *)ground_take(bytes);
-	ground.entries = (unsigned char *)ground_take((unsigned int)count * GROUND_ENTRY_BYTES);
+	class_count = count - ground.up_count;
+	ground.entries = (unsigned char *)ground_take((unsigned int)(ground.up_count * GROUND_UP_BYTES +
+		class_count * GROUND_CLASS_BYTES));
 	ground.entry_xy = (float *)ground_take((unsigned int)count * 8);
-	ground.vertex_map = (unsigned short *)ground_take((unsigned int)total * 2);
+	ground.vertex_map = (unsigned int *)ground_take((unsigned int)total * 4);
 	/* at most one leaf an entry */
 	ground.leaf_key = (unsigned int *)ground_take((unsigned int)count * 4);
 	ground.leaf_count = (unsigned char *)ground_take((unsigned int)count);
 	ground.leaf_first = (unsigned int *)ground_take((unsigned int)count * 4);
+	ground.leaf_up = (unsigned short *)ground_take((unsigned int)count * 2);
+	ground.leaf_class = (unsigned short *)ground_take((unsigned int)count * 2);
 	if (!sorted || !ground.entries || !ground.entry_xy || !ground.vertex_map || !ground.leaf_key || !ground.leaf_count ||
-		!ground.leaf_first)
+		!ground.leaf_first || !ground.leaf_up || !ground.leaf_class)
 	{
 		GROUND_FREE(sorted);
-		ground_give_up("the cells", bytes + (unsigned int)count * (GROUND_ENTRY_BYTES + 8 + 9) + (unsigned int)total * 2);
+		ground_give_up("the cells", bytes + (unsigned int)(ground.up_count * GROUND_UP_BYTES + class_count *
+			GROUND_CLASS_BYTES + count * (8 + 13)) + (unsigned int)total * 4);
 		return;
 	}
 	for (e = 0; e < count; e++)
@@ -388,40 +465,35 @@ void ground_end(void)
 	}
 	ground.entry_count = count;
 	qsort(sorted, (size_t)count, sizeof(*sorted), ground_sort_compare);
-	for (e = 0; e < count; e++)
-	{
-		struct ground_add_record const *a = &ground.adds[sorted[e].at];
-		long kk = (long)(a->id >> 20), i = (long)(a->id & 0xfffffu);
-
-		memcpy(ground.entries + e * GROUND_ENTRY_BYTES, &a->id, 4);
-		ground.entry_xy[2 * e] = a->x;
-		ground.entry_xy[2 * e + 1] = a->y;
-		ground.vertex_map[ground.pool_offset[kk] + i] = (unsigned short)(e + 1);
-	}
+	/* the leaves write the entries, the map and the x, y */
 	ground_node(sorted, 0, count, 0, 0u);
 	GROUND_FREE(sorted);
 	GROUND_FREE(ground.adds);
 	ground.adds = NULL;
 	ground.add_count = ground.add_room = 0;
-	platform_log("s1ground: bsp %d: up %ld leaves %ld entries %ld KB %lu index KB %lu depth %d deep %d most-in-leaf %d",
-		ground.bsp, count, ground.leaves, count, (unsigned long)(count * GROUND_ENTRY_BYTES + 1023) / 1024,
-		(unsigned long)(ground.leaves * 5 + 1023) / 1024, ground.depth, ground.deep, ground.most);
+	index_bytes = (unsigned long)ground.leaves * GROUND_INDEX_BYTES;
+	/* the class's bound as text: GROUND_CLASS_NZ, no float printf */
+	platform_log("s1ground: bsp %d: class n.z>=-0.3 entries up %ld class %ld leaves %ld KB %lu index KB %lu depth %d "
+		"deep %d largest-leaf %d (up %d class %d) over15 %ld words failed %ld written %ld", ground.bsp, ground.up_count, class_count, ground.leaves, (ground.entry_bytes + index_bytes + 1023) / 1024,
+		(index_bytes + 1023) / 1024, ground.depth, ground.deep, ground.most, ground.most_up, ground.most_class,
+		ground.over15, ground.failed, ground.written);
 }
 
 /* the light lookup asks pool k's vertex: found in the leaf the walk ends
- * in, lost (the walk ends in a leaf without it) or not up (returns 1) */
-int ground_ask(long k, int vertex_index, unsigned long frame)
+ * in, lost (the walk ends in a leaf without it) or not in the class (returns
+ * 1). Found, the entry's normal and radiosity (bytes 4-11 in both sizes) are
+ * compared with the live lookup's, when it read them (have) */
+int ground_ask(long k, int vertex_index, unsigned long frame, int have, unsigned int normal, unsigned int radiosity)
 {
-	unsigned int id, code;
-	unsigned short slot;
-	long lo, hi, leaf, e, end;
+	unsigned int id, code, slot;
+	long lo, hi, leaf;
 
 	if (!ground.entries)
 		return 0;
 	if (frame != ground.last_frame && frame / 300 != ground.last_frame / 300)
 	{
-		platform_log("s1ground: frame %lu: asked %lu found %lu lost %lu not-up %lu", frame, ground.asked, ground.found,
-			ground.lost, ground.not_up);
+		platform_log("s1ground: frame %lu: asked %lu found %lu lost %lu not-in-class %lu mismatch %lu", frame,
+			ground.asked, ground.found, ground.lost, ground.not_up, ground.mismatch);
 		ground_notup_print(frame);
 	}
 	ground.last_frame = frame;
@@ -452,19 +524,24 @@ int ground_ask(long k, int vertex_index, unsigned long frame)
 	}
 	if (leaf >= 0)
 	{
-		/* a deep leaf's count byte stops at 255: its end is the next leaf's first */
-		e = (long)ground.leaf_first[leaf];
-		end = leaf + 1 < ground.leaves ? (long)ground.leaf_first[leaf + 1] : ground.entry_count;
-		for (; e < end; e++)
-		{
-			unsigned int have;
+		/* the leaf's true counts (the index's nibbles stop at 15): up entries,
+		 * then class */
+		unsigned char const *entry = ground.entries + ground.leaf_first[leaf];
+		long e, n = (long)ground.leaf_up[leaf] + ground.leaf_class[leaf];
 
-			memcpy(&have, ground.entries + e * GROUND_ENTRY_BYTES, 4);
-			if (have == id)
+		for (e = 0; e < n; e++)
+		{
+			unsigned int words[3];
+
+			memcpy(words, entry, 12);
+			if (words[0] == id)
 			{
 				ground.found++;
+				if (have && (words[1] != normal || words[2] != radiosity))
+					ground.mismatch++;
 				return 0;
 			}
+			entry += e < ground.leaf_up[leaf] ? GROUND_UP_BYTES : GROUND_CLASS_BYTES;
 		}
 	}
 	ground.lost++;

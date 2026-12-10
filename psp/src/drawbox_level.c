@@ -2965,16 +2965,24 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 				if (n[2] >= 0.7f)
 					groundcount.flags[groundcount.offset[k] + i] |= DRAWBOX_GROUNDCOUNT_UP;
 			}
-		/* s1-ground: the same up test, the raw vertex's world x, y (word 0, 1) */
+		/* s1-ground: the raw vertex's world x, y (word 0, 1). s1f-cells: every
+		 * vertex with the light lookups' words, from this pack read at their
+		 * offsets (vertex_words: the normal at 12, radiosity at the lightmap
+		 * part's 0; drawbox_level_get_texcoords: base uv at stride - 8,
+		 * lightmap uv shorts at the lightmap part's 4; unlit 0s); ground_add
+		 * keeps the class */
 		if (ground_on)
 			for (i = 0; i < count; i++)
 			{
 				float n[3];
 				float const *vertex = (float const *)(raw + stride * i);
+				unsigned int lightmap_words[2] = {0u, 0u};
 
 				unpack_normal(((unsigned int const *)vertex)[3], n);
-				if (n[2] >= 0.7f)
-					ground_add(k, i, vertex[0], vertex[1]);
+				if (lit)
+					memcpy(lightmap_words, raw + stride * count + 8 * i, 8);
+				ground_add(k, i, vertex[0], vertex[1], n[2], ((unsigned int const *)vertex)[3], lightmap_words[0],
+					vertex + uv_at, lightmap_words[1]);
 				ground_bake_normal(k, n[2], lit); /* s1-notup: returns at once without its word */
 			}
 		for (i = 0; i < added; i++)
@@ -3467,27 +3475,32 @@ int drawbox_level_get_vertex_lighting(unsigned int key, int vertex_index, unsign
 {
 	struct drawbox_material const *material = material_of_key(key, vertex_index);
 	unsigned int word[1];
+	int have, ok;
 
 	if (groundcount.block && material)
 		groundcount_ask((long)(material - level.materials), vertex_index);
-	if (ground_on && material && ground_ask((long)(material - level.materials), vertex_index, pass_counts.frames) &&
-		ground_notup_on)
+	/* s1f-cells: the reads first, so the cells' hook sees this answer's words
+	 * (no second read); what the caller gets is as before */
+	have = material && vertex_words(material, vertex_index, 12, word, 4, 0);
+	ok = have;
+	if (have)
 	{
-		/* s1-notup: the asked vertex's n.z, read as the answer below reads it */
+		*normal = word[0];
+		*radiosity = 0;
+		if (material->vertex_lit && !vertex_words(material, vertex_index, 0, radiosity, 4, 1))
+			ok = 0;
+	}
+	if (ground_on && material && ground_ask((long)(material - level.materials), vertex_index, pass_counts.frames, ok,
+		have ? word[0] : 0u, ok ? *radiosity : 0u) && ground_notup_on)
+	{
+		/* s1-notup: the asked vertex's n.z, from the answer's normal */
 		float n[3] = {0.0f, 0.0f, 0.0f};
-		int have = vertex_words(material, vertex_index, 12, word, 4, 0);
 
 		if (have)
 			unpack_normal(word[0], n);
 		ground_notup((long)(material - level.materials), have, n[2]);
 	}
-	if (!material || !vertex_words(material, vertex_index, 12, word, 4, 0))
-		return 0;
-	*normal = word[0];
-	*radiosity = 0;
-	if (material->vertex_lit && !vertex_words(material, vertex_index, 0, radiosity, 4, 1))
-		return 0;
-	return 1;
+	return ok;
 }
 
 /* d1-lookup: the copy's pointer readers' lookup (level_stream_find's key:
