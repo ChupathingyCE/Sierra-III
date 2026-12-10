@@ -3284,9 +3284,10 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 		const char *how = "new";
 		int waited = 0;
 
+		if (level.allocated || s1step.pool_raw)
+			waited = psp_ge_level_quiet();
 		if (level.allocated)
 		{
-			waited = psp_ge_level_quiet();
 			if (bytes + 15u <= level.capacity)
 				how = "held";
 			else
@@ -3296,6 +3297,17 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 				level.allocated = NULL;
 				level.capacity = 0;
 			}
+		}
+		/* s1-step fix (s1step_emu, a10 bsp 6: the 1440 KB pool from bsp 0
+		 * stayed on the heap through the 2.6 MB grow): the pool goes before a
+		 * block is made or grown, past the GE's quiet above, and s1step_begin
+		 * takes it again after the bake; its counts stay the map's */
+		if (s1step.pool_raw && !level.allocated)
+		{
+			DRAWBOX_FREE(s1step.pool_raw);
+			s1step.pool_raw = s1step.pool = NULL;
+			s1step.owner = NULL;
+			platform_log("s1step: bsp %d: pool freed before the block", (int)bsp_index);
 		}
 		if (!level.allocated)
 		{
