@@ -59191,40 +59191,36 @@ static boolean model_rigid_render_radius(
 #include "objects/object_definitions.h"
 #include "tag_files/tag_files.h"
 #include <string.h>
+#include "units/biped_definitions.h"
+#include "physics/collision_model_definitions.h"
 void platform_psp_log(const char *format, ...);
 void *psp_vertex_lock_raw(const struct vertex_buffer *buffer);
 
-void psp_nodecensus_run(void)
+/* bipeds.c's contact point, word for word (it lives in bipeds.c only) */
+struct psp_nc_contact_point
 {
-	static int done = 0;
-	struct scenario *scenario;
-	long p;
+	byte unused[32];
+	char marker_name[32];
+};
 
-	if (done)
-		return;
-	done = 1;
-	scenario = global_scenario_get();
-	if (!scenario)
-		return;
-	for (p = 0; p < scenario->biped_palette.count; p++)
-	{
-		struct scenario_object_palette_entry *entry = TAG_BLOCK_GET_ELEMENT(&scenario->biped_palette, p, struct scenario_object_palette_entry);
+/* one tag's census: pal its biped palette entry, -1 a tag met in play but not in
+the palette (ptag, FIXES_NODECENSUS objects.c); then the nodes gameplay reads by
+name or index: model markers, the biped's head and pelvis, its contact points'
+markers, and the collision model's node count */
+static void census_one(long p, long definition_index)
+{
 		long v0[MAXIMUM_NODES_PER_MODEL], v1[MAXIMUM_NODES_PER_MODEL];
 		long parts = 0, verts = 0, bad = 0, local = 0, unread = 0;
 		struct object_definition *definition;
+		struct biped_definition *biped;
 		struct model *model;
 		short node_count, n, r;
 
-		if (entry->reference.index == NONE)
-		{
-			platform_psp_log("ncensus: pal=%ld none", p);
-			continue;
-		}
-		definition = object_definition_get(entry->reference.index);
+		definition = object_definition_get(definition_index);
 		if (definition->object.model.index == NONE)
 		{
-			platform_psp_log("ncensus: pal=%ld tag=%s no model", p, tag_get_name(entry->reference.index));
-			continue;
+			platform_psp_log("ncensus: pal=%ld tag=%s no model", p, tag_get_name(definition_index));
+			return;
 		}
 		model = model_definition_get(definition->object.model.index);
 		node_count = (short)MIN(model->nodes.count, MAXIMUM_NODES_PER_MODEL);
@@ -59304,11 +59300,91 @@ void psp_nodecensus_run(void)
 			struct model_node *node = TAG_BLOCK_GET_ELEMENT(&model->nodes, n, struct model_node);
 
 			platform_psp_log("ncensus: pal=%ld tag=%s node=%d name=%.31s parent=%d v_far=%ld v_far1=%ld",
-				p, tag_get_name(entry->reference.index), (int)n, node->name, (int)node->parent_node_index, v0[n], v1[n]);
+				p, tag_get_name(definition_index), (int)n, node->name, (int)node->parent_node_index, v0[n], v1[n]);
 		}
 		platform_psp_log("ncensus: pal=%ld nodes=%d parts_far=%ld verts_far=%ld bad=%ld local=%ld unread=%ld model_nodes=%ld",
 			p, (int)node_count, parts, verts, bad, local, unread, (long)model->nodes.count);
+		for (r = 0; r < model->markers.count; r++)
+		{
+			struct model_marker *marker = TAG_BLOCK_GET_ELEMENT(&model->markers, r, struct model_marker);
+			short i;
+
+			for (i = 0; i < marker->instances.count; i++)
+			{
+				struct model_marker_instance *instance = TAG_BLOCK_GET_ELEMENT(&marker->instances, i, struct model_marker_instance);
+
+				platform_psp_log("ncensus: pal=%ld mark=%.31s node=%d", p, marker->name, (int)instance->node_index);
+			}
+		}
+		biped = (struct biped_definition *)definition;
+		if (definition->object.type == _object_type_biped)
+		{
+			platform_psp_log("ncensus: pal=%ld mark=@head node=%d", p, (int)biped->biped.runtime_head_node_index);
+			platform_psp_log("ncensus: pal=%ld mark=@pelvis node=%d", p, (int)biped->biped.runtime_pelvis_node_index);
+			for (r = 0; r < biped->biped.contact_points.count; r++)
+			{
+				struct psp_nc_contact_point *contact = TAG_BLOCK_GET_ELEMENT(&biped->biped.contact_points, r, struct psp_nc_contact_point);
+
+				platform_psp_log("ncensus: pal=%ld contact=%.31s", p, contact->marker_name);
+			}
+		}
+		if (definition->object.collision_model.index != NONE)
+			platform_psp_log("ncensus: pal=%ld coll_nodes=%ld", p,
+				(long)collision_model_definition_get(definition->object.collision_model.index)->nodes.count);
+		else
+			platform_psp_log("ncensus: pal=%ld coll_nodes=none", p);
+}
+
+void psp_nodecensus_run(void)
+{
+	static int done = 0;
+	struct scenario *scenario;
+	long p;
+
+	if (done)
+		return;
+	done = 1;
+	scenario = global_scenario_get();
+	if (!scenario)
+		return;
+	for (p = 0; p < scenario->biped_palette.count; p++)
+	{
+		struct scenario_object_palette_entry *entry = TAG_BLOCK_GET_ELEMENT(&scenario->biped_palette, p, struct scenario_object_palette_entry);
+
+		if (entry->reference.index == NONE)
+		{
+			platform_psp_log("ncensus: pal=%ld none", p);
+			continue;
+		}
+		census_one(p, entry->reference.index);
 	}
+}
+
+/* ptag (objects.c): a biped definition posed far; one census, as pal=-1, for a
+definition no biped palette entry names, once a map's run */
+void psp_nodecensus_def(long definition_index)
+{
+	static long seen[16];
+	static int seen_count = 0;
+	struct scenario *scenario = global_scenario_get();
+	long p;
+	int s;
+
+	if (!scenario || definition_index == NONE)
+		return;
+	for (p = 0; p < scenario->biped_palette.count; p++)
+		if (TAG_BLOCK_GET_ELEMENT(&scenario->biped_palette, p, struct scenario_object_palette_entry)->reference.index == definition_index)
+			return;
+	for (s = 0; s < seen_count; s++)
+		if (seen[s] == definition_index)
+			return;
+	if (seen_count == 16)
+	{
+		platform_psp_log("ncensus: pal=-1 def=%ld seen full", definition_index);
+		return;
+	}
+	seen[seen_count++] = definition_index;
+	census_one(-1, definition_index);
 }
 
 /* ---------- public code */
@@ -59327,6 +59403,60 @@ static boolean model_rigid_render_radius(
 	}
 	object_globals->initial_placement = TRUE;
 	object_types_place_all(global_scenario_get());
+"""),
+# ptag (task s2g-ptag): posefar's far poses by biped definition, 16 a window, the
+# rest into over=; a 'ptag:' line each at posefar's window line. Anchored on
+# FIXES_POSEFAR's text (its pairs apply first)
+("""static unsigned int psp_pf_sum[10], psp_pf_window;
+""",
+ """static unsigned int psp_pf_sum[10], psp_pf_window;
+#define PSP_PTG_N 16
+static long psp_ptg_def[PSP_PTG_N];
+static unsigned int psp_ptg_count[PSP_PTG_N][3], psp_ptg_used, psp_ptg_over;
+static __attribute__((noinline)) void psp_ptg_add(long definition_index, int nodes, unsigned long long made)
+{
+	unsigned int k;
+
+	for (k = 0; k < psp_ptg_used && psp_ptg_def[k] != definition_index; k++)
+		;
+	if (k == PSP_PTG_N)
+	{
+		psp_ptg_over++;
+		return;
+	}
+	if (k == psp_ptg_used)
+	{
+		psp_ptg_used++;
+		psp_ptg_def[k] = definition_index;
+		psp_ptg_count[k][0] = psp_ptg_count[k][1] = psp_ptg_count[k][2] = 0;
+	}
+	psp_ptg_count[k][0]++;
+	psp_ptg_count[k][1] += nodes;
+	psp_ptg_count[k][2] += __builtin_popcountll(made);
+}
+"""),
+("""		psp_pf_sum[4] += __builtin_popcountll(made);
+""",
+ """		psp_pf_sum[4] += __builtin_popcountll(made);
+		psp_ptg_add(object->object.definition_index, nodes, made); /* (FIXES_NODECENSUS ptag) */
+"""),
+("""	platform_psp_log("%s", line);
+	csmemset(psp_pf_sum, 0, sizeof(psp_pf_sum));
+""",
+ """	platform_psp_log("%s", line);
+	{
+		void psp_nodecensus_def(long definition_index); /* (FIXES_NODECENSUS ptag, models.c) */
+		unsigned int k;
+
+		for (k = 0; k < psp_ptg_used; k++)
+			platform_psp_log("ptag: w %u tag=%s def=%ld far=%u nodes=%u made=%u", psp_pf_window,
+				tag_get_name(psp_ptg_def[k]), psp_ptg_def[k], psp_ptg_count[k][0], psp_ptg_count[k][1], psp_ptg_count[k][2]);
+		platform_psp_log("ptag: w %u over=%u", psp_pf_window, psp_ptg_over);
+		for (k = 0; k < psp_ptg_used; k++)
+			psp_nodecensus_def(psp_ptg_def[k]);
+		psp_ptg_used = psp_ptg_over = 0;
+	}
+	csmemset(psp_pf_sum, 0, sizeof(psp_pf_sum));
 """),
 ],
 }
