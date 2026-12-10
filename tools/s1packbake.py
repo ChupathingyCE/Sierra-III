@@ -16,7 +16,10 @@ vertices, when the map has the file; taken as loaded before the bsp's bake).
 
 All words are little-endian u32.
 
-usage: python3 s1packbake.py map.map map.pgeo out.s1p
+--undrawn: the form the PSP reads with the keep word s1undrawn too (version
+| 0x400): every pooled material's vertices, drawn or not, and their normals.
+
+usage: python3 s1packbake.py [--undrawn] map.map map.pgeo out.s1p
        python3 s1packbake.py --sum file.s1p"""
 import os
 import struct
@@ -31,6 +34,7 @@ MAGIC = 0x4B503153  # 'S1PK'
 S1PACK_VERSION = 5
 S1PACK_RECORDS_APART = 0x100
 S1PACK_POOL_NUMBERS = 0x200
+S1PACK_UNDRAWN = 0x400  # --undrawn (keep word s1undrawn): every pooled material's parts, and their normals
 VERSION = S1PACK_VERSION | S1PACK_RECORDS_APART | S1PACK_POOL_NUMBERS
 BSPS = 32
 ALIGN = 64
@@ -51,15 +55,17 @@ def map_crc_of(pgeo_path):
         return struct.unpack_from('<I', f.read(64), 8)[0]
 
 
-def write_pack(path, map_crc, bsps):
-    """bsps is {bsp number: [span bytes, one a table slot, in slot order]}. Sections go in bsp order."""
+def write_pack(path, map_crc, bsps, undrawn=False):
+    """bsps is {bsp number: [span bytes, one a table slot, in slot order]}. Sections go in bsp order.
+    undrawn: the spans are bsp_spans' undrawn form, so the version says so"""
+    version = VERSION | (S1PACK_UNDRAWN if undrawn else 0)
     for bsp, spans in bsps.items():
         if not 0 <= bsp < BSPS:
             raise ValueError('bsp %d: a pack holds bsps 0 to %d' % (bsp, BSPS - 1))
         if not spans:
             raise ValueError('bsp %d has no spans' % bsp)
     header = bytearray(HEADER_BYTES)
-    HEAD.pack_into(header, 0, MAGIC, VERSION, map_crc)
+    HEAD.pack_into(header, 0, MAGIC, version, map_crc)
     body = bytearray()
     for bsp in sorted(bsps):
         spans = bsps[bsp]
@@ -77,14 +83,15 @@ def write_pack(path, map_crc, bsps):
         body += bytes(round_up(table_bytes) - table_bytes)
         body += data
         SLOT.pack_into(header, HEAD.size + bsp * SLOT.size,
-                       VERSION, map_crc, bsp, section, at - section, len(spans))
+                       version, map_crc, bsp, section, at - section, len(spans))
     with open(path, 'wb') as f:
         f.write(header)
         f.write(body)
 
 
 def read_pack(path):
-    """(map_crc, {bsp: [span bytes]}) of the slots the PSP would take (s1pack_has); ValueError on a file it wouldn't."""
+    """(map_crc, {bsp: [span bytes]}) of the slots the PSP would take (s1pack_has), with or without its
+    s1undrawn; ValueError on a file it wouldn't."""
     with open(path, 'rb') as f:
         data = f.read()
     if len(data) < HEADER_BYTES:
@@ -92,8 +99,8 @@ def read_pack(path):
     magic, version, map_crc = HEAD.unpack_from(data, 0)
     if magic != MAGIC:
         raise ValueError('magic')
-    if version != VERSION:
-        raise ValueError('version %#x, not %#x' % (version, VERSION))
+    if version not in (VERSION, VERSION | S1PACK_UNDRAWN):
+        raise ValueError('version %#x, not %#x or %#x' % (version, VERSION, VERSION | S1PACK_UNDRAWN))
     bsps = {}
     for bsp in range(BSPS):
         s_version, s_crc, s_bsp, offset, size, clusters = SLOT.unpack_from(data, HEAD.size + bsp * SLOT.size)
@@ -163,10 +170,11 @@ class Material:
 
 
 class Pool:
-    """a pooled material's 16-bit copies: base and lightmap (None unlit), (n, 5) shorts"""
+    """a pooled material's 16-bit copies: base and lightmap (None unlit), (n, 5) shorts,
+    and each vertex's 2-byte normal"""
 
-    def __init__(self, base, lightmap, uv_scale):
-        self.base, self.lightmap, self.uv_scale = base, lightmap, uv_scale
+    def __init__(self, base, lightmap, uv_scale, normals):
+        self.base, self.lightmap, self.uv_scale, self.normals = base, lightmap, uv_scale, normals
         self.count = len(base)
 
 
@@ -181,6 +189,39 @@ def shader_color(shader_address):
     return 0xFF000000 | (b << 16) | (g << 8) | r
 
 
+def normal_encode(words):
+    """drawbox_level.c's normal_encode over an array of the pack's 11:11:10 normal words
+    (psp_ge.c's unpack_normal): the octahedral x, y as signed bytes over 127, x low.
+    All in singles and in the C's order (the PSP builds with -ffp-contract=off)"""
+    words = np.asarray(words, np.uint32)
+
+    def unpack(top, shifted_by, most):
+        value = top.astype(np.int32).astype(F)
+        return (value * (F(1) / F(shifted_by)) + F(1)) * (F(1) / F(most))
+
+    x = unpack(words << np.uint32(21), 1048576, 2047)
+    y = unpack((words >> np.uint32(11)) << np.uint32(21), 1048576, 2047)
+    z = unpack((words >> np.uint32(22)) << np.uint32(22), 2097152, 1023)
+    ax, ay, az = np.abs(x), np.abs(y), np.abs(z)
+    s = ax + ay + az
+    zero = s <= 0
+    s = np.where(zero, F(1), s)
+    px, py = x / s, y / s
+
+    def sign(v):
+        return np.where(v >= 0, F(1), F(-1))
+
+    lower = z < 0
+    px, py = (np.where(lower, (F(1) - ay / s) * sign(px), px),
+              np.where(lower, (F(1) - ax / s) * sign(py), py))
+
+    def quantize(v):
+        return np.clip((v * F(127) + np.where(v >= 0, F(0.5), F(-0.5))).astype(np.int32), -127, 127)
+
+    packed = (quantize(px) & 0xFF) | ((quantize(py) & 0xFF) << 8)
+    return np.where(zero, 0, packed).astype('<u2')
+
+
 def make_pool(material, stride):
     """the pool loop's vertices, psp_ge_compact_fit and _encode (all in
     singles, as the PSP computes them); None when the material isn't pooled"""
@@ -190,6 +231,7 @@ def make_pool(material, stride):
     raw = np.frombuffer(material.vertices, np.uint8, count * stride).reshape(count, stride)
     position = raw[:, :12].copy().view('<f4').reshape(count, 3)
     uv = raw[:, stride - 8:stride].copy().view('<f4').reshape(count, 2)
+    normal_words = raw[:, 12:16].copy().view('<u4').reshape(count)  # the vertex's word 3
     # the box is the material's own vertices', the uv scale is over the walls' too
     low, high = position.min(axis=0), position.max(axis=0)
     lightmap_uv = None
@@ -200,6 +242,7 @@ def make_pool(material, stride):
         a = np.asarray(material.added, F)
         position = np.concatenate([position, a[:, 0:3]])
         uv = np.concatenate([uv, a[:, 3:5]])
+        normal_words = np.concatenate([normal_words, a[:, 7].copy().view('<u4')])  # a bake vertex's word 7
         if lit:
             lightmap_uv = np.concatenate([lightmap_uv, a[:, 5:7]])
     step = F(1) / F(256)
@@ -222,7 +265,7 @@ def make_pool(material, stride):
         lightmap = np.empty_like(base)
         lightmap[:, 0:2] = np.floor(np.clip(lightmap_uv, F(0), F(1)) * F(32767) + F(0.5)).astype(np.int32)
         lightmap[:, 2:5] = q
-    return Pool(base, lightmap, uv_scale)
+    return Pool(base, lightmap, uv_scale, normal_encode(normal_words))
 
 
 def walk_chunks(materials, surfaces, cluster_surfaces):
@@ -312,15 +355,18 @@ def chunk_list(material, pool, indices, calls, offsets):
     return w, switch
 
 
-def bsp_spans(materials, surfaces, cluster_surfaces, stride):
+def bsp_spans(materials, surfaces, cluster_surfaces, stride, undrawn=False):
     """one span a cluster, in cluster order. surfaces: (n, 3) vertex indices;
-    cluster_surfaces: each cluster's surface numbers (its subclusters' lists)"""
+    cluster_surfaces: each cluster's surface numbers (its subclusters' lists).
+    undrawn (keep word s1undrawn): every pooled material's chunk has its parts,
+    drawn or not, and a normals part follows the pool numbers"""
     pools = [make_pool(m, stride) for m in materials]
     clusters = walk_chunks(materials, surfaces, cluster_surfaces)
     chunk_count = sum(len(c) for c in clusters)
     # a material's vertices go in the spans when the level pass draws it: pooled,
-    # and every chunk of it opaque (a pooled material's chunks are all listed)
-    drawn = [pool is not None and m.pass_ == OPAQUE for m, pool in zip(materials, pools)]
+    # and every chunk of it opaque (a pooled material's chunks are all listed);
+    # under undrawn, whenever it's pooled
+    carried = [pool is not None and (undrawn or m.pass_ == OPAQUE) for m, pool in zip(materials, pools)]
     # the records' layout, for the CALLs' offsets: a bind slot a distinct (key, kind)
     slots = {}
     for m in materials:
@@ -351,7 +397,7 @@ def bsp_spans(materials, surfaces, cluster_surfaces, stride):
                 at += align16(list_words * 4)
             index_at, vertex_at, lightmap_at = NONE, 0, 0
             parts = bytearray()
-            if drawn[k]:
+            if carried[k]:
                 used = list(dict.fromkeys(run))  # distinct, in first-use order
                 remap = {v: to for to, v in enumerate(used)}
                 half = align16(len(used) * COMPACT_BYTES)
@@ -365,12 +411,15 @@ def bsp_spans(materials, surfaces, cluster_surfaces, stride):
                 parts += packed.ljust(align16(len(packed)), b'\0')
                 # the pool-number part (s1block3b): 0xffff past the distinct ones
                 numbers = np.array(used, '<u2').tobytes()
-                parts += numbers.ljust(align16(half // COMPACT_BYTES * 2), b'\xff')
+                part = align16(half // COMPACT_BYTES * 2)
+                parts += numbers.ljust(part, b'\xff')
+                if undrawn:  # the normals part, the same size, zero past the distinct ones
+                    parts += pool.normals[used].tobytes().ljust(part, b'\0')
             words, switch = [], 0
             if list_words:
                 calls = (matrices_at + 64 * k, slots_at + 192 * slots[(m.base_key, 0)],
                          slots_at + 192 * slots[(m.lightmap_key, 1)])
-                offsets = (list_at, index_at if drawn[k] else 0, vertex_at, lightmap_at)
+                offsets = (list_at, index_at if carried[k] else 0, vertex_at, lightmap_at)
                 words, switch = chunk_list(m, pool, indices, calls, offsets)
                 assert len(words) == list_words
             body += RECORD.pack(k, m.pass_, m.alpha_tested, m.base_key, m.lightmap_key, m.color,
@@ -510,18 +559,20 @@ def map_bsps(map_path, pgeo_path):
         yield which, materials, surfaces, cluster_surfaces, stride
 
 
-def bake(map_path, pgeo_path, out_path):
+def bake(map_path, pgeo_path, out_path, undrawn=False):
     bsps = {}
     for which, materials, surfaces, cluster_surfaces, stride in map_bsps(map_path, pgeo_path):
         if not 0 < len(cluster_surfaces) <= HELDSET_CLUSTERS:
             print('s1packbake: bsp %d: %d clusters, no spans' % (which, len(cluster_surfaces)))
             continue
-        bsps[which] = bsp_spans(materials, surfaces, cluster_surfaces, stride)
+        bsps[which] = bsp_spans(materials, surfaces, cluster_surfaces, stride, undrawn)
         print('s1packbake: bsp %d: %d clusters, %d spans' % (which, len(cluster_surfaces), len(bsps[which])))
-    write_pack(out_path, map_crc_of(pgeo_path), bsps)
+    write_pack(out_path, map_crc_of(pgeo_path), bsps, undrawn)
 
 
 def main(argv):
+    undrawn = '--undrawn' in argv
+    argv = [a for a in argv if a != '--undrawn']
     if len(argv) == 2 and argv[0] == '--sum':
         path = argv[1]
     elif len(argv) == 3:
@@ -531,7 +582,7 @@ def main(argv):
         return 2
     try:
         if len(argv) == 3:
-            bake(*argv)
+            bake(*argv, undrawn=undrawn)
         lines = sum_lines(path)
     except (OSError, ValueError) as e:
         print('s1packbake: %s: %s' % (path, e), file=sys.stderr)
