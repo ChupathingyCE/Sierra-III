@@ -59159,6 +59159,139 @@ print("psp_fixups: the AI's meters and ballistic record the main CPU's alone in 
 print("psp_fixups: biped motion's window (intent to tail) through the store, %d datum accesses (BIPEDMOVE)" % biped_move_store(TREE))
 print("psp_fixups: the typed getters' words forgotten at %d settings of the tag instance table (TAGMEMO)" % tag_memo_forgets(TREE))
 
+
+# "seedwho" (lab task s1f-seedwho, 2026-12-10; a probe, never for play): every
+# draw from the local random seed in ticks 0-2 of every map load logs
+# "seedwho: load L tick T file:line seed" (the seed before the draw, 3000 lines
+# a load). seed_random and real_seed_random are the only code that advances a
+# seed, so they do the logging; file:line is the last call site that took the
+# local seed, which every call in a .c file records first (rewritten to psw_*
+# below). A pass over the final text, since later cuts anchor on these calls.
+# The sound manager's draws go to its own seed under "fixedseed" and don't log;
+# statecrc's read (game_state.c) isn't a draw and is left alone.
+SEEDWHO_CALLS = {
+    "get_global_local_random_seed_address": "",
+    "local_random": "",
+    "local_random_range": "a, b",
+    "real_local_random": "",
+    "real_local_random_range": "a, b",
+    "local_random_direction3d": "a",
+    "local_random_vector_in_cone3d": "a, b, c, d",
+    # effects.c's chooser: its callers are the sites, not its own return
+    "effect_get_random_seed": "a",
+}
+# lines that would record their own place over their caller's (effects.c)
+SEEDWHO_KEPT = ("\treturn get_global_local_random_seed_address();",
+                "real result = real_seed_random(get_global_local_random_seed_address());")
+
+
+def seedwho_sub(text, old, new, count):
+    if text.count(old) != count:
+        sys.exit("psp_fixups: seedwho: expected %d match, found %d: %r" % (count, text.count(old), old))
+    return text.replace(old, new)
+
+
+def seedwho(tree):
+    macros = "".join(
+        "#define psw_%s(%s) (psp_seedwho_at(__FILE__, __LINE__), %s(%s))\n"
+        % (name, args, name, ", ".join("(%s)" % a for a in args.split(", ") if a))
+        for name, args in SEEDWHO_CALLS.items())
+    path = os.path.join(tree, "source", "math", "real_math.h")
+    text = open(path, errors="surrogateescape", newline="").read()
+    end = "__inline real uniform_cubic_spline("
+    text = seedwho_sub(text, end, "#ifdef HALO_PSP\nvoid psp_seedwho_at(const char *file, int line);\n" + macros + "#endif\n\n" + end, 1)
+    open(path, "w", errors="surrogateescape", newline="").write(text)
+
+    path = os.path.join(tree, "source", "math", "random_math.c")
+    text = open(path, errors="surrogateescape", newline="").read()
+    nl = "\r\n" if "\r\n" in text else "\n"
+    text = text.replace("\r\n", "\n")
+    text = seedwho_sub(text, "unsigned short seed_random(\n\tunsigned long *seed)\n{\n", """#ifdef HALO_PSP
+/* "seedwho" (psp_fixups.py) */
+static const char *psp_seedwho_file = "?";
+static int psp_seedwho_line;
+
+void psp_seedwho_at(const char *file, int line)
+{
+	psp_seedwho_file = file;
+	psp_seedwho_line = line;
+}
+
+static void psp_seedwho_draw(unsigned long seed)
+{
+	extern boolean game_time_initialized(void);
+	extern long game_time_get(void);
+	static int on = -1;
+	static long load = 0, last = 0x7FFFFFFFL, lines;
+	const char *name, *p;
+	long tick;
+
+	if (on < 0)
+		on = psp_keep("seedwho");
+	if (!on || !game_time_initialized())
+		return;
+	/* a load starts where the tick falls, as the lab's loadcmp counts them */
+	tick = game_time_get();
+	if (tick < last)
+	{
+		load++;
+		lines = 0;
+	}
+	last = tick;
+	if (tick > 2 || lines >= 3000)
+		return;
+	lines++;
+	for (name = p = psp_seedwho_file; *p; p++)
+		if (*p == '/' || *p == '\\\\')
+			name = p + 1;
+	platform_psp_log("seedwho: load %ld tick %ld %s:%d %08lx", load, tick, name, psp_seedwho_line, seed);
+}
+#endif
+
+unsigned short seed_random(
+	unsigned long *seed)
+{
+#ifdef HALO_PSP
+	if (seed == &random_math_globals.global_local_random_seed)
+		psp_seedwho_draw(*seed);
+#endif
+""", 1)
+    text = seedwho_sub(text, "real real_seed_random(\n\tunsigned long *seed)\n{\n", """real real_seed_random(
+	unsigned long *seed)
+{
+#ifdef HALO_PSP
+	if (seed == &random_math_globals.global_local_random_seed)
+		psp_seedwho_draw(*seed);
+#endif
+""", 1)
+    open(path, "w", errors="surrogateescape", newline="").write(text.replace("\n", nl))
+
+    call = re.compile(r"\b(%s)(?=\s*\()" % "|".join(SEEDWHO_CALLS))
+    sites = files = 0
+    for root, _, names in os.walk(os.path.join(tree, "source")):
+        for name in sorted(names):
+            if not name.endswith(".c") or name in ("random_math.c", "game_state.c"):
+                continue
+            path = os.path.join(root, name)
+            lines = open(path, errors="surrogateescape", newline="").read().split("\n")
+            found = 0
+            for i, line in enumerate(lines):
+                # not a #define, nor a definition or prototype (column 0)
+                if line.lstrip().startswith("#") or line.startswith(("static ", "extern ", "real ")):
+                    continue
+                if line.rstrip().endswith(SEEDWHO_KEPT):
+                    continue
+                lines[i], n = call.subn(r"psw_\1", line)
+                found += n
+            if found:
+                open(path, "w", errors="surrogateescape", newline="").write("\n".join(lines))
+                sites += found
+                files += 1
+    return sites, files
+
+
+print("psp_fixups: the local seed's draws logged under \"seedwho\": %d call sites in %d files (SEEDWHO)" % seedwho(TREE))
+
 if CHECK_ONLY:
     for message in count_failures:
         print(message)
