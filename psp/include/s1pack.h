@@ -31,6 +31,9 @@ int s1pack_has(unsigned int bsp);
 /* s1f-fetch: the spans bsp's valid slot holds (its clusters, + 2 with the
 ground's), 0 when it has none */
 unsigned int s1pack_spans(unsigned int bsp);
+/* s1f-fetch (2): bytes at offset read synchronously on the pack's handle, on
+the main thread while the reader is idle (as s1pack_span's table read); 1 whole */
+int s1pack_read(unsigned int offset, unsigned int bytes, void *dest);
 /* write a bsp's spans at the pack's end, synchronously; its slot is written
 after them, so a bsp cut off mid-write stays invalid */
 int s1pack_write_bsp(unsigned int bsp, unsigned int cluster_count, void const *const *spans,

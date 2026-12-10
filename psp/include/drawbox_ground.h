@@ -25,6 +25,11 @@ void ground_free(void);
  * the entries; leaves over 255 refused (counted); sum over both. 0: no cells */
 int ground_pack_spans(int bsp_index, void const **index, unsigned int *index_bytes, void const **entries,
 	unsigned int *entry_bytes, unsigned long *refused, unsigned int *sum);
+/* s1f-fetch (2): at the bsp's load the cells freed and a buffer for its index
+ * span taken (NULL: none); then, read or not, the leaves' offsets made and the
+ * load line printed (1: the index is held). ground_free drops it */
+void *ground_fetch_begin(int bsp_index, unsigned int index_bytes);
+int ground_fetch_end(int read, unsigned int entries_at, unsigned int entries_bytes);
 void ground_notup_begin(void);
 void ground_bake_normal(long k, float nz, int lit);
 void ground_notup(long k, int have, float nz);

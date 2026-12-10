@@ -3657,6 +3657,19 @@ static int s1form_bake(short bsp_index, unsigned int bake_start)
 	else
 		platform_log("s1form: bsp %d baked ms %u (spans ms %u) written KB %u", (int)bsp_index,
 			(sceKernelGetSystemTimeLow() - bake_start) / 1000, span_ms, written / 1024);
+	if (extra)
+	{
+		/* s1f-fetch (2): the index read into the heap (sync: the pack is open
+		 * and the reader idle, as above); the cells and their scratch go */
+		unsigned int index_at = 0, index_bytes = 0, entries_at = 0, entries_bytes = 0;
+		void *index;
+
+		if (!s1pack_span(bsp, count, &index_at, &index_bytes) ||
+			!s1pack_span(bsp, count + 1, &entries_at, &entries_bytes))
+			index_bytes = 0;
+		index = ground_fetch_begin((int)bsp_index, index_bytes);
+		ground_fetch_end(index && s1pack_read(index_at, index_bytes, index), entries_at, entries_bytes);
+	}
 	return 1;
 }
 

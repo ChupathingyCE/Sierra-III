@@ -148,8 +148,28 @@ static unsigned int ground_at_of(long e)
 	return e < ground.up_adds.count ? (unsigned int)e : (unsigned int)(e - ground.up_adds.count) | GROUND_AT_CLASS;
 }
 
+/* s1f-fetch (2): the held bsp's index read from the pack at its load (a leaf
+ * 6 B: key, up, class), each leaf's byte offset in the entries span (the
+ * prefix of 24 x up + 12 x class; leaves + 1), and that span's place */
+static struct
+{
+	int bsp;
+	unsigned char *index;
+	unsigned int *offset;
+	long leaves, refused;
+	unsigned int entries_at, entries_bytes;
+} fetch;
+
+static void ground_fetch_free(void)
+{
+	GROUND_FREE(fetch.index);
+	GROUND_FREE(fetch.offset);
+	memset(&fetch, 0, sizeof(fetch));
+}
+
 void ground_free(void)
 {
+	ground_fetch_free();
 	GROUND_FREE(ground.pool_count);
 	GROUND_FREE(ground.pool_offset);
 	ground_list_free(&ground.up_adds);
@@ -660,6 +680,61 @@ int ground_pack_spans(int bsp_index, void const **index, unsigned int *index_byt
 	for (x = (unsigned char *)*entries, b = 0; b < kept; b++)
 		h = (h ^ x[b]) * 16777619u;
 	*sum = h;
+	return 1;
+}
+
+/* s1f-fetch (2), at the bsp's load (from the pack or just baked): the cells,
+ * their scratch and any held index freed (ground_ask then answers nothing),
+ * and a buffer for the index span taken; NULL when it can't be had */
+void *ground_fetch_begin(int bsp_index, unsigned int index_bytes)
+{
+	ground_free();
+	fetch.bsp = bsp_index;
+	if (!index_bytes || index_bytes % 6)
+		return NULL;
+	fetch.index = (unsigned char *)ground_take(index_bytes);
+	if (fetch.index)
+		fetch.leaves = (long)(index_bytes / 6);
+	return fetch.index;
+}
+
+/* read: the index came whole. The leaves' offsets made and checked against
+ * the entries span's size; prints 's1fetch: bsp B index KB X leaves N refused
+ * F' (refused: a leaf indexed 0/0, as no kept leaf is empty), else 'no cells'.
+ * 1 when the index is held */
+int ground_fetch_end(int read, unsigned int entries_at, unsigned int entries_bytes)
+{
+	long l;
+	unsigned int at = 0;
+
+	if (fetch.index && read && !fetch.offset)
+		fetch.offset = (unsigned int *)ground_take((unsigned int)(fetch.leaves + 1) * 4);
+	if (!fetch.offset)
+	{
+		platform_log("s1fetch: bsp %d no cells (index %s)", fetch.bsp, !fetch.index ? "none" : read ? "no memory" :
+			"not read");
+		ground_fetch_free();
+		return 0;
+	}
+	for (l = 0; l < fetch.leaves; l++)
+	{
+		unsigned char const *x = fetch.index + 6 * l;
+
+		fetch.offset[l] = at;
+		at += x[4] * GROUND_UP_BYTES + x[5] * GROUND_CLASS_BYTES;
+		fetch.refused += !x[4] && !x[5];
+	}
+	fetch.offset[fetch.leaves] = at;
+	fetch.entries_at = entries_at;
+	fetch.entries_bytes = entries_bytes;
+	if (at != entries_bytes)
+	{
+		platform_log("s1fetch: bsp %d no cells (index sums %u bytes, entries span %u)", fetch.bsp, at, entries_bytes);
+		ground_fetch_free();
+		return 0;
+	}
+	platform_log("s1fetch: bsp %d index KB %u leaves %ld refused %ld", fetch.bsp,
+		(unsigned int)(fetch.leaves * 6 + 1023) / 1024, fetch.leaves, fetch.refused);
 	return 1;
 }
 

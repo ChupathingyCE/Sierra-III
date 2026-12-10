@@ -190,6 +190,12 @@ unsigned int s1pack_spans(unsigned int bsp)
 	return s1pack_has(bsp) ? s1pack_head.slot[bsp].clusters : 0;
 }
 
+int s1pack_read(unsigned int offset, unsigned int bytes, void *dest)
+{
+	return s1pack_file >= 0 && !s1pack_writing && sceIoLseek32(s1pack_file, (int)offset, PSP_SEEK_SET) >= 0 &&
+		sceIoRead(s1pack_file, dest, bytes) == (int)bytes;
+}
+
 int s1pack_begin(unsigned int bsp, unsigned int cluster_count, unsigned int const *bytes)
 {
 	unsigned int c, at, table_bytes = cluster_count * 2 * sizeof(unsigned int);
