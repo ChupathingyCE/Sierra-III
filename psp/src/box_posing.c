@@ -57,7 +57,55 @@ engine's VFPU one, a held weapon's place parted in its last bits from tick 0
 on the PSP (the lab's attachlog3, posenovfpu1) */
 void matrix4x3_multiply(const void *a, const void *b, void *result);
 #define multiply(a, b, result) matrix4x3_multiply((a), (b), (result))
+
+/* posecat (keep word; the lab's task s2g-posecat, a probe, never for play): pose()'s
+root, whole walk and partial make, timed outside their code, for the poses posetime
+times (objects.c sets psp_pc_cur around psp_box_posing_pose, never on the ME); sums
+over a 300-tick window: 0-1 root us, calls; 2-4 walk us, calls, nodes; 5-7 make us,
+calls, nodes; 8-9 the pose call's us (posetime's), calls */
+unsigned int sceKernelGetSystemTimeLow(void);
+void platform_psp_log(const char *format, ...);
+int psp_pc_on = -1, psp_pc_cur;
+static unsigned int psp_pc_sum[10], psp_pc_window;
+static __attribute__((noinline)) void psp_pc_add(int at, unsigned int t0, unsigned int nodes)
+{
+	psp_pc_sum[at] += sceKernelGetSystemTimeLow() - t0;
+	psp_pc_sum[at + 1]++;
+	if (at)
+		psp_pc_sum[at + 2] += nodes;
+}
+void psp_pc_call(unsigned int us)
+{
+	psp_pc_sum[8] += us;
+	psp_pc_sum[9]++;
+}
+static unsigned int psp_pc_mean(unsigned int sum, unsigned int t)
+{
+	return (sum * 10 + t / 2) / t;
+}
+/* psp_st_end's, t the window's ticks so far: the line at the window's end, means a
+tick in tenths */
+void psp_pc_tick(unsigned int t)
+{
+	unsigned int r[10];
+	int k;
+
+	if (t < 300)
+		return;
+	for (k = 0; k < 10; k++)
+		r[k] = psp_pc_mean(psp_pc_sum[k], t);
+	platform_psp_log("posecat: w %u ticks %u root us %u.%u calls %u.%u; walk us %u.%u calls %u.%u nodes %u.%u; "
+		"make us %u.%u calls %u.%u nodes %u.%u; pose call us %u.%u calls %u.%u (a tick)", ++psp_pc_window, t,
+		r[0] / 10, r[0] % 10, r[1] / 10, r[1] % 10, r[2] / 10, r[2] % 10, r[3] / 10, r[3] % 10, r[4] / 10, r[4] % 10,
+		r[5] / 10, r[5] % 10, r[6] / 10, r[6] % 10, r[7] / 10, r[7] % 10, r[8] / 10, r[8] % 10, r[9] / 10, r[9] % 10);
+	for (k = 0; k < 10; k++)
+		psp_pc_sum[k] = 0;
+}
+#define PSP_PC_T0() (psp_pc_cur ? sceKernelGetSystemTimeLow() : 0u)
+#define PSP_PC_ADD(at, t0, nodes) (psp_pc_cur ? psp_pc_add((at), (t0), (nodes)) : (void)0)
 #else
+#define PSP_PC_T0() 0u
+#define PSP_PC_ADD(at, t0, nodes) ((void)(t0), (void)0)
 /* result = a x b, the engine's matrix4x3_multiply term for term: b's rows
 combine a's, b's position is scaled by a's scale before a's own is added.
 `result` may be `b` */
@@ -300,11 +348,18 @@ static unsigned long long pose(const struct box_posing_plan *plan, const struct 
 			for (k = 0; k < 13; k++)
 				root_matrix[k] = node[k];
 		else
+		{
+			unsigned int t0 = PSP_PC_T0(); /* posecat */
+
 			root(object, node, root_matrix);
+			PSP_PC_ADD(0, t0, 0);
+		}
 		/* the walk: each node from its orientation, under its parent, which
 		the plan's order has made already */
 		if (!~want)
 		{
+			unsigned int t0 = PSP_PC_T0(); /* posecat: the walk's concat */
+
 			for (k = 1; k < plan->nodes; k++)
 			{
 				int at = plan->order[k];
@@ -313,9 +368,15 @@ static unsigned long long pose(const struct box_posing_plan *plan, const struct 
 				multiply(nodes[plan->parent[at]], node, nodes[at]);
 			}
 			made = ~0ull;
+			PSP_PC_ADD(2, t0, (unsigned int)plan->nodes - 1);
 		}
 		else
+		{
+			unsigned int t0 = PSP_PC_T0(); /* posecat: the partial walk */
+
 			made = box_posing_make(plan, orientations, nodes, 1, want);
+			PSP_PC_ADD(5, t0, made ? (unsigned int)__builtin_popcountll(made) - 1 : 0);
+		}
 	}
 	{
 		/* the engine's matrix4x3_transform_point of the bounding offset by the root */
