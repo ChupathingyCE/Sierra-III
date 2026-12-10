@@ -4999,8 +4999,8 @@ static unsigned int lightcache_set(unsigned int address, unsigned int index)
  * fills a whole cache entry; a class entry has no uvs, so it's valid 2,
  * lighting only: the texcoords reader takes it as a miss.
  * The line's counts: every cache lookup is a hit, or a miss while the camera
- * node isn't in yet (pending), of one of its vertices (miss-in) or of another
- * (miss-out: units', piece 4b) */
+ * node isn't in yet (pending), of one of its vertices (miss-in, or miss-class
+ * where only its lighting is held) or of another (miss-out: units', piece 4b) */
 #define S1FETCH_BYTES 9216 /* 384 x 24; a full-depth leaf's 255 x 24 + 255 x 12 is less */
 static struct
 {
@@ -5008,9 +5008,10 @@ static struct
 	int on, slot, filled;     /* slot: the read in flight, -1 none */
 	unsigned long window;
 	unsigned long lookups, hits, miss_in, miss_out, pending, reads, read_bytes;
-	/* miss-in by cause: miss_class, the entry is there but lighting only and
-	 * uvs were asked; miss_cleared, not there and the cache was emptied since
-	 * the node landed; the rest, not there: evicted, or never kept. put_lost:
+	/* miss_class (not in miss-in): one of the node's vertices, there but
+	 * lighting only, and uvs were asked. miss-in by cause: miss_cleared, not
+	 * there and the cache was emptied since the node landed; the rest, not
+	 * there: evicted, or never kept. put_lost:
 	 * entries not in the cache right after their own node's puts (over 4 in a
 	 * set). clears: lookups with no material that emptied a used cache */
 	unsigned long miss_class, miss_cleared, put_lost, clears;
@@ -5218,11 +5219,16 @@ static struct lightcache_entry const *lightcache_get(unsigned int key, int verte
 			s1fetch.pending++;
 		else if (ground_fetch_has(s1fetch.buffer, ((unsigned int)(*material - level.materials) << 20) | index))
 		{
-			s1fetch.miss_in++;
+			/* there but lighting only: the cells hold no uvs for it, by
+			 * design, so it's counted apart and not as miss-in */
 			if (way < LIGHTCACHE_WAYS)
 				s1fetch.miss_class++;
-			else if (s1fetch.cleared)
-				s1fetch.miss_cleared++;
+			else
+			{
+				s1fetch.miss_in++;
+				if (s1fetch.cleared)
+					s1fetch.miss_cleared++;
+			}
 		}
 		else
 			s1fetch.miss_out++;
