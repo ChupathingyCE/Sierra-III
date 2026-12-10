@@ -1084,6 +1084,7 @@ static int s1fetch_reading(void);
  * a bsp switch and every bake begin with, before they clear level */
 static unsigned long s1readers_number_bytes, s1readers_home_far; /* s1-readers (1), (2): below */
 static unsigned long s1readers_rehomed; /* s1-readers (5): s1step_evict's */
+static void s1owners_line(void); /* s1-readers (6), below: declared before s1draw_free's call */
 static void s1draw_free(void)
 {
 	long c;
@@ -3166,7 +3167,6 @@ static unsigned int s1span_place(char *span, unsigned int base, unsigned int *sp
  * and all of them with no table, home_at DRAWBOX_NONE */
 static unsigned long s1readers_home_far; /* chunks past 0xffff: never homed */
 static void s1owners_take(short bsp_index, unsigned int total); /* s1-readers (6), below */
-static void s1owners_line(void);
 static int s1step_has_span(long c);
 
 static void s1readers_homes_take(short bsp_index)
