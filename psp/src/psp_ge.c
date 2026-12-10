@@ -3757,6 +3757,84 @@ static void layertrace_report(unsigned int frames)
 	layertrace_job_report(rate);
 }
 
+#ifdef PSP_DRAWBOX
+/* d1-lightfix-keep (briefs/d1_lightfix.md items 1-3): the lit-cluster keep. A
+light call's decoded vertices (a 20 B ge_vertex each) and normals (a 4 B word)
+are kept in a ring from the call that first lights the cluster; later calls
+take them as they are. One block, taken once on the main CPU at the first frame
+and never freed, so no dirty line of the side using it lands on memory the main
+CPU reuses: a 64 B head, the table (128 sets of 4 ways, 32 B an entry, 16 KB),
+then the ring (192 KB; 1 MB under keep word litkeepbig, the measuring batch's).
+Only the first call's side ever touches it (item 7), so head and table live in
+that side's cache. nolitkeep: no block, today's path whole */
+#define LITKEEP_SETS 128
+#define LITKEEP_WAYS 4
+#define LITKEEP_RING (192u * 1024u)
+#define LITKEEP_RING_BIG (1024u * 1024u)
+#define LITKEEP_VERTEX_BYTES 24u /* a ge_vertex and its normal word */
+struct litkeep_entry
+{
+	const void *material; /* NULL: an empty way */
+	unsigned int lowest, highest; /* after the bake swap */
+	float origin[3]; /* drawbox_level_origin at the decode */
+	unsigned int total; /* the ring's head_total at the entry's end */
+	unsigned int window; /* LAYERTRACE_WINDOW when last used */
+};
+_Static_assert(sizeof(void *) != 4 || sizeof(struct litkeep_entry) == 32, "the keep's table entry is 32 B");
+struct litkeep_head
+{
+	unsigned int head_total; /* bytes written, skipped ends too; 32-bit, wrapping */
+	unsigned int head_pos; /* where the next entry starts, below ring */
+	unsigned int ring; /* the ring's bytes */
+	unsigned int generation; /* the drawbox_level_bake_count the table is of */
+} __attribute__((aligned(64)));
+struct litkeep
+{
+	struct litkeep_head head;
+	struct litkeep_entry table[LITKEEP_SETS][LITKEEP_WAYS];
+	unsigned char ring[]; /* head.ring bytes */
+};
+_Static_assert(sizeof(void *) != 4 || sizeof(struct litkeep) == 64 + 16384, "the keep's head and table");
+/* the block for whichever side lights, and that side plus 1 (0: none yet):
+written and read only through the uncached view, on a line of their own */
+static struct { struct litkeep *block; int side; } __attribute__((aligned(64))) litkeep_published;
+#define LITKEEP_BLOCK (*(struct litkeep *volatile *)(0x40000000u | (unsigned int)&litkeep_published.block))
+#define LITKEEP_SIDE (*(volatile int *)(0x40000000u | (unsigned int)&litkeep_published.side))
+static int litkeep_tried = 0; /* the main CPU's: the first frame's take done */
+
+/* item 1: on the main CPU, once: the block taken, its head and table zeroed,
+all of it out of the cache, then published. No memory: one line, today's path */
+static void __attribute__((noinline)) litkeep_take_block(void)
+{
+	extern void *psp_heap_try_memalign(size_t alignment, size_t size);
+	unsigned int ring;
+	size_t bytes;
+	struct litkeep *keep;
+
+	litkeep_tried = 1;
+	if (psp_keep("nolitkeep"))
+	{
+		platform_log("GE: litkeep off (nolitkeep): the lights decode every call");
+		return;
+	}
+	ring = psp_keep("litkeepbig") ? LITKEEP_RING_BIG : LITKEEP_RING;
+	bytes = sizeof(struct litkeep) + ring;
+	keep = psp_heap_try_memalign(64, bytes);
+	if (!keep)
+	{
+		platform_log("GE: litkeep: no memory for %u bytes; the lights decode every call", (unsigned int)bytes);
+		return;
+	}
+	memset(keep, 0, sizeof(struct litkeep));
+	keep->head.ring = ring;
+	keep->head.generation = drawbox_level_bake_count();
+	sceKernelDcacheWritebackInvalidateRange(keep, bytes);
+	LITKEEP_BLOCK = keep;
+	platform_log("GE: litkeep on: %u bytes (table %u, ring %u)", (unsigned int)bytes,
+		(unsigned int)sizeof(keep->table), ring);
+}
+#endif
+
 static void ge_kinds_frame_begin(void)
 {
 	memset(kind_frame_bytes, 0, sizeof(kind_frame_bytes));
@@ -3788,6 +3866,10 @@ static void ge_kinds_frame_begin(void)
 		light_reserve_on = !psp_keep("nolightreserve");
 	if (pdc_mark < 0)
 		pdc_mark = psp_keep("pdcmark");
+#ifdef PSP_DRAWBOX
+	if (!litkeep_tried)
+		litkeep_take_block(); /* d1-lightfix-keep item 1 */
+#endif
 	if (layertrace_on < 0)
 	{
 		layertrace_on = psp_keep("layertrace") ? 1 : 0;
@@ -27030,6 +27112,149 @@ static void drawbox_light_compare(const void *vertices, const struct level_strea
 			drawbox_light_normal_mismatches++;
 		drawbox_light_corners++;
 	}
+}
+
+/* d1-lightfix-keep items 2-3: the keep's ring and table, run only by the side
+the keep is for (litkeep_for_side). Item 5 calls them from drawbox_light_stream */
+
+/* the keep for this side, or NULL for today's path: none taken, or the other
+side's. The first call's side takes it (item 7); a call from both sides at once
+at the very first could both read 0, and the later write wins, so the loser's
+one call has used it: the light calls come from one side a frame */
+static struct litkeep *litkeep_for_side(void)
+{
+	struct litkeep *keep = LITKEEP_BLOCK;
+	int side;
+
+	if (!keep)
+		return NULL;
+	side = LITKEEP_SIDE;
+	if (!side)
+		LITKEEP_SIDE = side = psp_on_me() + 1;
+	return side == psp_on_me() + 1 ? keep : NULL;
+}
+
+/* an entry's ring bytes: its vertices, then its normals, 16-aligned */
+static inline unsigned int litkeep_bytes(unsigned int lowest, unsigned int highest)
+{
+	return ((highest - lowest + 1) * LITKEEP_VERTEX_BYTES + 15) & ~15u;
+}
+
+/* item 2: live while head_total - entry_total <= ring - entry_bytes (total at
+the entry's end: nothing written since has reached its start) */
+static inline int litkeep_live(const struct litkeep *keep, const struct litkeep_entry *entry)
+{
+	return entry->material
+		&& keep->head.head_total - entry->total <= keep->head.ring - litkeep_bytes(entry->lowest, entry->highest);
+}
+
+/* a live entry's vertices in the ring: its start is head_total - total + bytes
+behind the head (at most ring), the totals and positions having moved together */
+static inline struct ge_vertex *litkeep_vertices(struct litkeep *keep, const struct litkeep_entry *entry)
+{
+	unsigned int back = keep->head.head_total - entry->total + litkeep_bytes(entry->lowest, entry->highest);
+	unsigned int at = keep->head.head_pos;
+
+	return (struct ge_vertex *)(keep->ring + (at >= back ? at - back : at + keep->head.ring - back));
+}
+
+static inline unsigned int *litkeep_normals(struct litkeep *keep, const struct litkeep_entry *entry)
+{
+	return (unsigned int *)(litkeep_vertices(keep, entry) + (entry->highest - entry->lowest + 1));
+}
+
+static inline struct litkeep_entry *litkeep_set(struct litkeep *keep, const void *material, unsigned int lowest,
+	unsigned int highest)
+{
+	unsigned int key = (unsigned int)material ^ (lowest * 0x9E3779B1u) ^ (highest * 0x85EBCA77u);
+
+	return keep->table[(key ^ (key >> 7) ^ (key >> 17)) & (LITKEEP_SETS - 1)];
+}
+
+/* item 4: the table emptied when LEVEL has baked or freed since; 1 if it was
+(item 9 counts it) */
+static int litkeep_generation(struct litkeep *keep)
+{
+	unsigned int generation = drawbox_level_bake_count();
+
+	if (generation == keep->head.generation)
+		return 0;
+	memset(keep->table, 0, sizeof(keep->table));
+	keep->head.generation = generation;
+	return 1;
+}
+
+/* item 3: a hit (key equal, live, the same origin; the generation checked
+first by the caller) marked used this window, or NULL */
+static struct litkeep_entry *litkeep_find(struct litkeep *keep, const void *material, unsigned int lowest,
+	unsigned int highest, const float origin[3])
+{
+	struct litkeep_entry *way = litkeep_set(keep, material, lowest, highest);
+	int k;
+
+	for (k = 0; k < LITKEEP_WAYS; k++, way++)
+		if (way->material == material && way->lowest == lowest && way->highest == highest && litkeep_live(keep, way)
+			&& way->origin[0] == origin[0] && way->origin[1] == origin[1] && way->origin[2] == origin[2])
+		{
+			way->window = LAYERTRACE_WINDOW;
+			return way;
+		}
+	return NULL;
+}
+
+/* items 2-3, a miss: the way (the key's own if it holds a stale copy, else a
+dead way, else the oldest by window then by ring, *evicted set for a live one)
+and its room at the ring's head, wrapping when the end can't hold it; the entry
+filled but for the decode (litkeep_vertices, litkeep_normals). NULL for an
+entry larger than the ring: today's path */
+static struct litkeep_entry *litkeep_claim(struct litkeep *keep, const void *material, unsigned int lowest,
+	unsigned int highest, const float origin[3], int *evicted, int *wrapped)
+{
+	struct litkeep_head *head = &keep->head;
+	struct litkeep_entry *way = litkeep_set(keep, material, lowest, highest), *pick = NULL;
+	unsigned int bytes = litkeep_bytes(lowest, highest), window = LAYERTRACE_WINDOW;
+	int k;
+
+	*evicted = *wrapped = 0;
+	if (bytes > head->ring)
+		return NULL;
+	for (k = 0; k < LITKEEP_WAYS && !pick; k++)
+		if (way[k].material == material && way[k].lowest == lowest && way[k].highest == highest)
+			pick = &way[k];
+	for (k = 0; k < LITKEEP_WAYS && !pick; k++)
+		if (!litkeep_live(keep, &way[k]))
+			pick = &way[k];
+	if (!pick)
+	{
+		pick = &way[0];
+		for (k = 1; k < LITKEEP_WAYS; k++)
+		{
+			unsigned int age = window - way[k].window, best = window - pick->window;
+
+			if (age > best || (age == best && head->head_total - way[k].total > head->head_total - pick->total))
+				pick = &way[k];
+		}
+		*evicted = 1;
+	}
+	if (head->head_pos + bytes > head->ring)
+	{
+		head->head_total += head->ring - head->head_pos;
+		head->head_pos = 0;
+		*wrapped = 1;
+	}
+	head->head_total += bytes;
+	head->head_pos += bytes;
+	if (head->head_pos == head->ring)
+		head->head_pos = 0;
+	pick->material = material;
+	pick->lowest = lowest;
+	pick->highest = highest;
+	pick->origin[0] = origin[0];
+	pick->origin[1] = origin[1];
+	pick->origin[2] = origin[2];
+	pick->total = head->head_total;
+	pick->window = window;
+	return pick;
 }
 
 static struct level_stream *drawbox_light_stream(const void *vertices, const unsigned short **indices,
