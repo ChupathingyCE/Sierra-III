@@ -57919,6 +57919,107 @@ void psp_aisplit_job(long now);
 # aicad's resting branch repeats five stages' marks (timeslice, input,
 # perception, emotion, clear_orders); every other stage has one mark
 FIXES_AISTAGE = {
+# task c3-unchanged: situation split in two (mark 21 ends its pass over the
+# props; mark 4 then times target_status and combat_status_update), and a hash
+# of the pass's watch set (the lab's findings/c3_thinkmap_2026-12-09.md,
+# "Situation's watch set"), compared by psp_me.c with the actor's last think.
+# Read only, nothing skipped. Taken after the pass, so the pass is timed on a
+# cache the hash hasn't warmed; the target prop is the one the pass began with
+"source/ai/actor_perception.c#aistage": [
+("""void actor_situation_update(
+	long actor_index)
+{
+	struct actor_datum *actor = actor_get(actor_index);
+""",
+ """#ifdef HALO_PSP
+/* aistage (psp_fixups.py FIXES_AISTAGE; psp_me.c) */
+void psp_aistage_mark(int k);
+int psp_aistage_counting(void);
+void psp_aistage_watch(long actor_index, unsigned int hash);
+
+#define PSP_AISTAGE_MIX(v) (hash = (hash ^ (unsigned int)(v)) * 16777619u)
+
+static unsigned int __attribute__((noinline)) psp_aistage_watch_hash(
+	long actor_index,
+	long target_prop_index)
+{
+	struct actor_datum *actor = actor_get(actor_index);
+	struct prop_iterator iterator;
+	struct prop_datum *prop;
+	unsigned int hash = 2166136261u;
+
+	PSP_AISTAGE_MIX(actor_index);
+	PSP_AISTAGE_MIX(actor->state.action);
+	PSP_AISTAGE_MIX(actor->emotions.berserk);
+	PSP_AISTAGE_MIX(target_prop_index);
+	PSP_AISTAGE_MIX(actor->input.underwater);
+	PSP_AISTAGE_MIX(actor->meta.definition_index);
+	PSP_AISTAGE_MIX(actor->meta.variant_definition_index);
+	PSP_AISTAGE_MIX(actor->meta.swarm);
+	PSP_AISTAGE_MIX(actor_has_ranged_weapon(actor_index));
+	PSP_AISTAGE_MIX(actor->stimuli.suspicion_combat_status);
+	PSP_AISTAGE_MIX(actor->stimuli.suspicion_timer);
+	prop_iterator_new(&iterator, actor_index);
+	while ((prop = prop_iterator_next(&iterator)) != NULL)
+	{
+		union
+		{
+			real value;
+			unsigned int bits;
+		} distance;
+
+		distance.value = prop->distance;
+		PSP_AISTAGE_MIX(iterator.index);
+		PSP_AISTAGE_MIX(prop->ignore);
+		PSP_AISTAGE_MIX(prop->enemy);
+		PSP_AISTAGE_MIX(prop->state);
+		PSP_AISTAGE_MIX(prop->type);
+		PSP_AISTAGE_MIX(prop->dead);
+		PSP_AISTAGE_MIX(prop->dead_ticks >= 150);
+		PSP_AISTAGE_MIX(prop->unreachable_ticks > 0);
+		PSP_AISTAGE_MIX(distance.bits);
+		PSP_AISTAGE_MIX(prop->line_of_sight);
+		PSP_AISTAGE_MIX(prop->visibility);
+		PSP_AISTAGE_MIX(prop->fighting);
+		PSP_AISTAGE_MIX(prop->shooting);
+		PSP_AISTAGE_MIX(prop->quantized_facing);
+		PSP_AISTAGE_MIX(prop->currently_damaging_me);
+		PSP_AISTAGE_MIX(prop->definitely_located);
+		PSP_AISTAGE_MIX(prop->flying);
+		PSP_AISTAGE_MIX(prop->unit_index);
+		PSP_AISTAGE_MIX(prop->vehicle_gunner);
+	}
+
+	return hash;
+}
+#endif
+
+void actor_situation_update(
+	long actor_index)
+{
+	struct actor_datum *actor = actor_get(actor_index);
+#ifdef HALO_PSP
+	long psp_aistage_target = actor->target.target_prop_index;
+#endif
+"""),
+("""	actor_situation_update_target_status(actor_index);
+	actor_situation_combat_status_update(actor_index);
+
+	return;
+}
+""",
+ """#ifdef HALO_PSP
+	psp_aistage_mark(21); /* situation's prop pass */
+	if (psp_aistage_counting())
+		psp_aistage_watch(actor_index, psp_aistage_watch_hash(actor_index, psp_aistage_target));
+#endif
+	actor_situation_update_target_status(actor_index);
+	actor_situation_combat_status_update(actor_index);
+
+	return;
+}
+"""),
+],
 "source/ai/actors.c#aistage": [
 ("""void psp_aisplit_job(long now);
 """,

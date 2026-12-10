@@ -1192,15 +1192,21 @@ between psp_aime_think_actor's begin and end, on the side that runs the job:
 the ME by its cycle counter, or the emulator's stand-in (me_state 2) by the
 microsecond clock. An actor's marks wait in pending until it returns; a stop
 drops them. Stage k's time runs from the mark before it to its own */
-#define AISTAGES 21
+#define AISTAGES 22 /* 21: situation's prop pass, inside situation (4) */
 struct aistage_stats
 {
 	unsigned int ticks[AISTAGES], ran[AISTAGES], whole, actors, dropped, jobs;
+	/* the prop pass's watch set hashed: thinks, and those whose hash was the actor's last one */
+	unsigned int watched, unchanged;
 } __attribute__((aligned(64)));
 static struct aistage_stats aistage PSP_AIME_ME_SIDE = { { 0 } };
 static PSP_AIME_ME_SIDE unsigned int aistage_pending[AISTAGES] = { 0 };
 static PSP_AIME_ME_SIDE unsigned int aistage_hit = 0, aistage_start = 0, aistage_last = 0;
 static PSP_AIME_ME_SIDE int aistage_open = 0;
+/* each actor slot's watch hash at its last committed think, and this think's, waiting */
+static PSP_AIME_ME_SIDE unsigned int aistage_hash[256] = { 0 };
+static PSP_AIME_ME_SIDE unsigned int aistage_watch_slot = 0, aistage_watch_hash = 0;
+static PSP_AIME_ME_SIDE int aistage_watching = 0;
 
 /* 0: not counted on this CPU; 1: the ME; 2: the emulator's stand-in */
 static int aistage_side(void)
@@ -1228,8 +1234,30 @@ void psp_aistage_begin(void)
 	if (!side)
 		return;
 	aistage_hit = 0;
+	aistage_watching = 0;
 	aistage_open = side;
 	aistage_start = aistage_last = aistage_clock(side);
+}
+
+int psp_aistage_counting(void)
+{
+	return aistage_side() && aistage_open;
+}
+
+/* called right after mark 21 with the watch set's hash: the time since that
+mark (the hashing) is left out of the stages and of the think whole */
+void psp_aistage_watch(long actor_index, unsigned int hash)
+{
+	unsigned int now;
+
+	if (!aistage_side() || !aistage_open)
+		return;
+	aistage_watch_slot = (unsigned int)actor_index & 255;
+	aistage_watch_hash = hash;
+	aistage_watching = 1;
+	now = aistage_clock(aistage_open);
+	aistage_start += now - aistage_last;
+	aistage_last = now;
 }
 
 void psp_aistage_mark(int k)
@@ -1270,6 +1298,13 @@ void psp_aistage_end(int commit)
 			aistage.ticks[k] += aistage_pending[k];
 			aistage.ran[k]++;
 		}
+	}
+	if (aistage_watching)
+	{
+		aistage.watched++;
+		if (aistage_hash[aistage_watch_slot] == aistage_watch_hash)
+			aistage.unchanged++;
+		aistage_hash[aistage_watch_slot] = aistage_watch_hash;
 	}
 	aistage.whole += now - aistage_start;
 	aistage.actors++;
@@ -6263,7 +6298,7 @@ void psp_me_report(void)
 			stages that ran are listed */
 			static const char *const stage[AISTAGES] = { "begin", "timeslice", "input", "percep", "situation",
 				"emotion", "clear", "decision", "action", "swarm", "clearout", "actctl", "comm", "convo",
-				"dest", "lookmove", "move", "look", "combat", "unitctl", "end" };
+				"dest", "lookmove", "move", "look", "combat", "unitctl", "end", "sitprops" };
 			static unsigned int stage_seen[sizeof(struct aistage_stats) / 4];
 			volatile unsigned int *a = (volatile unsigned int *)UNCACHED(&aistage);
 			union
@@ -6299,6 +6334,9 @@ void psp_me_report(void)
 						at += snprintf(out + at, sizeof(out) - at, " %s %lu/%u", stage[k],
 							(unsigned long)((float)d.s.ticks[k] * per), d.s.ran[k]);
 				}
+				/* sitprops is the last stage, so this stands beside it */
+				if (d.s.watched && at < (int)sizeof(out) - 1)
+					snprintf(out + at, sizeof(out) - at, " unchanged %u/%u", d.s.unchanged, d.s.watched);
 				platform_log("%s", out);
 			}
 		}
