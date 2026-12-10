@@ -4798,6 +4798,10 @@ static void s1form_cells(short bsp_index, unsigned int count, void const **spans
 		s1cells.bsp_at = 0;
 }
 
+/* s1p-device, "s1packonly": this load's bsp isn't in the pack, so the level is
+ * freed at the load's no-spans exit, never baked here */
+static int s1packonly_lacks;
+
 static int s1form_bake(short bsp_index, unsigned int bake_start)
 {
 	unsigned int c, count = (unsigned int)level.cluster_count, offset, bytes, written = 0, span_ms = 0;
@@ -4814,6 +4818,11 @@ static int s1form_bake(short bsp_index, unsigned int bake_start)
 	psp_s1form_wait_idle();
 	if (!psp_s1form_open())
 	{
+		if (psp_keep("s1packonly"))
+		{
+			s1packonly_lacks = 1;
+			return 1;
+		}
 		platform_log("s1form: bsp %d: the pack wouldn't open, baked to RAM", (int)bsp_index);
 		return 0;
 	}
@@ -4842,6 +4851,11 @@ static int s1form_bake(short bsp_index, unsigned int bake_start)
 	{
 		if (!s1form_tables_empty(bsp_index, count))
 			return 1;
+	}
+	else if (psp_keep("s1packonly"))
+	{
+		s1packonly_lacks = 1;
+		return 1;
 	}
 	else
 	{
@@ -6024,9 +6038,13 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 		}
 	}
 	s1noblock_drop(); /* (heldset got no memory) */
-	if (no_block && !(level.spans && level.span_parts && s1step.form))
+	if (s1packonly_lacks || (no_block && !(level.spans && level.span_parts && s1step.form)))
 	{
-		platform_log("s1blockdel: bsp %d: no block and no spans from the pack, level freed", (int)bsp_index);
+		if (s1packonly_lacks)
+			platform_log("s1packonly: bsp %d not in the pack, level freed", (int)bsp_index);
+		else
+			platform_log("s1blockdel: bsp %d: no block and no spans from the pack, level freed", (int)bsp_index);
+		s1packonly_lacks = 0;
 		drawbox_level_free();
 		return;
 	}

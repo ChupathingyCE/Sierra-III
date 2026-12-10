@@ -49,6 +49,57 @@ static unsigned int s1pack_ahead_at, s1pack_placed, s1pack_placed_offset, s1pack
 s1pack_reopen; empty until an open made or found the pack */
 static char s1pack_kept_path[128];
 
+/* s1p-device: the sum line's crc over a bsp's span bytes, slot by slot in
+cluster order, unpadded (tools/s1packbake.py --sum prints the host pack's). The
+bytes written ahead take their own, joined in at their slot */
+static unsigned int s1pack_sum, s1pack_sum_bytes, s1pack_ahead_sum, s1pack_ahead_bytes;
+
+/* zlib's crc32, chained as Python's zlib.crc32(data, crc) */
+static unsigned int s1pack_crc32(unsigned int crc, const void *data, unsigned int bytes)
+{
+	static const unsigned int nibble[16] = {
+		0x00000000, 0x1db71064, 0x3b6e20c8, 0x26d930ac, 0x76dc4190, 0x6b6b51f4, 0x4db26158, 0x5005713c,
+		0xedb88320, 0xf00f9344, 0xd6d6a3e8, 0xcb61b38c, 0x9b64c2b0, 0x86d3d2d4, 0xa00ae278, 0xbdbdf21c};
+	const unsigned char *byte = (const unsigned char *)data;
+
+	crc = ~crc;
+	while (bytes--)
+	{
+		crc ^= *byte++;
+		crc = (crc >> 4) ^ nibble[crc & 15];
+		crc = (crc >> 4) ^ nibble[crc & 15];
+	}
+	return ~crc;
+}
+
+/* a times b modulo the crc's polynomial, bits reflected (a not 0) */
+static unsigned int s1pack_crc_times(unsigned int a, unsigned int b)
+{
+	unsigned int bit, product = 0;
+
+	for (bit = 0x80000000u; bit; bit >>= 1)
+	{
+		if (a & bit)
+			product ^= b;
+		b = b & 1 ? (b >> 1) ^ 0xedb88320u : b >> 1;
+	}
+	return product;
+}
+
+/* the crc of A then B, from A's, B's and B's length (zlib's crc32_combine) */
+static unsigned int s1pack_crc_join(unsigned int first, unsigned int second, unsigned int second_bytes)
+{
+	unsigned int shift = 0x80000000u, power = 0x00800000u; /* 1, and x^8 */
+
+	for (; second_bytes; second_bytes >>= 1)
+	{
+		if (second_bytes & 1)
+			shift = s1pack_crc_times(power, shift);
+		power = s1pack_crc_times(power, power);
+	}
+	return s1pack_crc_times(shift, first) ^ second;
+}
+
 /* the version this run writes and takes (s1pack.h) */
 static unsigned int s1pack_version(void)
 {
@@ -103,8 +154,10 @@ void s1pack_close(void)
 
 int s1pack_ahead_begin(unsigned int *offset)
 {
-	if (s1pack_file < 0 || s1pack_writing || sceIoLseek32(s1pack_file, (int)s1pack_end_at, PSP_SEEK_SET) < 0)
+	if (psp_keep("s1packonly") || s1pack_file < 0 || s1pack_writing ||
+		sceIoLseek32(s1pack_file, (int)s1pack_end_at, PSP_SEEK_SET) < 0)
 		return 0;
+	s1pack_ahead_sum = s1pack_ahead_bytes = 0;
 	*offset = s1pack_ahead_at = s1pack_end_at;
 	return 1;
 }
@@ -118,6 +171,8 @@ int s1pack_ahead_put(const void *data, unsigned int bytes)
 		return 0;
 	}
 	s1pack_ahead_at += bytes;
+	s1pack_ahead_sum = s1pack_crc32(s1pack_ahead_sum, data, bytes);
+	s1pack_ahead_bytes += bytes;
 	return 1;
 }
 
@@ -190,6 +245,16 @@ int s1pack_open(const char *pgeo_path, unsigned int map_crc)
 		why = "version";
 	else if (s1pack_head.map_crc != map_crc)
 		why = "map crc";
+	if (why && psp_keep("s1packonly"))
+	{
+		/* s1p-device: only a pack made elsewhere is taken, never rebuilt */
+		if (s1pack_file >= 0)
+			sceIoClose(s1pack_file);
+		s1pack_file = -1;
+		s1pack_kept_path[0] = 0;
+		platform_log("s1pack: only: %s (%s)", why, path);
+		return 0;
+	}
 	if (why)
 	{
 		if (s1pack_file >= 0)
@@ -249,7 +314,8 @@ int s1pack_begin(unsigned int bsp, unsigned int cluster_count, unsigned int cons
 {
 	unsigned int c, at, table_bytes = cluster_count * 2 * sizeof(unsigned int);
 
-	if (s1pack_file < 0 || s1pack_writing || bsp >= S1PACK_BSPS || !cluster_count)
+	/* ("s1packonly": nothing is ever written) */
+	if (psp_keep("s1packonly") || s1pack_file < 0 || s1pack_writing || bsp >= S1PACK_BSPS || !cluster_count)
 		return 0;
 	s1pack_new_table = malloc(table_bytes);
 	if (!s1pack_new_table)
@@ -275,6 +341,7 @@ int s1pack_begin(unsigned int bsp, unsigned int cluster_count, unsigned int cons
 	s1pack_bsp = bsp;
 	s1pack_clusters = cluster_count;
 	s1pack_next = 0;
+	s1pack_sum = s1pack_sum_bytes = 0;
 	s1pack_started = sceKernelGetSystemTimeLow();
 	s1pack_failed = sceIoLseek32(s1pack_file, (int)s1pack_section, PSP_SEEK_SET) < 0 ||
 		sceIoWrite(s1pack_file, s1pack_new_table, table_bytes) != (int)table_bytes ||
@@ -295,10 +362,14 @@ int s1pack_put(unsigned int cluster, const void *span)
 	if (s1pack_placed == cluster + 1)
 	{
 		/* (written ahead) */
+		s1pack_sum = s1pack_crc_join(s1pack_sum, s1pack_ahead_sum, s1pack_ahead_bytes);
+		s1pack_sum_bytes += s1pack_ahead_bytes;
 		s1pack_next++;
 		return 1;
 	}
 	bytes = s1pack_new_table[2 * cluster + 1];
+	s1pack_sum = s1pack_crc32(s1pack_sum, span, bytes);
+	s1pack_sum_bytes += bytes;
 	if ((bytes && sceIoWrite(s1pack_file, span, bytes) != (int)bytes) || !s1pack_pad(s1pack_at + bytes))
 		s1pack_failed = 1;
 	s1pack_at = s1pack_round(s1pack_at + bytes);
@@ -347,6 +418,8 @@ int s1pack_end(void)
 	s1pack_new_table = NULL;
 	s1pack_end_at = s1pack_at;
 	platform_log("s1pack: bsp %u written %u spans KB %u in ms %u", s1pack_bsp, s1pack_clusters, slot->bytes / 1024, ms);
+	platform_log("s1pack: bsp %u sum slots %u bytes %u crc %08x", s1pack_bsp, s1pack_clusters, s1pack_sum_bytes,
+		s1pack_sum);
 	return 1;
 }
 
