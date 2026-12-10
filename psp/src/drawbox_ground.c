@@ -44,15 +44,27 @@ void platform_log(char const *format, ...);
 #define GROUND_FREE(p) do { if (p) free(p); } while (0)
 #define GROUND_CALLERS 8
 
+/* the bake's adds, in chunks of 2048 records a kind (no doubling block): class
+ * records 20 B, up records 32 B (s1fcells-emu: the one 36 B array grew to a
+ * 2.36 MB block on c20 bsp2 and failed at 64 MB). A sort record's at names
+ * one: bit 31 set for class, the rest its place in that kind's list. */
+#define GROUND_CHUNK_SHIFT 11
+#define GROUND_CHUNK (1L << GROUND_CHUNK_SHIFT)
+#define GROUND_CHUNKS_MOST 512
+#define GROUND_AT_CLASS 0x80000000u
 struct ground_add_record
 {
 	unsigned int id;
 	float x, y;
 	unsigned int normal, radiosity;
+};
+struct ground_up_record
+{
+	struct ground_add_record add;
 	float uv[2];
 	unsigned int lightmap_uv;
-	int up;
 };
+struct ground_list { void **chunk; long count; unsigned int size; };
 struct ground_sort_record { unsigned int code, at; };
 
 int ground_on;
@@ -63,8 +75,7 @@ static struct
 	long materials;
 	long *pool_count;   /* materials: the pool's highest up vertex + 1 */
 	long *pool_offset;  /* materials: its first slot in the vertex map */
-	struct ground_add_record *adds;
-	long add_count, add_room;
+	struct ground_list up_adds, class_adds;
 	long up_count, failed;
 	/* after ground_end */
 	unsigned char *entries;      /* 24 x up + 12 x class */
@@ -94,11 +105,44 @@ static struct
 unsigned int ground_caller;
 int ground_notup_on; /* ground_notup_begin's counts are held */
 
+static void ground_list_free(struct ground_list *l)
+{
+	long c;
+
+	if (l->chunk)
+	{
+		for (c = 0; c < GROUND_CHUNKS_MOST; c++)
+			GROUND_FREE(l->chunk[c]);
+		free(l->chunk);
+	}
+	l->chunk = NULL;
+	l->count = 0;
+}
+
+static void *ground_list_at(struct ground_list const *l, long n)
+{
+	return (char *)l->chunk[n >> GROUND_CHUNK_SHIFT] + (unsigned int)(n & (GROUND_CHUNK - 1)) * l->size;
+}
+
+static struct ground_add_record const *ground_add_at(unsigned int at)
+{
+	if (at & GROUND_AT_CLASS)
+		return (struct ground_add_record const *)ground_list_at(&ground.class_adds, (long)(at & ~GROUND_AT_CLASS));
+	return &((struct ground_up_record const *)ground_list_at(&ground.up_adds, (long)at))->add;
+}
+
+/* add e of the whole: the up list's first, then the class list's */
+static unsigned int ground_at_of(long e)
+{
+	return e < ground.up_adds.count ? (unsigned int)e : (unsigned int)(e - ground.up_adds.count) | GROUND_AT_CLASS;
+}
+
 void ground_free(void)
 {
 	GROUND_FREE(ground.pool_count);
 	GROUND_FREE(ground.pool_offset);
-	GROUND_FREE(ground.adds);
+	ground_list_free(&ground.up_adds);
+	ground_list_free(&ground.class_adds);
 	GROUND_FREE(ground.entries);
 	GROUND_FREE(ground.entry_xy);
 	GROUND_FREE(ground.vertex_map);
@@ -136,11 +180,13 @@ void ground_begin(int bsp_index, long materials)
 	ground.materials = materials;
 	ground.pool_count = (long *)ground_take((unsigned int)materials * sizeof(long));
 	ground.pool_offset = (long *)ground_take((unsigned int)materials * sizeof(long));
-	ground.add_room = 4096;
-	ground.adds = (struct ground_add_record *)ground_take((unsigned int)ground.add_room * sizeof(struct ground_add_record));
-	if (!ground.pool_count || !ground.pool_offset || !ground.adds)
+	ground.up_adds.size = (unsigned int)sizeof(struct ground_up_record);
+	ground.class_adds.size = (unsigned int)sizeof(struct ground_add_record);
+	ground.up_adds.chunk = (void **)ground_take(GROUND_CHUNKS_MOST * sizeof(void *));
+	ground.class_adds.chunk = (void **)ground_take(GROUND_CHUNKS_MOST * sizeof(void *));
+	if (!ground.pool_count || !ground.pool_offset || !ground.up_adds.chunk || !ground.class_adds.chunk)
 	{
-		ground_give_up("the pools and adds", (unsigned int)(materials * 8 + ground.add_room * sizeof(struct ground_add_record)));
+		ground_give_up("the pools and adds", (unsigned int)(materials * 8 + 2 * GROUND_CHUNKS_MOST * sizeof(void *)));
 		return;
 	}
 	ground_on = 1;
@@ -149,7 +195,10 @@ void ground_begin(int bsp_index, long materials)
 void ground_add(long k, long i, float x, float y, float nz, unsigned int normal, unsigned int radiosity,
 	float const *uv, unsigned int lightmap_uv)
 {
+	struct ground_list *l;
 	struct ground_add_record *a;
+	long c;
+	int up;
 
 	if (!ground_on || nz < GROUND_CLASS_NZ)
 		return;
@@ -159,33 +208,38 @@ void ground_add(long k, long i, float x, float y, float nz, unsigned int normal,
 		ground.failed++;
 		return;
 	}
-	if (ground.add_count == ground.add_room)
+	up = nz >= GROUND_UP_NZ;
+	l = up ? &ground.up_adds : &ground.class_adds;
+	c = l->count >> GROUND_CHUNK_SHIFT;
+	if (c >= GROUND_CHUNKS_MOST)
 	{
-		long room = ground.add_room * 2;
-		struct ground_add_record *grown =
-			(struct ground_add_record *)ground_take((unsigned int)room * sizeof(struct ground_add_record));
-
-		if (!grown)
+		ground.failed++;
+		return;
+	}
+	if (!l->chunk[c])
+	{
+		l->chunk[c] = ground_take((unsigned int)GROUND_CHUNK * l->size);
+		if (!l->chunk[c])
 		{
-			ground_give_up("the adds", (unsigned int)room * sizeof(struct ground_add_record));
+			ground_give_up("the adds", (unsigned int)GROUND_CHUNK * l->size);
 			return;
 		}
-		memcpy(grown, ground.adds, (unsigned int)ground.add_count * sizeof(struct ground_add_record));
-		GROUND_FREE(ground.adds);
-		ground.adds = grown;
-		ground.add_room = room;
 	}
-	a = &ground.adds[ground.add_count++];
+	a = (struct ground_add_record *)ground_list_at(l, l->count++);
 	a->id = ((unsigned int)k << 20) | (unsigned int)i;
 	a->x = x;
 	a->y = y;
 	a->normal = normal;
 	a->radiosity = radiosity;
-	a->up = nz >= GROUND_UP_NZ;
-	a->uv[0] = a->up ? uv[0] : 0.0f;
-	a->uv[1] = a->up ? uv[1] : 0.0f;
-	a->lightmap_uv = a->up ? lightmap_uv : 0u;
-	ground.up_count += a->up;
+	if (up)
+	{
+		struct ground_up_record *u = (struct ground_up_record *)a;
+
+		u->uv[0] = uv[0];
+		u->uv[1] = uv[1];
+		u->lightmap_uv = lightmap_uv;
+		ground.up_count++;
+	}
 	if (i + 1 > ground.pool_count[k])
 		ground.pool_count[k] = i + 1;
 }
@@ -338,7 +392,7 @@ static void ground_node(struct ground_sort_record const *sorted, long from, long
 	if (n <= 0)
 		return;
 	for (e = from; e < to; e++)
-		up += ground.adds[sorted[e].at].up;
+		up += !(sorted[e].at & GROUND_AT_CLASS);
 	if ((up <= GROUND_LEAF_MOST && n - up <= GROUND_LEAF_MOST) || depth == GROUND_DEPTH_MOST)
 	{
 		long l = ground.leaves++, class_n = n - up;
@@ -353,21 +407,27 @@ static void ground_node(struct ground_sort_record const *sorted, long from, long
 		for (pass = 1; pass >= 0; pass--)
 			for (e = from; e < to; e++)
 			{
-				struct ground_add_record const *a = &ground.adds[sorted[e].at];
+				int a_up = !(sorted[e].at & GROUND_AT_CLASS);
+				struct ground_add_record const *a;
 				unsigned char *entry = ground.entries + ground.entry_bytes;
-				long kk = (long)(a->id >> 20), i = (long)(a->id & 0xfffffu);
+				long kk, i;
 
-				if (a->up != pass)
+				if (a_up != pass)
 					continue;
+				a = ground_add_at(sorted[e].at);
+				kk = (long)(a->id >> 20);
+				i = (long)(a->id & 0xfffffu);
 				memcpy(entry, &a->id, 4);
 				memcpy(entry + 4, &a->normal, 4);
 				memcpy(entry + 8, &a->radiosity, 4);
-				if (a->up)
+				if (a_up)
 				{
-					memcpy(entry + 12, a->uv, 8);
-					memcpy(entry + 20, &a->lightmap_uv, 4);
+					struct ground_up_record const *u = (struct ground_up_record const *)a;
+
+					memcpy(entry + 12, u->uv, 8);
+					memcpy(entry + 20, &u->lightmap_uv, 4);
 				}
-				ground.entry_bytes += a->up ? GROUND_UP_BYTES : GROUND_CLASS_BYTES;
+				ground.entry_bytes += a_up ? GROUND_UP_BYTES : GROUND_CLASS_BYTES;
 				ground.entry_xy[2 * ground.written] = a->x;
 				ground.entry_xy[2 * ground.written + 1] = a->y;
 				ground.vertex_map[ground.pool_offset[kk] + i] = (unsigned int)(++ground.written);
@@ -417,7 +477,7 @@ void ground_end(void)
 		platform_log("s1notup: bsp %d: vertices %lu up %lu n.z 0.3-0.7 %lu -0.3-0.3 %lu below %lu", ground.bsp,
 			ground.bake[0] + ground.bake[1] + ground.bake[2] + ground.bake[3], ground.bake[0], ground.bake[1],
 			ground.bake[2], ground.bake[3]);
-	count = ground.add_count;
+	count = ground.up_adds.count + ground.class_adds.count;
 	for (k = 0; k < ground.materials; k++)
 	{
 		ground.pool_offset[k] = total;
@@ -428,7 +488,7 @@ void ground_end(void)
 	high[0] = high[1] = -1e30f;
 	for (e = 0; e < count; e++)
 	{
-		struct ground_add_record const *a = &ground.adds[e];
+		struct ground_add_record const *a = ground_add_at(ground_at_of(e));
 
 		if (a->x < ground.low[0]) ground.low[0] = a->x;
 		if (a->x > high[0]) high[0] = a->x;
@@ -460,17 +520,19 @@ void ground_end(void)
 	}
 	for (e = 0; e < count; e++)
 	{
-		sorted[e].code = ground_code(ground.adds[e].x, ground.adds[e].y);
-		sorted[e].at = (unsigned int)e;
+		struct ground_add_record const *a;
+
+		sorted[e].at = ground_at_of(e);
+		a = ground_add_at(sorted[e].at);
+		sorted[e].code = ground_code(a->x, a->y);
 	}
 	ground.entry_count = count;
 	qsort(sorted, (size_t)count, sizeof(*sorted), ground_sort_compare);
 	/* the leaves write the entries, the map and the x, y */
 	ground_node(sorted, 0, count, 0, 0u);
 	GROUND_FREE(sorted);
-	GROUND_FREE(ground.adds);
-	ground.adds = NULL;
-	ground.add_count = ground.add_room = 0;
+	ground_list_free(&ground.up_adds);
+	ground_list_free(&ground.class_adds);
 	index_bytes = (unsigned long)ground.leaves * GROUND_INDEX_BYTES;
 	/* the class's bound as text: GROUND_CLASS_NZ, no float printf */
 	platform_log("s1ground: bsp %d: class n.z>=-0.3 entries up %ld class %ld leaves %ld KB %lu index KB %lu depth %d "
