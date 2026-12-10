@@ -36,5 +36,7 @@ int s1pack_end(void);
 /* where cluster's span lies in the pack; 0 if the bsp or cluster has none */
 int s1pack_span(unsigned int bsp, unsigned int cluster, unsigned int *offset, unsigned int *bytes);
 void s1pack_close(void);
+/* the pack's open handle, or -1 (s1pack-emu3 round 3: beside the log's) */
+int s1pack_fd(void);
 
 #endif

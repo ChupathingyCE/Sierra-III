@@ -87,6 +87,11 @@ void s1pack_close(void)
 	s1pack_writing = 0;
 }
 
+int s1pack_fd(void)
+{
+	return (int)s1pack_file;
+}
+
 int s1pack_open(const char *pgeo_path, unsigned int map_crc)
 {
 	char path[128];

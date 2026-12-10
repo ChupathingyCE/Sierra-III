@@ -1699,7 +1699,9 @@ for the whole map stopped the 32 MB build, s1pack-emu2) */
 static unsigned int *s1packprobe_buffer = NULL;
 static int s1packprobe_live = 0;
 static unsigned int s1packprobe_crc, s1packprobe_next, s1packprobe_cluster;
-static int s1packprobe_slot = -1;
+static int s1packprobe_slot = -1, s1packprobe_dry = 0;
+int psp_log_flush_open(int *fails);     /* psp_platform.c */
+unsigned int psp_heap_top_kb(void);     /* psp_platform.c */
 static unsigned int s1packprobe_read, s1packprobe_unequal, s1packprobe_written, s1packprobe_kept, s1packprobe_noroom;
 
 static __attribute__((noinline)) int s1packprobe_take(unsigned int bytes)
@@ -1741,6 +1743,14 @@ static __attribute__((noinline)) void s1packprobe_open(unsigned int map_crc)
 	s1packprobe_crc = map_crc;
 	s1packprobe_next = 0;
 	s1packprobe_live = 1;
+	/* "s1packdry" (s1pack-emu3 round 3): the pack opened, but the probe neither
+	writes nor reads (its frame line stays) */
+	s1packprobe_dry = psp_keep("s1packdry") != 0;
+	if (s1packprobe_dry)
+	{
+		platform_log("s1pack: probe dry: no write, no reads");
+		return;
+	}
 	if (s1pack_has(0))
 	{
 		s1packprobe_kept++;
@@ -1781,9 +1791,17 @@ static __attribute__((noinline)) void s1packprobe_frame_end(void)
 		s1packprobe_drop();
 	}
 	if (frame && frame % 300 == 0)
-		platform_log("s1pack: frame %d: spans read %u unequal %u written %u kept %u no room %u", (int)frame,
-			s1packprobe_read, s1packprobe_unequal, s1packprobe_written, s1packprobe_kept, s1packprobe_noroom);
-	if (s1packprobe_slot < 0 && frame && frame % STICKPROBE_FRAMES == 0)
+	{
+		/* (round 3: H1 the heap, H2 a file call on the log's handle) */
+		int log_fails, log_open = psp_log_flush_open(&log_fails);
+
+		platform_log("s1pack: frame %d: spans read %u unequal %u written %u kept %u no room %u; "
+			"free %d KB heap top %u KB; fd pack %d reader %d log %d (opens failed %d)", (int)frame,
+			s1packprobe_read, s1packprobe_unequal, s1packprobe_written, s1packprobe_kept, s1packprobe_noroom,
+			(int)(sceKernelTotalFreeMemSize() / 1024), psp_heap_top_kb(), s1pack_fd(), (int)s1reader_file,
+			log_open, log_fails);
+	}
+	if (!s1packprobe_dry && s1packprobe_slot < 0 && frame && frame % STICKPROBE_FRAMES == 0)
 	{
 		unsigned int cluster = s1packprobe_next % S1PACKPROBE_SPANS, offset, bytes;
 
