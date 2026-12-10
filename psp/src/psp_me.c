@@ -1186,10 +1186,100 @@ void psp_aisplit_done(int stopped, int early)
 	aicol.split_actors++;
 }
 
+/* aistage (task c3-stagetime; psp_fixups.py FIXES_AISTAGE's marks in
+actor_update): the think split by stage, nested work included. Counted only
+between psp_aime_think_actor's begin and end, on the side that runs the job:
+the ME by its cycle counter, or the emulator's stand-in (me_state 2) by the
+microsecond clock. An actor's marks wait in pending until it returns; a stop
+drops them. Stage k's time runs from the mark before it to its own */
+#define AISTAGES 21
+struct aistage_stats
+{
+	unsigned int ticks[AISTAGES], ran[AISTAGES], whole, actors, dropped, jobs;
+} __attribute__((aligned(64)));
+static struct aistage_stats aistage PSP_AIME_ME_SIDE = { { 0 } };
+static PSP_AIME_ME_SIDE unsigned int aistage_pending[AISTAGES] = { 0 };
+static PSP_AIME_ME_SIDE unsigned int aistage_hit = 0, aistage_start = 0, aistage_last = 0;
+static PSP_AIME_ME_SIDE int aistage_open = 0;
+
+/* 0: not counted on this CPU; 1: the ME; 2: the emulator's stand-in */
+static int aistage_side(void)
+{
+	if (*(volatile int *)UNCACHED(&me_state) == 2)
+		return 2;
+	return psp_on_me() ? 1 : 0;
+}
+
+static unsigned int aistage_clock(int side)
+{
+	return side == 2 ? sceKernelGetSystemTimeLow() : me_cycles();
+}
+
+static void psp_aistage_job(void)
+{
+	if (aistage_side())
+		aistage.jobs++;
+}
+
+void psp_aistage_begin(void)
+{
+	int side = aistage_side();
+
+	if (!side)
+		return;
+	aistage_hit = 0;
+	aistage_open = side;
+	aistage_start = aistage_last = aistage_clock(side);
+}
+
+void psp_aistage_mark(int k)
+{
+	unsigned int now;
+
+	/* the side first: the main CPU never reads the ME's words */
+	if (!aistage_side() || !aistage_open)
+		return;
+	now = aistage_clock(aistage_open);
+	if (aistage_hit & (1u << k))
+		aistage_pending[k] += now - aistage_last;
+	else
+		aistage_pending[k] = now - aistage_last;
+	aistage_hit |= 1u << k;
+	aistage_last = now;
+}
+
+/* commit 0: the stop landed, the actor's marks are dropped */
+void psp_aistage_end(int commit)
+{
+	unsigned int now;
+	int k;
+
+	if (!aistage_side() || !aistage_open)
+		return;
+	now = aistage_clock(aistage_open);
+	aistage_open = 0;
+	if (!commit)
+	{
+		aistage.dropped++;
+		return;
+	}
+	for (k = 0; k < AISTAGES; k++)
+	{
+		if (aistage_hit & (1u << k))
+		{
+			aistage.ticks[k] += aistage_pending[k];
+			aistage.ran[k]++;
+		}
+	}
+	aistage.whole += now - aistage_start;
+	aistage.actors++;
+}
+
 /* the AI pass's start: the ticks since the last pass of an AI job (0 for the
 first, or after the clock went back) */
 void psp_aisplit_job(long now)
 {
+	psp_aistage_job();
 	if (!psp_on_me())
 		return;
 	aicol.split_ticks = aisplit_have_last && now > (long)aisplit_last_pass ? (unsigned int)(now - (long)aisplit_last_pass) : 0;
@@ -6167,6 +6257,50 @@ void psp_me_report(void)
 				(unsigned long)aicol_main.kind[9], (long)((float)rest / rate / jobs), actors10 / 10, actors10 % 10,
 				aicol_main.tjobs[0], aicol_main.tjobs[1], aicol_main.tjobs[2], aicol_main.tjobs[3],
 				(unsigned long)tl[0], (unsigned long)tl[1], (unsigned long)tl[2], (unsigned long)tl[3]);
+		}
+		{
+			/* aistage: the window's growth of the ME's sums, a line; only the
+			stages that ran are listed */
+			static const char *const stage[AISTAGES] = { "begin", "timeslice", "input", "percep", "situation",
+				"emotion", "clear", "decision", "action", "swarm", "clearout", "actctl", "comm", "convo",
+				"dest", "lookmove", "move", "look", "combat", "unitctl", "end" };
+			static unsigned int stage_seen[sizeof(struct aistage_stats) / 4];
+			volatile unsigned int *a = (volatile unsigned int *)UNCACHED(&aistage);
+			union
+			{
+				struct aistage_stats s;
+				unsigned int w[sizeof(struct aistage_stats) / 4];
+			} d;
+			unsigned int w;
+
+			for (w = 0; w < sizeof(struct aistage_stats) / 4; w++)
+			{
+				unsigned int v = a[w];
+
+				d.w[w] = v - stage_seen[w];
+				stage_seen[w] = v;
+			}
+			if (d.s.jobs || d.s.actors)
+			{
+				float rate = me_state == 2 ? 1.0f : me_cycles_per_us;
+				float per = rate > 0.0f ? 1.0f / (rate * (float)(d.s.jobs ? d.s.jobs : 1)) : 0.0f;
+				unsigned long long sum = 0;
+				char out[500];
+				int k, at;
+
+				for (k = 0; k < AISTAGES; k++)
+					sum += d.s.ticks[k];
+				at = snprintf(out, sizeof(out), "ME: aistage: %s, jobs %u, actors %u (%u stops dropped); us a job: sum %lu, think whole %lu, nested in; by stage us a job/actors:",
+					me_state == 2 ? "stand-in" : "ME", d.s.jobs, d.s.actors, d.s.dropped,
+					(unsigned long)((float)sum * per), (unsigned long)((float)d.s.whole * per));
+				for (k = 0; k < AISTAGES && at < (int)sizeof(out) - 1; k++)
+				{
+					if (d.s.ran[k])
+						at += snprintf(out + at, sizeof(out) - at, " %s %lu/%u", stage[k],
+							(unsigned long)((float)d.s.ticks[k] * per), d.s.ran[k]);
+				}
+				platform_log("%s", out);
+			}
 		}
 		{
 			unsigned int seen[AICOL_KINDS];
