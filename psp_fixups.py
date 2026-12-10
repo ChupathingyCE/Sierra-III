@@ -59438,7 +59438,7 @@ static __attribute__((noinline)) void psp_ptg_add(long definition_index, int nod
 ("""		psp_pf_sum[4] += __builtin_popcountll(made);
 """,
  """		psp_pf_sum[4] += __builtin_popcountll(made);
-		psp_ptg_add(object->object.definition_index, nodes, made); /* (FIXES_NODECENSUS ptag) */
+		psp_ptg_add(object->definition_index, nodes, made); /* (FIXES_NODECENSUS ptag) */
 """),
 ("""	platform_psp_log("%s", line);
 	csmemset(psp_pf_sum, 0, sizeof(psp_pf_sum));
