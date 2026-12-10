@@ -1132,6 +1132,8 @@ static void s1draw_free(void)
 	if (level.homes) /* s1-readers (4): the bsp's line first */
 		psp_ge_s1readers_line((int)level.bsp_index, level.home_bytes, s1readers_number_bytes, s1readers_home_far,
 			s1readers_rehomed);
+	if (level.homes) /* s1-readers (6): "s1owners" */
+		s1owners_line();
 	if (level.homes) /* s1-readers (2) */
 		DRAWBOX_FREE(level.homes);
 	level.homes = NULL;
@@ -3163,6 +3165,9 @@ static unsigned int s1span_place(char *span, unsigned int base, unsigned int *sp
  * placed (malloc, never calloc: lesson bake-no-calloc). Every other material,
  * and all of them with no table, home_at DRAWBOX_NONE */
 static unsigned long s1readers_home_far; /* chunks past 0xffff: never homed */
+static void s1owners_take(short bsp_index, unsigned int total); /* s1-readers (6), below */
+static void s1owners_line(void);
+static int s1step_has_span(long c);
 
 static void s1readers_homes_take(short bsp_index)
 {
@@ -3171,6 +3176,9 @@ static void s1readers_homes_take(short bsp_index)
 
 	if (!s1readers_on() || !level.materials)
 		return;
+	/* s1-readers (6): a pack load builds no span, so nothing adds to it there:
+	 * 0, not the last bake's figure (s1readers-emu2) */
+	s1readers_number_bytes = 0;
 	if (level.homes) /* the drawbox heap stops on free(NULL) */
 		DRAWBOX_FREE(level.homes);
 	level.homes = NULL;
@@ -3204,6 +3212,7 @@ static void s1readers_homes_take(short bsp_index)
 		/* s1-readers (4): the ME's readers (gemeon) read it uncached */
 		sceKernelDcacheWritebackRange(level.homes, level.home_bytes);
 		platform_log("s1readers: bsp %d: home table %u B for %u pool vertices", (int)bsp_index, level.home_bytes, total);
+		s1owners_take(bsp_index, total);
 	}
 	sceKernelDcacheWritebackRange(level.materials, (unsigned int)level.material_count * sizeof *level.materials);
 	sceKernelDcacheWritebackRange(&s1readers, sizeof(s1readers)); /* s1-readers (4): set for the ME */
@@ -3265,6 +3274,172 @@ static unsigned int s1readers_home(unsigned int n, int set)
 	if (low <= high)
 		sceKernelDcacheWritebackRange(home + low, (high - low + 1) * sizeof(unsigned int));
 	return changed;
+}
+
+/* s1-readers (6), instrument "s1owners" (round 3, H3; foreman 12-10 08:27):
+ * whose is a stream's unheld vertex. Taken with the home table: per pool
+ * vertex the first chunk naming it, chunks with a list first (s1span_place
+ * homes only those), DRAWBOX_NONE when none does (from the block's indices,
+ * as s1span_number reads them); per chunk its cluster; per cluster the pass
+ * frame + 1 it was last placed (0 never). drawbox_level_unheld_used sorts
+ * each unheld index by its owner (main CPU only; the ME's streams under
+ * gemeon are counted 'me' only): none (no chunk names it), nolist (only
+ * chunks with no list do), never (its cluster never placed), evicted (placed
+ * before, not held now), reading (its read in flight), held (held, yet no
+ * home: a home bug). Counts are of indices, a vertex each time a stream names
+ * it. The first 12 owner clusters a bsp get a line each; the counts' line
+ * goes beside the s1readers line */
+static int s1owners = -1;
+static unsigned int *s1owners_chunk;
+static unsigned short *s1owners_cluster;
+static unsigned long *s1owners_placed;
+static unsigned long s1owners_counts[7]; /* none nolist never evicted reading held me */
+static long s1owners_seen[12];
+static unsigned int s1owners_seen_count;
+
+static int s1owners_on(void)
+{
+	if (s1owners < 0)
+		s1owners = s1readers_on() && psp_keep("s1owners") ? 1 : 0;
+	return s1owners;
+}
+
+static void s1owners_free(void)
+{
+	if (s1owners_chunk) /* the drawbox heap stops on free(NULL) */
+		DRAWBOX_FREE(s1owners_chunk);
+	if (s1owners_cluster)
+		DRAWBOX_FREE(s1owners_cluster);
+	if (s1owners_placed)
+		DRAWBOX_FREE(s1owners_placed);
+	s1owners_chunk = NULL;
+	s1owners_cluster = NULL;
+	s1owners_placed = NULL;
+	memset(s1owners_counts, 0, sizeof s1owners_counts);
+	s1owners_seen_count = 0;
+}
+
+static void s1owners_take(short bsp_index, unsigned int total)
+{
+	unsigned int j, none = 0, nolist = 0;
+	long c, n;
+	int pass;
+
+	s1owners_free();
+	if (!s1owners_on() || !level.homes || !level.block || level.chunk_count <= 0 || level.cluster_count <= 0)
+		return;
+	s1owners_chunk = (unsigned int *)malloc(total * sizeof(unsigned int));
+	s1owners_cluster = (unsigned short *)malloc((unsigned int)level.chunk_count * sizeof(unsigned short));
+	s1owners_placed = (unsigned long *)malloc((unsigned int)level.cluster_count * sizeof(unsigned long));
+	if (!s1owners_chunk || !s1owners_cluster || !s1owners_placed)
+	{
+		platform_log("s1owners: bsp %d: no memory for the owners' tables", (int)bsp_index);
+		s1owners_free();
+		return;
+	}
+	memset(s1owners_chunk, 0xff, total * sizeof(unsigned int));
+	memset(s1owners_cluster, 0xff, (unsigned int)level.chunk_count * sizeof(unsigned short));
+	memset(s1owners_placed, 0, (unsigned int)level.cluster_count * sizeof(unsigned long));
+	for (c = 0; c < level.cluster_count; c++)
+		for (n = (long)level.clusters[c].first_chunk;
+			n < (long)(level.clusters[c].first_chunk + level.clusters[c].chunk_count) && n < level.chunk_count; n++)
+			s1owners_cluster[n] = (unsigned short)c;
+	for (pass = 0; pass < 2; pass++)
+		for (n = 0; n < level.chunk_count; n++)
+		{
+			struct drawbox_chunk const *chunk = &level.chunks[n];
+			struct drawbox_material const *pool = s1span_pool(chunk);
+			unsigned short const *index;
+			int listed = chunk->list_at != DRAWBOX_NONE && chunk->list_words != 0;
+
+			if (!pool || pool->home_at == DRAWBOX_NONE || chunk->index_at == DRAWBOX_NONE || listed != !pass)
+				continue;
+			index = (unsigned short const *)(level.block + chunk->index_at);
+			for (j = 0; j < chunk->index_count; j++)
+				if (index[j] < (unsigned int)pool->count && s1owners_chunk[pool->home_at + index[j]] == DRAWBOX_NONE)
+					s1owners_chunk[pool->home_at + index[j]] = (unsigned int)n;
+		}
+	for (j = 0; j < total; j++)
+	{
+		if (s1owners_chunk[j] == DRAWBOX_NONE)
+			none++;
+		else if (level.chunks[s1owners_chunk[j]].list_at == DRAWBOX_NONE || !level.chunks[s1owners_chunk[j]].list_words)
+			nolist++;
+	}
+	platform_log("s1owners: bsp %d: of %u pool vertices no chunk names %u, only listless chunks %u", (int)bsp_index,
+		total, none, nolist);
+}
+
+/* cluster c placed this frame (s1step_copy, s1form_poll) */
+static void s1owners_placed_at(long c)
+{
+	if (s1owners_placed && c >= 0 && c < level.cluster_count)
+		s1owners_placed[c] = pass_counts.frames + 1;
+}
+
+/* the main CPU's stack is above 16 MB of the address space, the ME's below
+ * (psp_me.h's psp_cpu_is_me, copied: this unit doesn't take psp_me.h) */
+static __inline__ __attribute__((always_inline)) int s1owners_cpu_is_me(void)
+{
+	unsigned int sp;
+
+	__asm__ ("move %0, $sp" : "=r"(sp));
+	return (sp & 0x1FFFFFFFu) < 0x01000000u;
+}
+
+static void s1owners_sort(struct drawbox_material const *material, unsigned int v)
+{
+	static char const *const kinds[] = {"none", "nolist", "never", "evicted", "reading", "held"};
+	struct s1step_cluster const *held = NULL;
+	unsigned int n = DRAWBOX_NONE, k;
+	long c = -1;
+	int kind = 0;
+
+	if (!s1owners_chunk)
+		return;
+	if (s1owners_cpu_is_me())
+	{
+		s1owners_counts[6]++; /* the ME's cache: read as it is, a lead */
+		return;
+	}
+	if (material && material->home_at != DRAWBOX_NONE && v < (unsigned int)material->count)
+		n = s1owners_chunk[material->home_at + v];
+	if (n != DRAWBOX_NONE && s1owners_cluster[n] != 0xffff)
+	{
+		c = s1owners_cluster[n];
+		held = s1step.clusters ? &s1step.clusters[c] : NULL;
+		if (level.chunks[n].list_at == DRAWBOX_NONE || !level.chunks[n].list_words)
+			kind = 1;
+		else if (held && held->held)
+			kind = 5;
+		else if (held && held->reading)
+			kind = 4;
+		else
+			kind = s1owners_placed[c] ? 3 : 2;
+	}
+	s1owners_counts[kind]++;
+	for (k = 0; k < s1owners_seen_count; k++)
+		if (s1owners_seen[k] == c)
+			return;
+	if (s1owners_seen_count >= sizeof s1owners_seen / sizeof s1owners_seen[0])
+		return;
+	s1owners_seen[s1owners_seen_count++] = c;
+	platform_log("s1owners: bsp %d frame %lu camera %ld mat %d v %u chunk %d list %u cluster %ld %s held %d want %d "
+		"reading %d no_room %d has_span %d placed %ld", (int)level.bsp_index, pass_counts.frames, s1step.camera,
+		material ? (int)(material - level.materials) : -1, v, n == DRAWBOX_NONE ? -1 : (int)n,
+		n == DRAWBOX_NONE ? 0u : (unsigned int)level.chunks[n].list_words, c, kinds[kind], held ? held->held : -1,
+		held ? held->want : -1, held ? held->reading : -1, held ? held->no_room : -1,
+		c >= 0 && s1step.clusters ? s1step_has_span(c) : -1, c >= 0 ? (long)s1owners_placed[c] - 1 : -1);
+}
+
+/* the counts' line, before the bsp's frees (s1draw_free) */
+static void s1owners_line(void)
+{
+	if (s1owners_chunk)
+		platform_log("s1owners: bsp %d unheld by owner none %lu nolist %lu never %lu evicted %lu reading %lu held %lu "
+			"me %lu", (int)level.bsp_index, s1owners_counts[0], s1owners_counts[1], s1owners_counts[2],
+			s1owners_counts[3], s1owners_counts[4], s1owners_counts[5], s1owners_counts[6]);
+	s1owners_free();
 }
 
 static void s1block_parts_take(short bsp_index)
@@ -3807,6 +3982,7 @@ static int s1step_copy(long c)
 	}
 	memcpy(to, span, header.bytes);
 	s1span_place(to, (unsigned int)to, level.span_list + level.clusters[c].first_chunk);
+	s1owners_placed_at(c); /* s1-readers (6) */
 	if (header.chunk_count)
 		sceKernelDcacheWritebackRange(level.span_list + level.clusters[c].first_chunk,
 			header.chunk_count * sizeof(unsigned int));
@@ -3857,6 +4033,7 @@ static void s1form_poll(void)
 			continue;
 		}
 		s1span_place(to, (unsigned int)to, level.span_list + level.clusters[b].first_chunk);
+		s1owners_placed_at(b); /* s1-readers (6) */
 		if (header.chunk_count)
 			sceKernelDcacheWritebackRange(level.span_list + level.clusters[b].first_chunk,
 				header.chunk_count * sizeof(unsigned int));
@@ -6070,7 +6247,10 @@ int drawbox_level_unheld_used(struct drawbox_material const *material, const uns
 
 	for (i = 0; i < index_count; i++)
 		if (!material || !s1readers_home_vertex(material, indices[i]))
+		{
 			unheld++;
+			s1owners_sort(material, indices[i]); /* s1-readers (6) */
+		}
 	return unheld;
 }
 
