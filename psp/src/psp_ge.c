@@ -13248,10 +13248,13 @@ each pool, *corner_count each: positions and coordinates q / 32768, as the GE
 reads the 16-bit ones, so drawn through the material's own matrix and texture
 scales a corner the cut keeps lands on its kept neighbours' very point.
 Returns 0 when the list has no room (the caller CALLs the baked list whole) */
-int psp_ge_level_chunk_cut(const unsigned short *indices, unsigned int index_count, const void *base_pool,
+int psp_ge_level_chunk_cut(const void *indices, unsigned int index_count, const void *base_pool,
 	const void *lightmap_pool, const float compact_origin[3], float step, unsigned short **kept_out, unsigned int *kept_count,
-	void *corners_out[2], unsigned int *corner_count)
+	void *corners_out[2], unsigned int *corner_count, int narrow)
 {
+	/* s1-block: a span's indices are bytes */
+	const unsigned char *bytes = narrow ? (const unsigned char *)indices : NULL;
+	const unsigned short *shorts = (const unsigned short *)indices;
 	const struct compact_vertex *base = (const struct compact_vertex *)base_pool;
 	const struct compact_vertex *lightmap = (const struct compact_vertex *)lightmap_pool;
 	const float q = 1.0f / 32768.0f;
@@ -13273,10 +13276,12 @@ int psp_ge_level_chunk_cut(const unsigned short *indices, unsigned int index_cou
 	cut_store_begin(&pieces_store, cut_corners, MAXIMUM_CUT_CORNERS, CUT_LEVEL);
 	for (index = 0; index + 2 < index_count; index += 3)
 	{
-		const unsigned short *triangle = indices + index;
+		unsigned short triangle[3];
 		float corners[3][CORNER_FLOATS] = { { 0.0f } };
 		int bits[3], corner, planes, split;
 
+		for (corner = 0; corner < 3; corner++)
+			triangle[corner] = bytes ? bytes[index + corner] : shorts[index + corner];
 		for (corner = 0; corner < 3; corner++)
 		{
 			const struct compact_vertex *v = &base[triangle[corner]];
@@ -13381,10 +13386,12 @@ the base slope). Leaves blend and texture off, scale 1, offset 0, depth
 GEQUAL and unmasked, the frame's fog, colour white */
 void psp_tex_memo_forget(void);
 void psp_ge_level_chunk_glow(const void *shader, const unsigned int colors[2], const float uv_scale[2],
-	const float uv_offset[2], const void *base_pool, const unsigned short *indices, unsigned int index_count, const unsigned short *kept,
-	unsigned int kept_count, const void *corners, unsigned int corner_count)
+	const float uv_offset[2], const void *base_pool, const void *indices, unsigned int index_count, const unsigned short *kept,
+	unsigned int kept_count, const void *corners, unsigned int corner_count, int narrow)
 {
-	const unsigned short *draw = kept ? kept : indices;
+	/* s1-block: a span's indices are bytes (the cut's kept ones never) */
+	const unsigned char *bytes = !kept && narrow ? (const unsigned char *)indices : NULL;
+	const unsigned short *draw = kept ? kept : (const unsigned short *)indices;
 	unsigned int count = kept ? kept_count : index_count, at;
 	int which, begun = 0, layer = -1;
 
@@ -13422,8 +13429,9 @@ void psp_ge_level_chunk_glow(const void *shader, const unsigned int colors[2], c
 		}
 		sceGuColor(0xFF000000 | colors[which]);
 		for (at = 0; at < count; at += 65535u)
-			sceGuDrawArray(GU_TRIANGLES, GU_TEXTURE_16BIT | GU_VERTEX_16BIT | GU_INDEX_16BIT | GU_TRANSFORM_3D,
-				(int)(count - at > 65535u ? 65535u : count - at), draw + at, base_pool);
+			sceGuDrawArray(GU_TRIANGLES, GU_TEXTURE_16BIT | GU_VERTEX_16BIT | (bytes ? GU_INDEX_8BIT : GU_INDEX_16BIT) |
+				GU_TRANSFORM_3D, (int)(count - at > 65535u ? 65535u : count - at),
+				bytes ? (const void *)(bytes + at) : (const void *)(draw + at), base_pool);
 		if (corner_count)
 			sceGuDrawArray(GU_TRIANGLES, GU_TEXTURE_32BITF | GU_VERTEX_32BITF | GU_TRANSFORM_3D, (int)corner_count, NULL,
 				corners);
@@ -13451,16 +13459,18 @@ material's matrix: the same triangles (kept and the cut's pieces for a crossing
 chunk, kept NULL: the whole run), the planar colour with the density at each
 vertex for alpha, depth equal. low, high: the chunk's box (world), NULL: not
 tested. Leaves blend off, depth GEQUAL and unmasked, texture off */
-void psp_ge_level_chunk_submerged(const unsigned short *indices, unsigned int index_count, const void *base_pool,
+void psp_ge_level_chunk_submerged(const void *indices, unsigned int index_count, const void *base_pool,
 	const float compact_origin[3], float step, const float *low, const float *high, const unsigned short *kept,
-	unsigned int kept_count, const void *corners, unsigned int corner_count, int dither_off)
+	unsigned int kept_count, const void *corners, unsigned int corner_count, int dither_off, int narrow)
 {
+	/* s1-block: a span's indices are bytes (the cut's kept ones never) */
+	const unsigned char *bytes = !kept && narrow ? (const unsigned char *)indices : NULL;
 	const struct compact_vertex *base = (const struct compact_vertex *)base_pool;
 	const struct ge_vertex *pieces_in = (const struct ge_vertex *)corners;
 	const float *n = submerged_plane;
 	struct submerged_short { unsigned int color; short x, y, z, pad; } *shorts = NULL;
 	struct submerged_float { unsigned int color; float x, y, z; } *pieces = NULL;
-	const unsigned short *draw = kept ? kept : indices;
+	const unsigned short *draw = kept ? kept : (const unsigned short *)indices;
 	unsigned int count = kept ? kept_count : index_count, lowest = 0xffffu, highest = 0, vertices = 0, i, start, at;
 	float eye_height;
 	int axis;
@@ -13488,10 +13498,12 @@ void psp_ge_level_chunk_submerged(const unsigned short *indices, unsigned int in
 	start = ge_clock();
 	for (i = 0; i < count; i++)
 	{
-		if (draw[i] < lowest)
-			lowest = draw[i];
-		if (draw[i] > highest)
-			highest = draw[i];
+		unsigned int v = bytes ? bytes[i] : draw[i];
+
+		if (v < lowest)
+			lowest = v;
+		if (v > highest)
+			highest = v;
 	}
 	if (count)
 		vertices = highest - lowest + 1;
@@ -13579,8 +13591,9 @@ void psp_ge_level_chunk_submerged(const unsigned short *indices, unsigned int in
 	if (dither_off) /* d1-wide round 11 (H5): as the old submerged pass's ge_blend(1) */
 		sceGuSendCommandi(0x20 /* dither */, 0);
 	for (at = 0; at < count; at += 65535u)
-		sceGuDrawArray(GU_TRIANGLES, GU_COLOR_8888 | GU_VERTEX_16BIT | GU_INDEX_16BIT | GU_TRANSFORM_3D,
-			(int)(count - at > 65535u ? 65535u : count - at), draw + at, shorts - lowest);
+		sceGuDrawArray(GU_TRIANGLES, GU_COLOR_8888 | GU_VERTEX_16BIT | (bytes ? GU_INDEX_8BIT : GU_INDEX_16BIT) |
+			GU_TRANSFORM_3D, (int)(count - at > 65535u ? 65535u : count - at),
+			bytes ? (const void *)(bytes + at) : (const void *)(draw + at), shorts - lowest);
 	if (corner_count)
 	{
 		sceGuDrawArray(GU_TRIANGLES, GU_COLOR_8888 | GU_VERTEX_32BITF | GU_TRANSFORM_3D, (int)corner_count, NULL, pieces);

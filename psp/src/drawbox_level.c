@@ -265,11 +265,11 @@ void psp_ge_layer_count(int what, unsigned long n);
 #define LTC_DETAIL 1
 #define LTC_DETAIL_CHUNKS 2
 void psp_ge_level_chunk_glow(void const *shader, unsigned int const colors[2], float const uv_scale[2],
-	float const uv_offset[2], void const *base_pool, unsigned short const *indices, unsigned int index_count, unsigned short const *kept,
-	unsigned int kept_count, void const *corners, unsigned int corner_count);
-void psp_ge_level_chunk_submerged(unsigned short const *indices, unsigned int index_count, void const *base_pool,
+	float const uv_offset[2], void const *base_pool, void const *indices, unsigned int index_count, unsigned short const *kept,
+	unsigned int kept_count, void const *corners, unsigned int corner_count, int narrow);
+void psp_ge_level_chunk_submerged(void const *indices, unsigned int index_count, void const *base_pool,
 	float const compact_origin[3], float step, float const *low, float const *high, unsigned short const *kept,
-	unsigned int kept_count, void const *corners, unsigned int corner_count, int dither_off);
+	unsigned int kept_count, void const *corners, unsigned int corner_count, int dither_off, int narrow);
 int psp_ge_layer_dither_off(void);
 int psp_tex_size(unsigned int key, int *width, int *height);
 /* d1-detail: psp_ge.c's (psp_ge_detail_frame) */
@@ -421,6 +421,7 @@ struct drawbox_run
 #define GE_ADD 0
 /* GU_TEXTURE_16BIT | GU_VERTEX_16BIT | GU_INDEX_16BIT | GU_TRANSFORM_3D, psp_ge.c's draw_pass */
 #define GE_COMPACT_VTYPE ((2u << 0) | (2u << 7) | (2u << 11))
+#define GE_NARROW_VTYPE ((GE_COMPACT_VTYPE & ~(3u << 11)) | (1u << 11)) /* s1-draw: 8-bit indices */
 
 /* a texture bind slot: one a distinct key a BSP (its base maps' and its
  * lightmap pages'), CALLed by every chunk list drawing with it (spec section
@@ -542,8 +543,15 @@ static struct
 	 * chunk; 0 for none: the block's list is drawn) */
 	char **spans;
 	unsigned int *span_list;
+	/* s1-block (1): under "s1block", beside span_list, two words a chunk: its
+	 * span's vertex part and indices (absolute addresses; 0 for none) */
+	unsigned int *span_parts;
 } level ={NULL, NULL, 0, NULL, 0, -1, NULL, 0, NULL, 0, NULL, 0, NULL, {0.0f, 0.0f, 0.0f},
 	NULL, NULL, 0, 0, NULL, NULL, 0, 0, NULL, 0, 0, NULL, NULL, 0};
+/* s1-draw: level.span_list's low bit says the list's indices are 8-bit (its
+ * address is on a 16-byte step: S1DRAW_ADDRESS takes it off) */
+#define S1DRAW_NARROW 1u
+#define S1DRAW_ADDRESS(word) ((word) & ~15u)
 #define DRAWBOX_BOX_SHORTS 6
 #define DRAWBOX_COMPACT_STEP (1.0f / 256.0f) /* psp_ge.c's COMPACT_STEP */
 
@@ -742,14 +750,59 @@ static int pass_dither_det, pass_dither_sub;
  * offset as 0, as before */
 static int bake_nouvoff;
 
+/* s1-block (2): where a chunk's vertices and indices are read from. Under
+ * "s1block" a chunk with a list in a held span reads that span's own parts
+ * (level.span_parts: the vertex part, then the indices, 8-bit when
+ * S1DRAW_NARROW; a lit chunk's vertex part is two equal halves, base then
+ * lightmap); any other chunk reads the block's pools, 16-bit */
+struct chunk_source
+{
+	char const *base, *lightmap; /* lightmap NULL: none */
+	void const *indices;
+	int narrow, from_span;
+};
+
+static struct chunk_source chunk_source(struct drawbox_chunk const *chunk, struct drawbox_material const *material)
+{
+	struct chunk_source from;
+	long n = chunk - level.chunks;
+	unsigned int span = level.span_parts ? level.span_list[n] : 0;
+	int lit = material->lightmap_at != DRAWBOX_NONE;
+
+	if (span && level.span_parts[2 * n + 1])
+	{
+		unsigned int vertices = level.span_parts[2 * n], indices = level.span_parts[2 * n + 1];
+
+		from.base = (char const *)vertices;
+		from.lightmap = lit ? (char const *)(vertices + (indices - vertices) / 2) : NULL;
+		from.indices = (void const *)indices;
+		from.narrow = (span & S1DRAW_NARROW) != 0;
+		from.from_span = 1;
+	}
+	else
+	{
+		from.base = level.block + material->base_at;
+		from.lightmap = lit ? level.block + material->lightmap_at : NULL;
+		from.indices = level.block + chunk->index_at;
+		from.narrow = 0;
+		from.from_span = 0;
+	}
+	return from;
+}
+
+static unsigned int source_index(struct chunk_source const *from, unsigned int i)
+{
+	return from->narrow ? ((unsigned char const *)from->indices)[i] : ((unsigned short const *)from->indices)[i];
+}
+
 /* the base pass's texture offset for a chunk: the whole number of repeats that
  * brings the middle of its uvs near 0, as the old draw's uv_shift does by the
  * vertex nearest the eye (the GE loses precision on large coordinates; a whole
  * repeat changes nothing under REPEAT). From the pool as the GE reads it */
 static void chunk_uv_offset(struct drawbox_chunk const *chunk, struct drawbox_material const *material, float offset[2])
 {
-	short const *pool = (short const *)(level.block + material->base_at);
-	unsigned short const *index = (unsigned short const *)(level.block + chunk->index_at);
+	struct chunk_source from = chunk_source(chunk, material);
+	short const *pool = (short const *)from.base;
 	int low[2] = {32767, 32767}, high[2] = {-32768, -32768}, axis;
 	unsigned int i;
 
@@ -759,7 +812,7 @@ static void chunk_uv_offset(struct drawbox_chunk const *chunk, struct drawbox_ma
 	for (i = 0; i < chunk->index_count; i++)
 		for (axis = 0; axis < 2; axis++)
 		{
-			int q = pool[5 * index[i] + axis];
+			int q = pool[5 * source_index(&from, i) + axis];
 
 			if (q < low[axis]) low[axis] = q;
 			if (q > high[axis]) high[axis] = q;
@@ -775,8 +828,8 @@ static void chunk_uv_offset(struct drawbox_chunk const *chunk, struct drawbox_ma
  * under d1nouvoff, as the base's */
 static void glow_uv_offset(struct drawbox_chunk const *chunk, struct drawbox_material const *material, float offset[2])
 {
-	short const *pool = (short const *)(level.block + material->base_at);
-	unsigned short const *index = (unsigned short const *)(level.block + chunk->index_at);
+	struct chunk_source from = chunk_source(chunk, material);
+	short const *pool = (short const *)from.base;
 	int low[2] = {32767, 32767}, high[2] = {-32768, -32768}, axis;
 	unsigned int i, step = chunk->index_count / 8 + 1;
 
@@ -786,7 +839,7 @@ static void glow_uv_offset(struct drawbox_chunk const *chunk, struct drawbox_mat
 	for (i = 0; i < chunk->index_count; i += step)
 		for (axis = 0; axis < 2; axis++)
 		{
-			int q = pool[5 * index[i] + axis];
+			int q = pool[5 * source_index(&from, i) + axis];
 
 			if (q < low[axis]) low[axis] = q;
 			if (q > high[axis]) high[axis] = q;
@@ -1048,6 +1101,9 @@ static void s1draw_free(void)
 		DRAWBOX_FREE(level.spans);
 	}
 	DRAWBOX_FREE(level.span_list);
+	if (level.span_parts) /* the drawbox heap stops on free(NULL) */
+		DRAWBOX_FREE(level.span_parts);
+	level.span_parts = NULL;
 }
 static void groundcount_end(void); /* d1-groundcount, below */
 
@@ -1177,12 +1233,10 @@ static struct { unsigned long clusters, kb; } heldset_most;
  * last change, and the frame it changed */
 static unsigned int heldset_f2[DRAWBOX_HELDSET_CLUSTERS];
 static unsigned int heldset_records[DRAWBOX_HELDSET_CLUSTERS];
-/* s1-draw: level.span_list's low bit says the list's indices are 8-bit (its
- * address is on a 16-byte step: S1DRAW_ADDRESS takes it off). The chunk counts
- * are since the map began; kept and no_memory are the last bake's */
-#define S1DRAW_NARROW 1u
-#define S1DRAW_ADDRESS(word) ((word) & ~15u)
-static struct { unsigned long chunks, spans, narrow, lit, cut; unsigned int kept, no_memory; } s1draw_counts;
+/* s1-draw: the chunk counts are since the map began; kept and no_memory are the
+ * last bake's. s1-block: block_reads, the chunks drawn off a span whose cut,
+ * detail, glow and submerged would still read the block (bar 0) */
+static struct { unsigned long chunks, spans, narrow, lit, cut, block_reads; unsigned int kept, no_memory; } s1draw_counts;
 static long stepunion_camera;
 static unsigned long stepunion_since;
 extern long psp_stepunion_cluster(void); /* render.c: render.cluster_index */
@@ -1815,7 +1869,11 @@ static struct { unsigned short *kept; unsigned int kept_count, corner_count; voi
 
 static unsigned int scratch_list(struct drawbox_chunk const *chunk, struct drawbox_material const *material)
 {
-	unsigned int baked = (unsigned int)(level.block + chunk->list_at);
+	/* s1-block (2): off a span, its list, vertices and indices; the kept
+	 * indices are 16-bit, so the copy's 8-bit VTYPE word goes back */
+	struct chunk_source from = chunk_source(chunk, material);
+	unsigned int baked = from.from_span ? S1DRAW_ADDRESS(level.span_list[chunk - level.chunks]) :
+		(unsigned int)(level.block + chunk->list_at);
 	unsigned int const *src = (unsigned int const *)(baked | 0x40000000u);
 	unsigned short *kept;
 	unsigned int kept_count, corner_count, i, pass = 0, room;
@@ -1823,9 +1881,8 @@ static unsigned int scratch_list(struct drawbox_chunk const *chunk, struct drawb
 	unsigned int *list, *w;
 
 	scratch_cut.kept = NULL;
-	if (!psp_ge_level_chunk_cut((unsigned short const *)(level.block + chunk->index_at), chunk->index_count,
-			level.block + material->base_at, material->lightmap_at != DRAWBOX_NONE ? level.block + material->lightmap_at : NULL,
-			material->compact_origin, material->step, &kept, &kept_count, corners, &corner_count))
+	if (!psp_ge_level_chunk_cut(from.indices, chunk->index_count, from.base, from.lightmap,
+			material->compact_origin, material->step, &kept, &kept_count, corners, &corner_count, from.narrow))
 		return baked;
 	/* each pass: BASE and IADDR, PRIMs no more than the baked ones (kept is a
 	 * subset), and the pieces' VTYPE, BASE and VADDR, PRIMs, VTYPE */
@@ -1864,7 +1921,7 @@ static unsigned int scratch_list(struct drawbox_chunk const *chunk, struct drawb
 			pass++;
 			continue;
 		}
-		*w++ = word;
+		*w++ = from.narrow && word == GE_CMD(GE_VTYPE, GE_NARROW_VTYPE) ? GE_CMD(GE_VTYPE, GE_COMPACT_VTYPE) : word;
 	}
 	return (unsigned int)list;
 }
@@ -1989,6 +2046,8 @@ void drawbox_level_pass_prepare(short const *clusters, long cluster_count)
 					s1step.late += s1step.on;
 					continue;
 				}
+				if (level.span_parts && !chunk_source(chunk, material).from_span)
+					s1draw_counts.block_reads++;
 				if (!pass_nocut && level.boxes && chunk_crosses(chunk, material))
 					s1draw_counts.cut++;
 				else
@@ -2008,6 +2067,9 @@ void drawbox_level_pass_prepare(short const *clusters, long cluster_count)
 			"spans kept KB %u B %u, no memory %u", pass_counts.frames, s1draw_counts.spans, s1draw_counts.chunks,
 			s1draw_counts.narrow, s1draw_counts.lit, s1draw_counts.cut, s1draw_counts.kept / 1024, s1draw_counts.kept,
 			s1draw_counts.no_memory);
+	if (level.span_parts && pass_counts.frames % 300 == 0)
+		platform_log("s1block: frames %lu chunks off a span read on the block %lu", pass_counts.frames,
+			s1draw_counts.block_reads);
 	if (s1step.on && pass_counts.frames % 300 == 0)
 		s1step_line();
 	if (heldset_on)
@@ -2140,7 +2202,7 @@ static int detail_chunk(struct drawbox_chunk const *chunk, struct drawbox_materi
 		if (scratch_cut.kept)
 		{
 			send_address(GE_IADDR, scratch_cut.kept);
-			send_address(GE_VADDR, level.block + material->base_at);
+			send_address(GE_VADDR, chunk_source(chunk, material).base);
 			send_prims(scratch_cut.kept_count);
 			if (scratch_cut.corner_count > 0 && scratch_cut.corners[0])
 			{
@@ -2152,9 +2214,16 @@ static int detail_chunk(struct drawbox_chunk const *chunk, struct drawbox_materi
 		}
 		else
 		{
-			send_address(GE_IADDR, level.block + chunk->index_at);
-			send_address(GE_VADDR, level.block + material->base_at);
+			struct chunk_source from = chunk_source(chunk, material);
+
+			/* s1-block (2): a span's 8-bit indices, the VTYPE compact again after */
+			if (from.narrow)
+				sceGuSendCommandi(GE_VTYPE, (int)GE_NARROW_VTYPE);
+			send_address(GE_IADDR, from.indices);
+			send_address(GE_VADDR, from.base);
 			send_prims(chunk->index_count);
+			if (from.narrow)
+				sceGuSendCommandi(GE_VTYPE, (int)GE_COMPACT_VTYPE);
 		}
 		drawn++;
 	}
@@ -2199,10 +2268,13 @@ static void submerged_chunk(struct drawbox_chunk const *chunk, struct drawbox_ma
 			high[axis] = material->compact_origin[axis] + (float)box[3 + axis] * material->step;
 		}
 	}
-	psp_ge_level_chunk_submerged((unsigned short const *)(level.block + chunk->index_at), chunk->index_count,
-		level.block + material->base_at, material->compact_origin, material->step, level.boxes ? low : NULL,
+	struct chunk_source from = chunk_source(chunk, material);
+
+	psp_ge_level_chunk_submerged(from.indices, chunk->index_count,
+		from.base, material->compact_origin, material->step, level.boxes ? low : NULL,
 		level.boxes ? high : NULL, scratch_cut.kept, scratch_cut.kept ? scratch_cut.kept_count : 0,
-		scratch_cut.kept ? scratch_cut.corners[0] : NULL, scratch_cut.kept ? scratch_cut.corner_count : 0, dither_off);
+		scratch_cut.kept ? scratch_cut.corners[0] : NULL, scratch_cut.kept ? scratch_cut.corner_count : 0, dither_off,
+		from.narrow);
 }
 
 void drawbox_level_pass(short const *clusters, long cluster_count)
@@ -2257,12 +2329,17 @@ void drawbox_level_pass(short const *clusters, long cluster_count)
 			scratch_cut.kept = NULL;
 			narrow = 0;
 			if (!pass_nocut && level.boxes && chunk_crosses(chunk, material))
+			{
 				at = scratch_list(chunk, material);
+				/* no room for the cut: the whole list, 8-bit if off a span */
+				if (!scratch_cut.kept)
+					narrow = chunk_source(chunk, material).narrow;
+			}
 			else if (level.span_list && level.span_list[chunk - level.chunks])
 			{
 				/* s1-draw (3): an uncut chunk draws its list in its cluster's
 				 * span (its own vertices and indices); a cut one, and detail,
-				 * glow and submerged, stay on the block */
+				 * glow and submerged, read the block unless "s1block" */
 				at = S1DRAW_ADDRESS(level.span_list[chunk - level.chunks]);
 				narrow = level.span_list[chunk - level.chunks] & S1DRAW_NARROW;
 			}
@@ -2280,8 +2357,8 @@ void drawbox_level_pass(short const *clusters, long cluster_count)
 			sceGuSendCommandi(GE_CALL, (int)(at & 0xffffffu));
 			calls++;
 			/* s1-draw (3): an 8-bit list leaves VTYPE at 8-bit indices; detail,
-			 * glow and submerged read the block's 16-bit ones and take the list
-			 * to have left it compact (detail_chunk's note) */
+			 * glow and submerged take the list to have left it compact
+			 * (detail_chunk's note; off a span it sets 8-bit itself) */
 			if (narrow)
 				sceGuSendCommandi(GE_VTYPE, (int)GE_COMPACT_VTYPE);
 			/* d1-detail (b): the detail passes, for a chunk with a bound map and a
@@ -2314,6 +2391,7 @@ void drawbox_level_pass(short const *clusters, long cluster_count)
 					 * d1nouvoff) and its level of detail (the base slope);
 					 * detail left the frame's mode */
 					float uv_offset[2];
+					struct chunk_source from = chunk_source(chunk, material);
 
 					glow_uv_offset(chunk, material, uv_offset);
 					if (slope > 0.0f)
@@ -2322,9 +2400,10 @@ void drawbox_level_pass(short const *clusters, long cluster_count)
 						sceGuSendCommandi(GE_TEX_LEVEL, (int)(level_mode_word(GE_LEVEL_SLOPE, base->bias) & 0xffffffu));
 					}
 					psp_ge_level_chunk_glow(material->glow_shader, colors, material->uv_scale, uv_offset,
-						level.block + material->base_at, (unsigned short const *)(level.block + chunk->index_at),
+						from.base, from.indices,
 						chunk->index_count, scratch_cut.kept, scratch_cut.kept ? scratch_cut.kept_count : 0,
-						scratch_cut.kept ? scratch_cut.corners[0] : NULL, scratch_cut.kept ? scratch_cut.corner_count : 0);
+						scratch_cut.kept ? scratch_cut.corners[0] : NULL, scratch_cut.kept ? scratch_cut.corner_count : 0,
+						from.narrow);
 					if (slope > 0.0f)
 						sceGuSendCommandi(GE_TEX_LEVEL, (int)(level_mode_word(base->mode, base->bias) & 0xffffffu));
 				}
@@ -2951,12 +3030,13 @@ static unsigned int s1span_place(char *span, unsigned int base, unsigned int *sp
 	for (n = 0; n < header.chunk_count && at < header.bytes; n++)
 	{
 		struct drawbox_chunk record;
-		unsigned int next, narrow = 0;
+		unsigned int next, narrow = 0, vertex_at;
 
 		memcpy(&record, span + at, sizeof record);
 		next = at + DRAWBOX_ALIGN(sizeof record);
 		if (record.list_at != DRAWBOX_NONE)
 			next += DRAWBOX_ALIGN(record.list_words * 4);
+		vertex_at = next; /* the vertex part, up to the indices */
 		if (record.index_at != DRAWBOX_NONE)
 		{
 			int lit = record.material < level.material_count &&
@@ -2975,7 +3055,7 @@ static unsigned int s1span_place(char *span, unsigned int base, unsigned int *sp
 				unsigned int op;
 
 				if (narrow && words[i] == GE_CMD(GE_VTYPE, GE_COMPACT_VTYPE))
-					words[i] = GE_CMD(GE_VTYPE, (GE_COMPACT_VTYPE & ~(3u << 11)) | (1u << 11));
+					words[i] = GE_CMD(GE_VTYPE, GE_NARROW_VTYPE);
 				if ((words[i] >> 24) != GE_BASE)
 					continue;
 				op = words[i + 1] >> 24;
@@ -2992,12 +3072,43 @@ static unsigned int s1span_place(char *span, unsigned int base, unsigned int *sp
 				}
 			}
 			if (span_list && record.list_words != 0)
+			{
 				span_list[n] = (base + record.list_at) | (narrow ? S1DRAW_NARROW : 0);
+				if (level.span_parts)
+				{
+					unsigned int *parts = level.span_parts + 2 * (span_list - level.span_list + n);
+
+					parts[0] = base + vertex_at;
+					parts[1] = record.index_at != DRAWBOX_NONE ? base + record.index_at : 0;
+					sceKernelDcacheWritebackRange(parts, 2 * sizeof(unsigned int));
+				}
+			}
 		}
 		at = next;
 	}
 	sceKernelDcacheWritebackRange(span, header.bytes);
 	return n;
+}
+
+/* s1-block (1): the parts table beside a new span_list, under "s1block",
+ * empty (s1span_place fills it; malloc, never calloc: lesson bake-no-calloc) */
+static void s1block_parts_take(short bsp_index)
+{
+	unsigned int bytes = (unsigned int)level.chunk_count * 2 * sizeof(unsigned int);
+
+	if (!psp_keep("s1block"))
+		return;
+	level.span_parts = (unsigned int *)malloc(bytes);
+	if (!level.span_parts)
+	{
+		platform_log("s1block: bsp %d: no memory for %ld chunks' parts, read from the block", (int)bsp_index,
+			level.chunk_count);
+		return;
+	}
+	memset(level.span_parts, 0, bytes);
+	sceKernelDcacheWritebackRange(level.span_parts, bytes);
+	s1draw_counts.kept += bytes;
+	platform_log("s1block: bsp %d: parts table %u B for %ld chunks", (int)bsp_index, bytes, level.chunk_count);
 }
 
 static void s1span_print(short bsp_index)
@@ -3036,6 +3147,7 @@ static void s1span_print(short bsp_index)
 			memset(level.span_list, 0, (unsigned int)level.chunk_count * sizeof(unsigned int));
 			s1draw_counts.kept = (unsigned int)level.cluster_count * sizeof(char *) +
 				(unsigned int)level.chunk_count * sizeof(unsigned int);
+			s1block_parts_take(bsp_index);
 		}
 	}
 	for (k = 0; k < level.material_count; k++)
@@ -3365,6 +3477,12 @@ static void s1step_evict(long c)
 	if (end > cluster->first_chunk)
 		sceKernelDcacheWritebackRange(level.span_list + cluster->first_chunk,
 			(end - cluster->first_chunk) * sizeof(unsigned int));
+	if (level.span_parts && end > cluster->first_chunk)
+	{
+		memset(level.span_parts + 2 * cluster->first_chunk, 0, (end - cluster->first_chunk) * 2 * sizeof(unsigned int));
+		sceKernelDcacheWritebackRange(level.span_parts + 2 * cluster->first_chunk,
+			(end - cluster->first_chunk) * 2 * sizeof(unsigned int));
+	}
 	memset(s1step.owner + held->first, 2, held->pages);
 	s1step.used -= held->pages;
 	held->held = 0;
@@ -3901,7 +4019,9 @@ static int s1form_bake(short bsp_index, unsigned int bake_start)
 		memset(level.span_list, 0, (unsigned int)level.chunk_count * sizeof(unsigned int));
 		s1draw_counts.kept = count * sizeof(char *) + (unsigned int)level.chunk_count * sizeof(unsigned int);
 		s1draw_counts.no_memory = 0;
+		s1block_parts_take(bsp_index);
 		sceKernelDcacheWritebackRange(level.span_list, (unsigned int)level.chunk_count * sizeof(unsigned int));
+		sceKernelDcacheWritebackRange(&level, sizeof(level));
 	}
 	else
 	{

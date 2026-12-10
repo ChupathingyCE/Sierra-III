@@ -50,10 +50,11 @@ int psp_ge_box_crosses(const float low[3], const float high[3]);
 /* psp_ge.c: a crossing chunk cut as the level draw cuts (d1-pass round 3
  * (2b)), where the pass runs, into the frame's list memory: the kept indices
  * and the pieces' float vertices (u, v, x, y, z) for the base pool and the
- * lightmap pool (NULL: none); 0 when the list has no room */
-int psp_ge_level_chunk_cut(const unsigned short *indices, unsigned int index_count, const void *base_pool,
+ * lightmap pool (NULL: none); 0 when the list has no room. narrow: indices
+ * are bytes (a span's), else 16-bit; the kept ones are always 16-bit */
+int psp_ge_level_chunk_cut(const void *indices, unsigned int index_count, const void *base_pool,
 	const void *lightmap_pool, const float compact_origin[3], float step, unsigned short **kept_out, unsigned int *kept_count,
-	void *corners_out[2], unsigned int *corner_count);
+	void *corners_out[2], unsigned int *corner_count, int narrow);
 /* psp_ge.c: display list memory for the frame (list_take), NULL when full */
 void *psp_ge_list_take(int bytes);
 /* 1 when the level pass draws the material whose vertex buffer this is (the
