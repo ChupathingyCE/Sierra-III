@@ -33,6 +33,11 @@
 #include "drawbox_ground.h"
 
 void platform_log(char const *format, ...);
+/* psp_memory.c: user RAM outside the heap when there's room (logs 'heap:
+ * contiguous N KB outside the heap instead'), else the heap; zeroed */
+void *platform_contiguous_alloc(unsigned long size, unsigned long alignment, unsigned long physical_address,
+	unsigned long protect);
+void platform_contiguous_free(void *address);
 
 #define GROUND_LEAF_MOST 8
 #define GROUND_DEPTH_MOST 16
@@ -41,7 +46,10 @@ void platform_log(char const *format, ...);
 #define GROUND_UP_NZ 0.7f
 #define GROUND_CLASS_NZ (-0.3f)
 #define GROUND_INDEX_BYTES 5
-#define GROUND_FREE(p) do { if (p) free(p); } while (0)
+/* a block ground_take took outside the heap goes back there; the rest to
+ * free() (psp_memory.c's platform_contiguous_free does both) */
+#define GROUND_FREE(p) do { if (p) platform_contiguous_free(p); } while (0)
+#define GROUND_OUTSIDE_LEAST (16 * 1024)
 #define GROUND_CALLERS 8
 
 /* the bake's adds, in chunks of 2048 records a kind (no doubling block): class
@@ -164,6 +172,13 @@ static void *ground_take(unsigned int bytes)
 
 	if (p)
 		memset(p, 0, bytes ? bytes : 4);
+	else if (bytes >= GROUND_OUTSIDE_LEAST)
+	{
+		/* s1fcells-emu3: the drawbox heap (8576 KB at 64 MB) had 1125 KB free
+		 * at c20 bsp 2's end step, 14 MB of user RAM free outside it */
+		p = platform_contiguous_alloc(bytes, 64, 0, 0);
+		platform_log("s1ground: bsp %d: %u bytes outside the heap %s", ground.bsp, bytes, p ? "taken" : "refused");
+	}
 	return p;
 }
 
