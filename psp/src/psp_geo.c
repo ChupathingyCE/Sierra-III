@@ -1437,6 +1437,12 @@ static int s1probe_slot[1 + S1PROBE_GROUND], s1probe_slots = 0;
 static unsigned int s1probe_ground_k, s1probe_unequal;
 /* "s1pack" on at this map's open: its probe (below) takes the place of this one */
 static int s1pack_probe_on = 0;
+/* round 4 (s1pack-emu4: the log's batch open failed MFILE, pack and reader each
+held a handle all map): under s1pack the reader reads through the pack's own
+handle (s1pack_fd) and never closes it. The pack's main-thread file calls
+(s1pack_span's table read, a write) run only while the reader is idle: the
+probe asks one span at a time */
+static int s1reader_shared = 0;
 
 /* where piece k of a request starts in the pack */
 static unsigned int s1reader_piece_at(const struct s1reader_request *request, unsigned int k)
@@ -1622,9 +1628,12 @@ static __attribute__((noinline)) void s1reader_close(void)
 	}
 	if (s1reader_file >= 0)
 	{
-		sceIoClose(s1reader_file);
+		/* (a shared handle is s1pack_close's) */
+		if (!s1reader_shared)
+			sceIoClose(s1reader_file);
 		s1reader_file = -1;
 	}
+	s1reader_shared = 0;
 	/* (the drawbox heap stops on free(NULL)) */
 	if (s1reader_ring)
 		free(s1reader_ring);
@@ -1635,14 +1644,16 @@ static __attribute__((noinline)) void s1reader_close(void)
 	s1probe_slots = 0;
 }
 
-static __attribute__((noinline)) void s1reader_open(const char *path)
+/* shared_fd >= 0: read through that handle, not a new one (s1pack's) */
+static __attribute__((noinline)) void s1reader_open(const char *path, int shared_fd)
 {
 	SceOff file_bytes = 0;
 	int k;
 
 	if (!psp_keep("s1reader"))
 		return;
-	s1reader_file = sceIoOpen(path, PSP_O_RDONLY, 0);
+	s1reader_shared = shared_fd >= 0;
+	s1reader_file = s1reader_shared ? (SceUID)shared_fd : sceIoOpen(path, PSP_O_RDONLY, 0);
 	if (s1reader_file >= 0)
 		file_bytes = sceIoLseek(s1reader_file, 0, PSP_SEEK_END);
 	if (file_bytes > S1READER_PIECE)
@@ -2457,10 +2468,11 @@ pack that fits (Blood Gulch's) keeps the heap's, for the reason above */
 
 		s1packprobe_open(map_crc);
 		s1pack_path(path, s1p, sizeof(s1p));
-		s1reader_open(s1p);
+		/* (one handle: s1pack-emu4's MFILE) */
+		s1reader_open(s1p, s1pack_fd());
 	}
 	else
-		s1reader_open(path);
+		s1reader_open(path, -1);
 }
 
 /* the PSP is about to sleep: the volatile partition goes back to the system
