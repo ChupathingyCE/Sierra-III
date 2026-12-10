@@ -5008,6 +5008,13 @@ static struct
 	int on, slot, filled;     /* slot: the read in flight, -1 none */
 	unsigned long window;
 	unsigned long lookups, hits, miss_in, miss_out, pending, reads, read_bytes;
+	/* miss-in by cause: miss_class, the entry is there but lighting only and
+	 * uvs were asked; miss_cleared, not there and the cache was emptied since
+	 * the node landed; the rest, not there: evicted, or never kept. put_lost:
+	 * entries not in the cache right after their own node's puts (over 4 in a
+	 * set). clears: lookups with no material that emptied a used cache */
+	unsigned long miss_class, miss_cleared, put_lost, clears;
+	int cleared; /* emptied since the held node landed */
 } s1fetch;
 
 /* (the camera's x, y: drawbox_level_held, psp_ge.c's held origin, ge_eye, so
@@ -5052,6 +5059,27 @@ static void s1fetch_put(unsigned char const *from, int up)
 	lightcache_used = 1;
 }
 
+/* after the node's puts: count each of its entries the cache doesn't hold */
+static void s1fetch_kept(unsigned char const *from, int up)
+{
+	struct lightcache_entry const *set;
+	unsigned int word, k, index, address;
+	int way;
+
+	(void)up;
+	memcpy(&word, from, 4);
+	k = word >> 20;
+	index = word & 0xfffffu;
+	if (k >= (unsigned int)level.material_count || index >= (unsigned int)level.materials[k].vertex_count)
+		return;
+	address = level.materials[k].vertex_address;
+	set = lightcache[lightcache_set(address, index)];
+	for (way = 0; way < LIGHTCACHE_WAYS; way++)
+		if (set[way].valid && set[way].vertex_address == address && set[way].vertex_index == index)
+			return;
+	s1fetch.put_lost++;
+}
+
 /* the read in flight, once done, into the cache */
 static void s1fetch_land(void)
 {
@@ -5066,6 +5094,8 @@ static void s1fetch_land(void)
 		return;
 	}
 	ground_fetch_entries(s1fetch.buffer, s1fetch_put);
+	ground_fetch_entries(s1fetch.buffer, s1fetch_kept);
+	s1fetch.cleared = 0;
 	s1fetch.filled = 1;
 }
 
@@ -5126,11 +5156,14 @@ static void s1fetch_frame(void)
 	if (pass_counts.frames - s1fetch.window < 300)
 		return;
 	s1fetch.window = pass_counts.frames;
-	platform_log("s1fetch: frame %lu lookups %lu hits %lu miss-in %lu miss-out %lu pending %lu reads %lu bytes %lu",
+	platform_log("s1fetch: frame %lu lookups %lu hits %lu miss-in %lu miss-out %lu pending %lu reads %lu bytes %lu"
+		" miss-class %lu miss-cleared %lu put-lost %lu clears %lu",
 		(unsigned long)pass_counts.frames, s1fetch.lookups, s1fetch.hits, s1fetch.miss_in, s1fetch.miss_out,
-		s1fetch.pending, s1fetch.reads, s1fetch.read_bytes);
+		s1fetch.pending, s1fetch.reads, s1fetch.read_bytes, s1fetch.miss_class, s1fetch.miss_cleared,
+		s1fetch.put_lost, s1fetch.clears);
 	s1fetch.lookups = s1fetch.hits = s1fetch.miss_in = s1fetch.miss_out = 0;
 	s1fetch.pending = s1fetch.reads = s1fetch.read_bytes = 0;
+	s1fetch.miss_class = s1fetch.miss_cleared = s1fetch.put_lost = s1fetch.clears = 0;
 }
 
 static int s1fetch_reading(void)
@@ -5160,6 +5193,11 @@ static struct lightcache_entry const *lightcache_get(unsigned int key, int verte
 	*material = material_of_key(key, vertex_index);
 	if (!*material)
 	{
+		if (s1fetch.on && lightcache_used)
+		{
+			s1fetch.clears++;
+			s1fetch.cleared = 1;
+		}
 		lightcache_clear();
 		return NULL;
 	}
@@ -5179,7 +5217,13 @@ static struct lightcache_entry const *lightcache_get(unsigned int key, int verte
 		else if (!s1fetch.filled)
 			s1fetch.pending++;
 		else if (ground_fetch_has(s1fetch.buffer, ((unsigned int)(*material - level.materials) << 20) | index))
+		{
 			s1fetch.miss_in++;
+			if (way < LIGHTCACHE_WAYS)
+				s1fetch.miss_class++;
+			else if (s1fetch.cleared)
+				s1fetch.miss_cleared++;
+		}
 		else
 			s1fetch.miss_out++;
 	}
