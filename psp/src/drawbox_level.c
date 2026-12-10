@@ -68,6 +68,7 @@ int drawbox_level_compact_origin(struct drawbox_material const *material, float 
 #include <string.h>
 
 #include "drawbox_level.h"
+#include "drawbox_ground.h"
 #include "drawbox_poison.h"
 
 /* free(NULL) stops the PSP_DRAWBOX=1 build (d1bake-boot 47948098299: the
@@ -852,6 +853,7 @@ void drawbox_level_free(void)
 		platform_log("bakesteps: free, allocated %08x, level at %08x, %u bytes", (unsigned int)level.allocated,
 			(unsigned int)&level, (unsigned int)sizeof(level));
 	groundcount_end();
+	ground_free();
 	DRAWBOX_FREE(level.allocated);
 	DRAWBOX_FREE(level.runs);
 	if (steps)
@@ -879,6 +881,7 @@ void drawbox_level_release(void)
 	if (psp_keep("bakesteps"))
 		platform_log("bakesteps: release, allocated %08x, capacity %u", (unsigned int)allocated, capacity);
 	groundcount_end();
+	ground_free();
 	DRAWBOX_FREE(level.runs);
 	memset(&level, 0, sizeof(level));
 	level.allocated = allocated;
@@ -2795,6 +2798,8 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 	at += DRAWBOX_ALIGN(list_room * 4);
 	if (psp_keep("groundcount"))
 		groundcount_begin(bsp, materials);
+	if (psp_keep("s1ground"))
+		ground_begin((int)bsp_index, materials);
 	FOR_EACH_MATERIAL(bsp, k, material)
 	{
 		struct drawbox_material *pool = &level.materials[k];
@@ -2956,6 +2961,17 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 				if (n[2] >= 0.7f)
 					groundcount.flags[groundcount.offset[k] + i] |= DRAWBOX_GROUNDCOUNT_UP;
 			}
+		/* s1-ground: the same up test, the raw vertex's world x, y (word 0, 1) */
+		if (ground_on)
+			for (i = 0; i < count; i++)
+			{
+				float n[3];
+				float const *vertex = (float const *)(raw + stride * i);
+
+				unpack_normal(((unsigned int const *)vertex)[3], n);
+				if (n[2] >= 0.7f)
+					ground_add(k, i, vertex[0], vertex[1]);
+			}
 		for (i = 0; i < added; i++)
 			((unsigned short *)(level.block + at))[count + i] =
 				normal_encode(((unsigned int const *)(added_vertices + 8 * i))[7]);
@@ -2971,6 +2987,7 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 		}
 		pooled++;
 	}
+	ground_end();
 	if (d1freelog)
 		platform_log("d1detail: free a: pack_bytes %08x, scratch %08x", (unsigned int)pack_bytes, (unsigned int)scratch);
 	if (!d1nofreea)
@@ -3448,6 +3465,8 @@ int drawbox_level_get_vertex_lighting(unsigned int key, int vertex_index, unsign
 
 	if (groundcount.block && material)
 		groundcount_ask((long)(material - level.materials), vertex_index);
+	if (ground_on && material)
+		ground_ask((long)(material - level.materials), vertex_index, pass_counts.frames);
 	if (!material || !vertex_words(material, vertex_index, 12, word, 4, 0))
 		return 0;
 	*normal = word[0];
