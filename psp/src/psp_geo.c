@@ -1385,9 +1385,330 @@ static __attribute__((noinline)) void stickprobe_frame_end(void)
 	}
 }
 
+/* "s1reader" (bspform S1's pack reader): a thread with its own handle on the
+pack, as stickprobe's, serving a ring of requests the game thread fills with
+s1reader_ask. A request is read in 64 KB pieces, and between pieces the oldest
+ground request goes before any delta: at most 4 ground requests start a frame,
+and at most 6 while a delta is open. A done request's slot is reused once the
+ring comes round to it. dest must be aligned to a cache line. Without the word
+nothing here is made.
+
+The same word drives a probe of it: every 150 frames one delta of 38 pieces at
+stickprobe's offsets and 4 ground reads of 1 KB, each checked against a
+synchronous read of the same bytes once the thread is idle */
+#define S1READER_SLOTS 32
+#define S1READER_PIECE (64 * 1024)
+#define S1READER_GROUND 0
+#define S1READER_DELTA 1
+#define S1READER_GROUND_A_FRAME 4
+#define S1READER_GROUND_A_DELTA 6
+#define S1PROBE_GROUND 4
+#define S1PROBE_GROUND_BYTES 1024
+#define S1PROBE_DELTA_BYTES (STICKPROBE_READS * S1READER_PIECE)
+/* the delta, the ground reads, then a piece for the synchronous read */
+#define S1PROBE_BUFFER (S1PROBE_DELTA_BYTES + S1PROBE_GROUND * S1PROBE_GROUND_BYTES + S1READER_PIECE)
+
+struct s1reader_request
+{
+	unsigned int offset, bytes;
+	/* NULL: the bytes run on from offset. Else piece k is read from pieces[k] */
+	const unsigned int *pieces;
+	unsigned char *dest;
+	unsigned int asked, us; /* us: from the ask to the last piece */
+	unsigned int got;       /* bytes taken so far; short of `bytes` if a read failed */
+	unsigned char class;
+	volatile unsigned char waiting, done;
+};
+
+static SceUID s1reader_thread = -1, s1reader_file = -1;
+static struct s1reader_request *s1reader_ring = NULL;
+static unsigned char *s1probe_buffer = NULL;
+static unsigned int s1reader_file_bytes = 0;
+static volatile int s1reader_stop = 0;
+/* each written by one thread only: a delta is open while the asks are past the done */
+static volatile unsigned int s1reader_delta_asks;
+static volatile int s1reader_ground_this_frame = 0, s1reader_ground_this_delta = 0;
+static unsigned int s1reader_head = 0; /* the next slot to fill: the oldest */
+static unsigned int s1reader_asks, s1reader_full;
+static volatile unsigned int s1reader_done, s1reader_done_class[2], s1reader_read_bytes, s1reader_worst_us;
+static unsigned int s1probe_pieces[STICKPROBE_READS];
+static int s1probe_slot[1 + S1PROBE_GROUND], s1probe_slots = 0;
+static unsigned int s1probe_ground_k, s1probe_unequal;
+
+/* where piece k of a request starts in the pack */
+static unsigned int s1reader_piece_at(const struct s1reader_request *request, unsigned int k)
+{
+	return request->pieces ? request->pieces[k] : request->offset + k * S1READER_PIECE;
+}
+
+static int s1reader_delta_open(void)
+{
+	return s1reader_delta_asks != s1reader_done_class[S1READER_DELTA];
+}
+
+/* the request to read a piece of next: the oldest ground one the caps allow,
+else the oldest delta */
+static struct s1reader_request *s1reader_next(void)
+{
+	struct s1reader_request *delta = NULL;
+	unsigned int i;
+
+	for (i = 0; i < S1READER_SLOTS; i++)
+	{
+		struct s1reader_request *request = &s1reader_ring[(s1reader_head + i) % S1READER_SLOTS];
+
+		if (!request->waiting)
+			continue;
+		if (request->class == S1READER_DELTA)
+		{
+			if (!delta)
+				delta = request;
+		}
+		else if (request->got || (s1reader_ground_this_frame < S1READER_GROUND_A_FRAME &&
+			(!s1reader_delta_open() || s1reader_ground_this_delta < S1READER_GROUND_A_DELTA)))
+			return request;
+	}
+	return delta;
+}
+
+static int s1reader_run(SceSize size, void *argument)
+{
+	(void)size;
+	(void)argument;
+	while (!s1reader_stop)
+	{
+		struct s1reader_request *request = s1reader_next();
+		unsigned int want;
+		SceInt64 result = 0;
+		int failed;
+
+		if (!request)
+		{
+			/* (a wakeup sent before this sleep is kept, so none is lost) */
+			sceKernelSleepThread();
+			continue;
+		}
+		if (!request->got && request->class == S1READER_GROUND)
+		{
+			s1reader_ground_this_frame++;
+			if (s1reader_delta_open())
+				s1reader_ground_this_delta++;
+		}
+		want = request->bytes - request->got;
+		if (want > S1READER_PIECE)
+			want = S1READER_PIECE;
+		failed = sceIoLseek32(s1reader_file, s1reader_piece_at(request, request->got / S1READER_PIECE), PSP_SEEK_SET) < 0 ||
+			sceIoReadAsync(s1reader_file, request->dest + request->got, want) < 0 ||
+			sceIoWaitAsync(s1reader_file, &result) < 0 || result != (SceInt64)want;
+		if (!failed)
+		{
+			request->got += want;
+			s1reader_read_bytes += want;
+		}
+		if (failed || request->got >= request->bytes)
+		{
+			request->us = sceKernelGetSystemTimeLow() - request->asked;
+			if (request->us > s1reader_worst_us)
+				s1reader_worst_us = request->us;
+			if (request->class == S1READER_DELTA)
+			{
+				s1reader_ground_this_delta = 0;
+			}
+			s1reader_done_class[request->class]++;
+			s1reader_done++;
+			request->waiting = 0;
+			request->done = 1;
+		}
+	}
+	return 0;
+}
+
+/* the game thread's ask: the request's slot, or -1 with the ring full */
+static __attribute__((noinline)) int s1reader_ask(unsigned int offset, unsigned int bytes, void *dest, int class,
+	const unsigned int *pieces)
+{
+	int slot = (int)s1reader_head;
+	struct s1reader_request *request;
+
+	if (s1reader_thread < 0 || !bytes)
+		return -1;
+	request = &s1reader_ring[slot];
+	if (request->waiting)
+	{
+		s1reader_full++;
+		return -1;
+	}
+	request->offset = offset;
+	request->bytes = bytes;
+	request->pieces = pieces;
+	request->dest = dest;
+	request->class = (unsigned char)class;
+	request->got = request->us = 0;
+	request->done = 0;
+	request->asked = sceKernelGetSystemTimeLow();
+	s1reader_head = (s1reader_head + 1) % S1READER_SLOTS;
+	s1reader_asks++;
+	/* (the thread is above this one: it may run from the wakeup on, so the
+	request is whole before it's marked waiting) */
+	if (class == S1READER_DELTA)
+		s1reader_delta_asks++;
+	__asm__ volatile("" ::: "memory");
+	request->waiting = 1;
+	sceKernelWakeupThread(s1reader_thread);
+	return slot;
+}
+
+static void s1reader_report(const char *when)
+{
+	platform_log("s1reader: %s %d: asks %u done %u ground %u delta %u KB %u worst us %u queue-full %u unequal %u queued %u",
+		when, (int)frame, s1reader_asks, s1reader_done, s1reader_done_class[S1READER_GROUND],
+		s1reader_done_class[S1READER_DELTA], s1reader_read_bytes / 1024, s1reader_worst_us, s1reader_full,
+		s1probe_unequal, s1reader_asks - s1reader_done);
+}
+
+/* one probe request against a synchronous read on the same handle; only with
+the thread idle */
+static int s1probe_equal(const struct s1reader_request *request)
+{
+	unsigned char *scratch = s1probe_buffer + S1PROBE_BUFFER - S1READER_PIECE;
+	unsigned int at;
+
+	if (request->got != request->bytes)
+		return 0;
+	for (at = 0; at < request->bytes; at += S1READER_PIECE)
+	{
+		unsigned int want = request->bytes - at < S1READER_PIECE ? request->bytes - at : S1READER_PIECE;
+
+		if (sceIoLseek32(s1reader_file, s1reader_piece_at(request, at / S1READER_PIECE), PSP_SEEK_SET) < 0 ||
+			sceIoRead(s1reader_file, scratch, want) != (int)want || memcmp(scratch, request->dest + at, want))
+			return 0;
+	}
+	return 1;
+}
+
+static void s1probe_ask(void)
+{
+	int slot, k;
+
+	slot = s1reader_ask(s1probe_pieces[0], S1PROBE_DELTA_BYTES, s1probe_buffer, S1READER_DELTA, s1probe_pieces);
+	if (slot >= 0)
+		s1probe_slot[s1probe_slots++] = slot;
+	for (k = 0; k < S1PROBE_GROUND; k++, s1probe_ground_k++)
+	{
+		/* (k * 977 KB mod the pack, k running on; kept inside 32 bits) */
+		unsigned int at = (s1probe_ground_k % 4096) * (977u * 1024u) % (s1reader_file_bytes - S1PROBE_GROUND_BYTES);
+
+		slot = s1reader_ask(at, S1PROBE_GROUND_BYTES, s1probe_buffer + S1PROBE_DELTA_BYTES + k * S1PROBE_GROUND_BYTES,
+			S1READER_GROUND, NULL);
+		if (slot >= 0)
+			s1probe_slot[s1probe_slots++] = slot;
+	}
+}
+
+/* (these three out of line, as stickprobe's) */
+static __attribute__((noinline)) void s1reader_close(void)
+{
+	if (s1reader_thread >= 0)
+	{
+		s1reader_stop = 1;
+		sceKernelWakeupThread(s1reader_thread);
+		sceKernelWaitThreadEnd(s1reader_thread, NULL);
+		sceKernelDeleteThread(s1reader_thread);
+		s1reader_thread = -1;
+		s1reader_report("stopped at frame");
+	}
+	if (s1reader_file >= 0)
+	{
+		sceIoClose(s1reader_file);
+		s1reader_file = -1;
+	}
+	/* (the drawbox heap stops on free(NULL)) */
+	if (s1reader_ring)
+		free(s1reader_ring);
+	s1reader_ring = NULL;
+	if (s1probe_buffer)
+		free(s1probe_buffer);
+	s1probe_buffer = NULL;
+	s1probe_slots = 0;
+}
+
+static __attribute__((noinline)) void s1reader_open(const char *path)
+{
+	SceOff file_bytes = 0;
+	int k;
+
+	if (!psp_keep("s1reader"))
+		return;
+	s1reader_file = sceIoOpen(path, PSP_O_RDONLY, 0);
+	if (s1reader_file >= 0)
+		file_bytes = sceIoLseek(s1reader_file, 0, PSP_SEEK_END);
+	if (file_bytes > S1READER_PIECE)
+	{
+		s1reader_ring = calloc(S1READER_SLOTS, sizeof(*s1reader_ring));
+		s1probe_buffer = memalign(64, S1PROBE_BUFFER);
+	}
+	if (s1reader_ring && s1probe_buffer)
+	{
+		s1reader_file_bytes = (unsigned int)file_bytes;
+		for (k = 0; k < STICKPROBE_READS; k++)
+			s1probe_pieces[k] = ((unsigned int)k * STICKPROBE_STRIDE % (s1reader_file_bytes - S1READER_PIECE)) &
+				~(S1READER_PIECE - 1u);
+		sceIoChangeAsyncPriority(s1reader_file, ASYNC_PRIORITY);
+		s1reader_stop = 0;
+		s1reader_ground_this_frame = s1reader_ground_this_delta = 0;
+		s1reader_delta_asks = 0;
+		s1reader_head = s1reader_asks = s1reader_full = 0;
+		s1reader_done = s1reader_done_class[0] = s1reader_done_class[1] = 0;
+		s1reader_read_bytes = s1reader_worst_us = 0;
+		s1probe_slots = 0;
+		s1probe_ground_k = s1probe_unequal = 0;
+		s1reader_thread = sceKernelCreateThread("s1reader", s1reader_run, 0x1f, 0x2000, 0, NULL);
+		if (s1reader_thread >= 0 && sceKernelStartThread(s1reader_thread, 0, NULL) < 0)
+		{
+			sceKernelDeleteThread(s1reader_thread);
+			s1reader_thread = -1;
+		}
+	}
+	if (s1reader_thread < 0)
+	{
+		platform_log("s1reader: not started (handle %d, %u KB, buffer %s)", (int)s1reader_file,
+			(unsigned int)(file_bytes / 1024), s1probe_buffer ? "made" : "none");
+		s1reader_close();
+		return;
+	}
+	platform_log("s1reader: on: %d slots, pieces of %d KB, pack %u KB", S1READER_SLOTS, S1READER_PIECE / 1024,
+		s1reader_file_bytes / 1024);
+}
+
+static __attribute__((noinline)) void s1reader_frame_end(void)
+{
+	int k;
+
+	if (s1reader_thread < 0)
+		return;
+	s1reader_ground_this_frame = 0;
+	/* (all done: the thread has nothing to read, so the handle is free) */
+	if (s1probe_slots && s1reader_done == s1reader_asks)
+	{
+		for (k = 0; k < s1probe_slots; k++)
+			if (!s1probe_equal(&s1reader_ring[s1probe_slot[k]]))
+				s1probe_unequal++;
+		s1probe_slots = 0;
+	}
+	if (frame && frame % 300 == 0)
+		s1reader_report("frame");
+	/* (a batch still being read is left to finish) */
+	if (!s1probe_slots && frame && frame % STICKPROBE_FRAMES == 0)
+		s1probe_ask();
+	/* (a ground request held by the frame's cap can start now) */
+	if (s1reader_done != s1reader_asks)
+		sceKernelWakeupThread(s1reader_thread);
+}
+
 void psp_geo_frame_end(void)
 {
 	stickprobe_frame_end();
+	s1reader_frame_end();
 	if (me_unprotected[0] != me_unprotected_logged && frame % 300 == 0)
 	{
 		platform_log("geometry: the Media Engine's lookups refused %lu blocks that weren't protected (mechunk; %lu in all)",
@@ -1490,6 +1811,7 @@ static void forget_all(void)
 void psp_geo_close(void)
 {
 	stickprobe_close();
+	s1reader_close();
 	psp_anim_close();
 	if (pack >= 0)
 	{
@@ -1983,6 +2305,7 @@ pack that fits (Blood Gulch's) keeps the heap's, for the reason above */
 		psp_ge_stencils_open(name, map_crc);
 	}
 	stickprobe_open(path);
+	s1reader_open(path);
 }
 
 /* the PSP is about to sleep: the volatile partition goes back to the system
@@ -2001,8 +2324,9 @@ void psp_geo_settle(void)
 
 void psp_geo_suspend(void)
 {
-	/* (the probe stays off until the next map opens) */
+	/* (the probes stay off until the next map opens) */
 	stickprobe_close();
+	s1reader_close();
 	/* the arena is in the heap, which sleep keeps: only a read in flight is
 	finished first */
 	psp_geo_settle();
