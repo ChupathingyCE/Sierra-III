@@ -4532,9 +4532,12 @@ GEBUSY_ME_ID, 5 of the kind, 10 of the slot */
 _Static_assert(KINDS <= 32, "a kind is 5 bits of the ME's SIGNAL id");
 static int gebusy_me_on = 0, me_tail_on = 0;
 static unsigned int gebusy_me_next = 0; /* the ME's (or its stand-in's) */
-static volatile unsigned int gebusy_me_board_word[GEBUSY_ME_SLOTS + 16] __attribute__((aligned(64)));
+/* both on the heap, taken by gebusy_start under gebusy2 only: no build
+without it pays for them */
+#define GEBUSY_ME_BOARD_WORDS (GEBUSY_ME_SLOTS + 16) /* whole cache lines */
+static volatile unsigned int *gebusy_me_board_word = NULL;
 #define GEBUSY_ME_BOARD ((volatile unsigned int *)(0x40000000u | (unsigned int)gebusy_me_board_word))
-static PSP_MAIN_SIDE volatile unsigned int gebusy_me_handed_at[GEBUSY_ME_SLOTS];
+static PSP_MAIN_SIDE volatile unsigned int *gebusy_me_handed_at = NULL;
 static PSP_MAIN_SIDE unsigned int gebusy_me_marked = 0;
 static PSP_MAIN_SIDE volatile unsigned long gebusy_me_chunks = 0, gebusy_idle_us = 0, gebusy_waited_us[2];
 static PSP_MAIN_SIDE volatile unsigned int gebusy_in_list = 0;
@@ -4806,6 +4809,28 @@ static void gebusy_start(void)
 	gebusy_on = psp_keep("gebusy") || gebusy_me_on;
 	if (!gebusy_on)
 		return;
+	if (gebusy_me_on)
+	{
+		/* the ME's ring: its board (used uncached, so nothing of it may stay
+		in the cache), then the hand-over times */
+		extern void *psp_heap_try_memalign(size_t alignment, size_t size);
+		size_t bytes = (GEBUSY_ME_BOARD_WORDS + GEBUSY_ME_SLOTS) * sizeof(unsigned int);
+		unsigned int *ring = psp_heap_try_memalign(64, bytes);
+
+		if (ring)
+		{
+			memset(ring, 0, bytes);
+			sceKernelDcacheWritebackInvalidateRange(ring, bytes);
+			gebusy_me_board_word = ring;
+			gebusy_me_handed_at = ring + GEBUSY_ME_BOARD_WORDS;
+		}
+		else
+		{
+			platform_log("GE: gebusy2 off: no memory for the ME's ring (%u bytes); gebusy alone", (unsigned int)bytes);
+			gebusy_me_on = 0;
+			psp_ge_phase_ring_on = 0;
+		}
+	}
 	if (gebusy_me_on)
 	{
 		PspGeCallbackData callbacks = { gebusy_ge_signal, NULL, gebusy_ge_finish, NULL };
