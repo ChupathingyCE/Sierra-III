@@ -5227,7 +5227,9 @@ static float planar_far = 0.0f;
 static unsigned int planar_color = 0;
 static int planar_fog_off = -1;
 static unsigned long planar_fog_windows = 0;
+#ifdef PSP_DRAWBOX
 static void shot_state_log(long now); /* "shotstate", below the screen flash */
+#endif
 
 /* build 114: "drawdistN" (B9): the far clip at N world units outside
 cutscenes, the fog closing at it (render.c, psp_fixups.py FIXES_114); 0 off */
@@ -7005,7 +7007,9 @@ static float window_begin_main(const float *position, float z_near, float z_far)
 			if (shot_run_left > 0)
 			{
 				psp_screenshot_requested = 1;
+#ifdef PSP_DRAWBOX
 				shot_state_log(now);
+#endif
 				shots_asked++;
 				shot_run_left--;
 			}
@@ -27731,6 +27735,7 @@ where the Xbox's only lifts what is darker than it. Keep word
 
 static unsigned long flashes_drawn = 0;
 static int flash_nearest = -1;
+#ifdef PSP_DRAWBOX
 static short flash_last_type;
 static float flash_last_intensity, flash_last_argb[4];
 
@@ -27753,6 +27758,7 @@ static void __attribute__((noinline, cold)) shot_state_log(long now)
 		submerged_density, model_ambient, flashes_drawn, (int)flash_last_type, flash_last_intensity, flash_last_argb[0],
 		flash_last_argb[1], flash_last_argb[2], flash_last_argb[3]);
 }
+#endif
 
 /* a flash colour channel as a byte, clamped */
 static unsigned int flash_byte(float value)
@@ -27770,9 +27776,11 @@ void psp_ge_screen_flash(short type, float intensity, float const *argb)
 	if (!frame_open || type <= 0 || intensity <= 0.0f || list_full())
 		return;
 	transparent_flush();
+#ifdef PSP_DRAWBOX
 	flash_last_type = type;
 	flash_last_intensity = intensity;
 	memcpy(flash_last_argb, argb, sizeof(flash_last_argb));
+#endif
 	a = argb[0] * intensity; r = argb[1] * intensity; g = argb[2] * intensity; b = argb[3] * intensity;
 	color = ((unsigned int)PSP_CLAMP_255((int)(a * 255.0f)) << 24) | (PSP_CLAMP_255((int)(b * 255.0f)) << 16) |
 		(PSP_CLAMP_255((int)(g * 255.0f)) << 8) | PSP_CLAMP_255((int)(r * 255.0f));
