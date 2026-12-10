@@ -2988,6 +2988,9 @@ static int s1step_has_span(long c)
 	return s1step.form ? s1step.span_at[2 * c + 1] != 0 : level.spans[c] != NULL;
 }
 
+static void s1form_poll(void);
+static int s1form_sync = -1;
+
 static int s1step_copy(long c)
 {
 	extern int psp_ge_level_quiet(void);
@@ -3069,6 +3072,15 @@ static int s1step_copy(long c)
 		s1step.used += pages;
 		if (s1step.used > s1step.most)
 			s1step.most = s1step.used;
+		/* "s1formsync" (diagnostic, s1form-emu's misses): the read waited for
+		 * and placed at once, as the memcpy was, so nothing is late */
+		if (s1form_sync < 0)
+			s1form_sync = psp_keep("s1formsync");
+		if (s1form_sync)
+		{
+			psp_s1form_wait_idle();
+			s1form_poll();
+		}
 		return 1;
 	}
 	memcpy(to, span, header.bytes);
