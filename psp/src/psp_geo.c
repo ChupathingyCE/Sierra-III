@@ -691,10 +691,17 @@ static int read_entry_now(struct geo_entry *e)
 	back to memory now rather than over the new bytes later */
 	sceKernelDcacheWritebackInvalidateRange((void *)at, alignment(e->size));
 	start = sceKernelGetSystemTimeLow();
-	stick_hold_begin();
-	got = sceIoLseek32(pack, HEADER_BYTES + (e->address - EXTERNAL_BASE), PSP_SEEK_SET) < 0 ? -1 :
-		sceIoRead(pack, (void *)at, e->size);
-	stick_hold_end();
+	{
+		void psp_stick_who_push(int who);
+		void psp_stick_who_pop(void);
+
+		psp_stick_who_push(2); /* "stickwho": a geometry page */
+		stick_hold_begin();
+		got = sceIoLseek32(pack, HEADER_BYTES + (e->address - EXTERNAL_BASE), PSP_SEEK_SET) < 0 ? -1 :
+			sceIoRead(pack, (void *)at, e->size);
+		stick_hold_end();
+		psp_stick_who_pop();
+	}
 	if (got != (int)e->size)
 	{
 		if (failures++ < 8)
@@ -1222,6 +1229,26 @@ static void __attribute__((noinline, cold)) census_report(void)
 	if (at < (int)sizeof(line) - 1)
 		snprintf(line + at, sizeof(line) - at, " first reads %lu, entries forgotten %lu (since the map began)", census_first, census_forgotten);
 	platform_log("%s", line);
+}
+
+/* "stickwho" (psp_trace.c): the frames so far, and the cache's size, what it
+holds and the blocks it has evicted */
+unsigned long psp_geo_frames(void)
+{
+	return frame;
+}
+
+void psp_geo_cache_state(unsigned int *cap_kb, unsigned int *resident_kb, unsigned long *evicted)
+{
+	unsigned int resident_bytes = 0;
+	int index;
+
+	for (index = 0; index < entry_count; index++)
+		if (entries[index].state == 3)
+			resident_bytes += entries[index].size;
+	*cap_kb = cache_bytes() / 1024;
+	*resident_kb = resident_bytes / 1024;
+	*evicted = evictions;
 }
 
 void psp_geo_frame_end(void)

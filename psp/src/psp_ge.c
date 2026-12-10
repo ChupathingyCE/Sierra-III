@@ -3390,6 +3390,7 @@ static char kind_order[KINDS + 1], kind_peak_order[KINDS + 1];
 static int kind_order_length = 0;
 
 static void gebusy_kind_cut(int kind);
+static void gebusy_words_waiting(void);
 static int blip_depth_live; /* blipdepth (the motion sensor, below) */
 static unsigned long blip_depth_world_after;
 static unsigned long blip_depth_after_kind[KINDS], blip_depth_after_tested;
@@ -3475,7 +3476,10 @@ int psp_ge_layer_kind(int layer)
 	if (was >= 0)
 		side->ticks[was] += now - side->mark;
 	if (layer >= 0 && kinds[layer] >= 0)
+	{
+		gebusy_words_waiting();
 		ge_kind(kinds[layer]);
+	}
 	side->now = layer + 1;
 	side->mark = replay_clock(me); /* the kind's change itself in no layer */
 	return was;
@@ -4956,6 +4960,15 @@ static void gebusy_kind_cut(int kind)
 	gebusy_cut = 1;
 	sceGuGetMemory(4);
 	gebusy_cut = 0;
+}
+/* layertrace: the draw box's CALLs and PRIMs go by sceGuSendCommandi, which
+moves no stall address, so gebusy_kind_cut saw nothing waiting and their time
+went to whichever kind was cut next (layertraceon-emu: no chunk named level
+detail). A layer's mark counts them as waiting, so its change of kind cuts */
+static void gebusy_words_waiting(void)
+{
+	if (gebusy_on > 0 && !stall_pending)
+		stall_pending = 1;
 }
 #define SKY_COLOR 0xFFD8B080 /* ABGR: a pale blue */
 #define FOG_NEAR 8.0f

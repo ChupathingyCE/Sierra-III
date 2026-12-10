@@ -1667,6 +1667,13 @@ void psp_cache_thread_priority(void)
 	if (done || !psp_keep_loaded())
 		return;
 	done = 1;
+	{
+		/* "stickwho" (psp_trace.c): every stick call of this thread from here
+		is the cache files' */
+		void psp_stick_who_push(int who);
+
+		psp_stick_who_push(4);
+	}
 	memset(&info, 0, sizeof(info));
 	info.size = sizeof(info);
 	sceKernelReferThreadStatus(0, &info);

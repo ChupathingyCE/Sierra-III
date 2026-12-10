@@ -400,9 +400,13 @@ static void read_pages(unsigned int first_page, unsigned int count, unsigned int
 		/* build 115: "iostats" counts these reads as the animations' (psp_trace.c) */
 		void psp_io_kind_push_animations(void);
 		void psp_io_kind_pop(void);
+		void psp_stick_who_push(int who);
+		void psp_stick_who_pop(void);
 
 		psp_io_kind_push_animations();
+		psp_stick_who_push(3); /* "stickwho": an animation page */
 		got = psp_geo_pack_read(from, to, bytes);
+		psp_stick_who_pop();
 		psp_io_kind_pop();
 	}
 	took = sceKernelGetSystemTimeLow() - start;
@@ -655,6 +659,20 @@ void psp_anim_suspend(void)
 {
 	if (arena_carved)
 		forget_pending = 1;
+}
+
+/* "stickwho" (psp_trace.c): the cache's size, what it holds and the pages it
+has evicted */
+void psp_anim_cache_state(unsigned int *cap_kb, unsigned int *resident_kb, unsigned long *evicted)
+{
+	unsigned int resident = 0, index;
+
+	for (index = 0; index < slot_count; index++)
+		if (slot_page[index] >= 0)
+			resident++;
+	*cap_kb = slot_count ? (slot_count << page_shift) / 1024 : 0;
+	*resident_kb = resident ? (resident << page_shift) / 1024 : 0;
+	*evicted = evictions;
 }
 
 /* every 300 frames, from the geometry cache's report (psp_geo.c) */

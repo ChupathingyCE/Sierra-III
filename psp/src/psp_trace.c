@@ -312,6 +312,25 @@ over 2,379 waits, 0.9 s at worst, and which thread waited decides whether
 that was a stall on the screen (the game thread) or a late block (the
 loader, the sound) */
 #define STICK_THREADS 8
+
+/* "stickwho" (d1-stickwho): each thread's calls by who asked. A caller tags
+its reads (psp_stick_who_push and pop, per thread): 1 a box light lookup
+(drawbox_level.c), 2 a geometry page (psp_geo.c), 3 an animation page
+(psp_anim.c), 4 the cache file thread, tagged once for good
+(psp_platform.c). An untagged call counts under its stream. psp_dsound.c
+reads nothing from the stick, so sound has no tag. Counted from the first
+call, so a thread's rows add up to its calls in the "stick (...)" line;
+printed under the keep word only */
+enum { WHO_NONE, WHO_LOOKUP, WHO_PAGE, WHO_ANIM, WHO_CACHEFILE, WHO_TAGS };
+#define WHO_BUCKETS (WHO_TAGS - 1 + IO_KINDS)
+#define WHO_STACK 4
+static const char *const who_names[WHO_TAGS - 1] = { "lookup", "page", "anim", "cachefile" };
+struct stick_who
+{
+	unsigned int calls, worst_us;
+	unsigned long long us;
+};
+
 static struct stick_thread
 {
 	SceUID id;
@@ -321,7 +340,10 @@ static struct stick_thread
 	unsigned int worst_in_us, worst_wait_us;
 	const char *op;  /* the outermost call, for the slow calls' report */
 	char what[24];   /* its file's name */
-} stick_threads[STICK_THREADS], stick_spare;
+	unsigned char who_tag[WHO_STACK]; /* "stickwho" */
+	int who_depth;
+	struct stick_who who[WHO_BUCKETS];
+} stick_threads[STICK_THREADS], stick_spare, stick_seen[STICK_THREADS];
 
 /* The stick's slow calls, a quarter second and more: the lock's totals say
 how long each thread held it, not which call it was. A b126 run on the
@@ -358,6 +380,23 @@ static struct stick_thread *stick_thread_of(SceUID me)
 			return &stick_threads[k];
 		}
 	return &stick_spare;
+}
+
+void psp_stick_who_push(int who)
+{
+	struct stick_thread *thread = stick_thread_of(sceKernelGetThreadId());
+
+	if (thread->who_depth < WHO_STACK)
+		thread->who_tag[thread->who_depth] = (unsigned char)who;
+	thread->who_depth++;
+}
+
+void psp_stick_who_pop(void)
+{
+	struct stick_thread *thread = stick_thread_of(sceKernelGetThreadId());
+
+	if (thread->who_depth > 0)
+		thread->who_depth--;
 }
 
 /* build 104: a thread's name for the lock notes */
@@ -521,8 +560,23 @@ static void stick_give(void)
 		stick_slow_note(thread, took);
 	thread->op = NULL;
 	thread->what[0] = 0;
-	thread->calls++;
-	thread->in_us += took;
+	{
+		int tag = thread->who_depth > 0 && thread->who_depth <= WHO_STACK ? thread->who_tag[thread->who_depth - 1] : WHO_NONE;
+		int bucket = tag > WHO_NONE && tag < WHO_TAGS ? tag - 1 :
+			WHO_TAGS - 1 + (thread->kind >= 0 && thread->kind < IO_KINDS ? thread->kind : IO_OTHER);
+		struct stick_who *who = &thread->who[bucket];
+		/* the total and its row together: the report's copy never falls
+		between them */
+		int held = sceKernelSuspendDispatchThread();
+
+		thread->calls++;
+		thread->in_us += took;
+		who->calls++;
+		who->us += took;
+		if (took > who->worst_us)
+			who->worst_us = took;
+		sceKernelResumeDispatchThread(held);
+	}
 	if (took > thread->worst_in_us)
 		thread->worst_in_us = took;
 	if (io_stats > 0 && thread->kind >= 0 && thread->kind < IO_KINDS)
@@ -559,16 +613,80 @@ void psp_stick_release(void)
 
 static void align_report(void);
 
+static unsigned long since(unsigned long now, unsigned long *last)
+{
+	unsigned long more = now >= *last ? now - *last : now; /* reset at a map change */
+
+	*last = now;
+	return more;
+}
+
+/* "stickwho": from the copy the "stick (...)" line was made from, a line a
+thread (more when long: the log cuts at 512), each caller's calls and ms so
+far, then this window's calls and ms a frame; the caches on one line */
+static void stickwho_report(void)
+{
+	static struct stick_who last[STICK_THREADS][WHO_BUCKETS];
+	static unsigned long last_frames, last_geo, last_tex, last_anim;
+	unsigned long psp_geo_frames(void);
+	void psp_geo_cache_state(unsigned int *cap_kb, unsigned int *resident_kb, unsigned long *evicted);
+	void psp_tex_cache_state(unsigned int *cap_kb, unsigned int *resident_kb, unsigned long *evicted);
+	void psp_anim_cache_state(unsigned int *cap_kb, unsigned int *resident_kb, unsigned long *evicted);
+	unsigned int cap[3], resident[3];
+	unsigned long evicted[3], frames = since(psp_geo_frames(), &last_frames);
+	char line[480], name[32];
+	int k, b, length;
+
+	for (k = 0; k < STICK_THREADS; k++)
+	{
+		struct stick_thread *thread = &stick_seen[k];
+
+		if (!thread->id || !thread->calls)
+			continue;
+		psp_thread_name(thread->id, name, sizeof(name));
+		length = snprintf(line, sizeof(line), "stickwho: %s frames %lu;", name, frames);
+		for (b = 0; b < WHO_BUCKETS; b++)
+		{
+			struct stick_who *who = &thread->who[b], *was = &last[k][b];
+			unsigned long long us;
+
+			if (!who->calls)
+				continue;
+			if (length > 360)
+			{
+				platform_log("%s", line);
+				length = snprintf(line, sizeof(line), "stickwho: %s frames %lu (more);", name, frames);
+			}
+			us = who->us - was->us;
+			length += snprintf(line + length, sizeof(line) - length, " %s %u calls %llu.%llu ms (+%u, %.2f ms a frame, worst %u);",
+				b < WHO_TAGS - 1 ? who_names[b] : io_kind_names[b - (WHO_TAGS - 1)], who->calls,
+				who->us / 1000, (who->us / 100) % 10, who->calls - was->calls,
+				frames ? (double)us / 1000.0 / frames : 0.0, who->worst_us / 1000);
+			*was = *who;
+		}
+		platform_log("%s", line);
+	}
+	psp_geo_cache_state(&cap[0], &resident[0], &evicted[0]);
+	psp_tex_cache_state(&cap[1], &resident[1], &evicted[1]);
+	psp_anim_cache_state(&cap[2], &resident[2], &evicted[2]);
+	platform_log("stickwho caches: geometry cap %u KB, resident %u KB, evicted %lu; textures cap %u KB, resident %u KB, evicted %lu; animations cap %u KB, resident %u KB, evicted %lu; sound none; cache files none",
+		cap[0], resident[0], since(evicted[0], &last_geo), cap[1], resident[1], since(evicted[1], &last_tex),
+		cap[2], resident[2], since(evicted[2], &last_anim));
+}
+
 void psp_stick_report(void)
 {
 	char line[400];
-	int k, length;
+	int k, length, held;
 
 	align_report();
+	held = sceKernelSuspendDispatchThread();
+	memcpy(stick_seen, stick_threads, sizeof(stick_seen));
+	sceKernelResumeDispatchThread(held);
 	length = snprintf(line, sizeof(line), "stick (%s):", stick_enabled > 0 && !psp_keep("stickparallel") ? "one thread at a time" : "parallel");
 	for (k = 0; k < STICK_THREADS && length < (int)sizeof(line) - 1; k++)
 	{
-		struct stick_thread *thread = &stick_threads[k];
+		struct stick_thread *thread = &stick_seen[k];
 		SceKernelThreadInfo info;
 		const char *name = "?";
 
@@ -587,6 +705,8 @@ void psp_stick_report(void)
 			length += snprintf(line + length, sizeof(line) - length, ";");
 	}
 	platform_log("%s", line);
+	if (psp_keep("stickwho"))
+		stickwho_report();
 	if (stick_slow_calls)
 	{
 		int k;

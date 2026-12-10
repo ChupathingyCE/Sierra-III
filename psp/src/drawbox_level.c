@@ -2848,7 +2848,16 @@ static int vertex_words(struct drawbox_material const *material, int vertex_inde
 	unsigned int at = lightmap ? material->vertex_address + stride * (unsigned int)material->vertex_count +
 		8u * (unsigned int)vertex_index : material->vertex_address + stride * (unsigned int)vertex_index;
 
-	return psp_geo_pack_read(at + offset, out, size) == (int)size;
+	{
+		void psp_stick_who_push(int who);
+		void psp_stick_who_pop(void);
+		int got;
+
+		psp_stick_who_push(1); /* "stickwho": a box light lookup */
+		got = psp_geo_pack_read(at + offset, out, size);
+		psp_stick_who_pop();
+		return got == (int)size;
+	}
 }
 
 int drawbox_level_get_texcoords(unsigned int key, int vertex_index, float *uv, float *lightmap_uv)
