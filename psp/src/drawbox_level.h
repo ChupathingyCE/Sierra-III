@@ -29,6 +29,9 @@ struct structure_bsp;
 void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index);
 void drawbox_level_free(void);
 void drawbox_level_release(void);
+/* the run's exit (psp_ge_exit_drain): under s1step, the bsp's lines once more,
+ * as an exit is neither a bsp's leave nor a 300th frame */
+void drawbox_level_exit(void);
 /* the material matrix table rewritten from a new held origin (spec section 4) */
 void drawbox_level_matrices(float const origin[3]);
 

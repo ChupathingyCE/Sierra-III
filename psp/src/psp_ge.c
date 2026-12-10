@@ -32091,6 +32091,9 @@ void psp_ge_exit_drain(void)
 {
 	unsigned int waited = 0;
 
+#ifdef PSP_DRAWBOX
+	drawbox_level_exit(); /* its s1step lines: a run that ends inside a bsp */
+#endif
 	if (!ge_ready || psp_keep("exitdrainoff") || inflight_room_away)
 		return;
 	if (inflight_pending)

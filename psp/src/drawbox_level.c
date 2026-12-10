@@ -58,6 +58,7 @@ int drawbox_level_unheld_used(struct drawbox_material const *material, const uns
 	int reader)
 { (void)material; (void)indices; (void)reader; return (int)index_count; }
 int drawbox_level_s1readers(void) { return 0; }
+void drawbox_level_exit(void) {}
 int drawbox_level_s1readers_for(struct drawbox_material const *material) { (void)material; return 0; }
 int drawbox_level_material_drawn(struct drawbox_material const *material) { (void)material; return 0; }
 void drawbox_level_origin(float origin[3]) { origin[0] = origin[1] = origin[2] = 0.0f; }
@@ -4618,6 +4619,14 @@ static void s1step_line(void)
 			s1step.settled, opens, refused, opens ? us / opens : 0, worst, s1step.most * (S1STEP_PAGE / 1024),
 			s1step.gone_waits, s1step.gone_wait_us);
 	}
+}
+
+/* an exit inside a bsp is neither its leave nor a 300th frame, so its last
+ * figures would never print (s1ud-emu: a10 bsp 6, d20 bsp 3) */
+void drawbox_level_exit(void)
+{
+	if (s1step.on)
+		s1step_line();
 }
 
 /* s1form (1), the bake's writer (lead 02:4x, writer B): the bsp's spans from
