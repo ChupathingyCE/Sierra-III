@@ -59162,8 +59162,10 @@ print("psp_fixups: the typed getters' words forgotten at %d settings of the tag 
 
 # "seedwho" (lab task s1f-seedwho, 2026-12-10; a probe, never for play): every
 # draw from the local random seed in ticks 0-2 of every map load logs
-# "seedwho: load L tick T file:line seed" (the seed before the draw, 3000 lines
-# a load). seed_random and real_seed_random are the only code that advances a
+# "seedwho: load L tick T file:line seed" (the seed before the draw, 20000 lines
+# a load); an unbroken run of lightning.c draws in one tick is one line,
+# "lightning.c:xN seed" (N draws, the seed before the first), printed when the
+# run ends. seed_random and real_seed_random are the only code that advances a
 # seed, so they do the logging; file:line is the last call site that took the
 # local seed, which every call in a .c file records first (rewritten to psw_*
 # below). A pass over the final text, since later cuts anchor on these calls.
@@ -59223,28 +59225,49 @@ static void psp_seedwho_draw(unsigned long seed)
 	extern long game_time_get(void);
 	static int on = -1;
 	static long load = 0, last = 0x7FFFFFFFL, lines;
+	/* lightning.c draws thousands a tick: one line for each unbroken run of them */
+	static long run, run_tick;
+	static unsigned long run_seed;
 	const char *name, *p;
 	long tick;
+	int bolt;
 
 	if (on < 0)
 		on = psp_keep("seedwho");
 	if (!on || !game_time_initialized())
 		return;
-	/* a load starts where the tick falls, as the lab's loadcmp counts them */
 	tick = game_time_get();
+	for (name = p = psp_seedwho_file; *p; p++)
+		if (*p == '/' || *p == '\\\\')
+			name = p + 1;
+	bolt = !__builtin_strcmp(name, "lightning.c");
+	/* the run ends at another file's draw or another tick */
+	if (run && (!bolt || tick != run_tick))
+	{
+		if (lines++ < 20000)
+			platform_psp_log("seedwho: load %ld tick %ld lightning.c:x%ld %08lx", load, run_tick, run, run_seed);
+		run = 0;
+	}
+	/* a load starts where the tick falls, as the lab's loadcmp counts them */
 	if (tick < last)
 	{
 		load++;
 		lines = 0;
 	}
 	last = tick;
-	if (tick > 2 || lines >= 3000)
+	if (tick > 2)
 		return;
-	lines++;
-	for (name = p = psp_seedwho_file; *p; p++)
-		if (*p == '/' || *p == '\\\\')
-			name = p + 1;
-	platform_psp_log("seedwho: load %ld tick %ld %s:%d %08lx", load, tick, name, psp_seedwho_line, seed);
+	if (bolt)
+	{
+		if (!run++)
+		{
+			run_tick = tick;
+			run_seed = seed;
+		}
+		return;
+	}
+	if (lines++ < 20000)
+		platform_psp_log("seedwho: load %ld tick %ld %s:%d %08lx", load, tick, name, psp_seedwho_line, seed);
 }
 #endif
 
