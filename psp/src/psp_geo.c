@@ -1251,8 +1251,138 @@ void psp_geo_cache_state(unsigned int *cap_kb, unsigned int *resident_kb, unsign
 	*evicted = evictions;
 }
 
+/* "stickprobe" (bspform S1's risk r1): how fast the Memory Stick reads while
+the game plays. Every 150 frames a low-priority thread makes the worst portal
+step's reads, 38 of 64 KB spread across the pack, on its own handle, and
+psp_geo_frame_end prints how long the burst took. The bytes are thrown away:
+no game state is touched. Without the word nothing here is made */
+#define STICKPROBE_READS 38
+#define STICKPROBE_BYTES (64 * 1024)
+#define STICKPROBE_STRIDE (1600 * 1024)
+#define STICKPROBE_FRAMES 150
+
+static SceUID stickprobe_thread = -1, stickprobe_file = -1;
+static void *stickprobe_buffer = NULL;
+static unsigned int stickprobe_file_bytes = 0;
+static volatile int stickprobe_go = 0, stickprobe_stop = 0, stickprobe_done = 0;
+static volatile unsigned int stickprobe_frame, stickprobe_us, stickprobe_worst_us, stickprobe_read_bytes;
+
+static int stickprobe_run(SceSize size, void *argument)
+{
+	(void)size;
+	(void)argument;
+	while (!stickprobe_stop)
+	{
+		unsigned int started, worst = 0, bytes = 0;
+		int k;
+
+		if (!stickprobe_go)
+		{
+			sceKernelDelayThread(10 * 1000);
+			continue;
+		}
+		started = sceKernelGetSystemTimeLow();
+		for (k = 0; k < STICKPROBE_READS && !stickprobe_stop; k++)
+		{
+			unsigned int at = ((unsigned int)k * STICKPROBE_STRIDE % (stickprobe_file_bytes - STICKPROBE_BYTES)) &
+				~(STICKPROBE_BYTES - 1u);
+			unsigned int before = sceKernelGetSystemTimeLow(), took;
+			SceInt64 result = 0;
+
+			if (sceIoLseek32(stickprobe_file, at, PSP_SEEK_SET) >= 0 &&
+				sceIoReadAsync(stickprobe_file, stickprobe_buffer, STICKPROBE_BYTES) >= 0 &&
+				sceIoWaitAsync(stickprobe_file, &result) >= 0 && result > 0)
+				bytes += (unsigned int)result;
+			took = sceKernelGetSystemTimeLow() - before;
+			if (took > worst)
+				worst = took;
+		}
+		stickprobe_us = sceKernelGetSystemTimeLow() - started;
+		stickprobe_worst_us = worst;
+		stickprobe_read_bytes = bytes;
+		stickprobe_done = !stickprobe_stop;
+		stickprobe_go = 0;
+	}
+	return 0;
+}
+
+/* (these three out of line: their callers are placed by the text layout) */
+static __attribute__((noinline)) void stickprobe_close(void)
+{
+	if (stickprobe_thread >= 0)
+	{
+		stickprobe_stop = 1;
+		sceKernelWaitThreadEnd(stickprobe_thread, NULL);
+		sceKernelDeleteThread(stickprobe_thread);
+		stickprobe_thread = -1;
+		platform_log("stickprobe: stopped");
+	}
+	if (stickprobe_file >= 0)
+	{
+		sceIoClose(stickprobe_file);
+		stickprobe_file = -1;
+	}
+	free(stickprobe_buffer);
+	stickprobe_buffer = NULL;
+	stickprobe_go = stickprobe_done = 0;
+}
+
+static __attribute__((noinline)) void stickprobe_open(const char *path)
+{
+	SceOff file_bytes = 0;
+
+	if (!psp_keep("stickprobe"))
+		return;
+	stickprobe_file = sceIoOpen(path, PSP_O_RDONLY, 0);
+	if (stickprobe_file >= 0)
+		file_bytes = sceIoLseek(stickprobe_file, 0, PSP_SEEK_END);
+	/* (aligned to a cache line, as the read writes past the cache) */
+	if (file_bytes > STICKPROBE_BYTES)
+		stickprobe_buffer = memalign(64, STICKPROBE_BYTES);
+	if (stickprobe_buffer)
+	{
+		stickprobe_file_bytes = (unsigned int)file_bytes;
+		sceIoChangeAsyncPriority(stickprobe_file, ASYNC_PRIORITY);
+		stickprobe_stop = 0;
+		stickprobe_thread = sceKernelCreateThread("stickprobe", stickprobe_run, 0x30, 0x1000, 0, NULL);
+		if (stickprobe_thread >= 0 && sceKernelStartThread(stickprobe_thread, 0, NULL) < 0)
+		{
+			sceKernelDeleteThread(stickprobe_thread);
+			stickprobe_thread = -1;
+		}
+	}
+	if (stickprobe_thread < 0)
+	{
+		platform_log("stickprobe: not started (handle %d, %u KB, buffer %s)", (int)stickprobe_file,
+			(unsigned int)(file_bytes / 1024), stickprobe_buffer ? "made" : "none");
+		stickprobe_close();
+		return;
+	}
+	platform_log("stickprobe: on: %d reads of %d KB every %d frames from %u KB", STICKPROBE_READS,
+		STICKPROBE_BYTES / 1024, STICKPROBE_FRAMES, stickprobe_file_bytes / 1024);
+}
+
+static __attribute__((noinline)) void stickprobe_frame_end(void)
+{
+	if (stickprobe_thread < 0)
+		return;
+	if (stickprobe_done)
+	{
+		platform_log("stickprobe: frame %u: %d reads %u KB in %u ms (worst %u ms)", stickprobe_frame, STICKPROBE_READS,
+			stickprobe_read_bytes / 1024, stickprobe_us / 1000, stickprobe_worst_us / 1000);
+		stickprobe_done = 0;
+	}
+	/* (a burst still running is left to finish) */
+	if (!stickprobe_go && frame && frame % STICKPROBE_FRAMES == 0)
+	{
+		stickprobe_frame = (unsigned int)frame;
+		stickprobe_go = 1;
+	}
+}
+
 void psp_geo_frame_end(void)
 {
+	stickprobe_frame_end();
 	if (me_unprotected[0] != me_unprotected_logged && frame % 300 == 0)
 	{
 		platform_log("geometry: the Media Engine's lookups refused %lu blocks that weren't protected (mechunk; %lu in all)",
@@ -1354,6 +1484,7 @@ static void forget_all(void)
 
 void psp_geo_close(void)
 {
+	stickprobe_close();
 	psp_anim_close();
 	if (pack >= 0)
 	{
@@ -1846,6 +1977,7 @@ pack that fits (Blood Gulch's) keeps the heap's, for the reason above */
 
 		psp_ge_stencils_open(name, map_crc);
 	}
+	stickprobe_open(path);
 }
 
 /* the PSP is about to sleep: the volatile partition goes back to the system
@@ -1864,6 +1996,8 @@ void psp_geo_settle(void)
 
 void psp_geo_suspend(void)
 {
+	/* (the probe stays off until the next map opens) */
+	stickprobe_close();
 	/* the arena is in the heap, which sleep keeps: only a read in flight is
 	finished first */
 	psp_geo_settle();
