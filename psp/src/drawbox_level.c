@@ -3320,7 +3320,27 @@ static int s1form_bake(short bsp_index, unsigned int bake_start)
 		return 0;
 	}
 	hit = s1pack_has(bsp);
-	if (hit)
+	/* s1form-emu6 (round 6: a10's picture after a reload differs from off,
+	 * H1 the fog CALL out). Each word changes only what a pack hit does:
+	 * "s1formbake" the hit is ignored, spans baked to RAM and copied as off
+	 * does (pack and reader still open); "s1formprint" spans baked, then freed
+	 * as a first load's, still read from the pack; "s1formwait" the load takes
+	 * the bake's time (spans bytes / 10 us), nothing else; "s1formhold" RAM
+	 * the size of off's kept spans held, never read */
+	if (hit && psp_keep("s1formbake"))
+	{
+		s1span_print(bsp_index);
+		platform_log("s1form: bsp %d in the pack, rebaked to RAM (s1formbake)", (int)bsp_index);
+		return 1;
+	}
+	if (hit && psp_keep("s1formprint"))
+	{
+		s1span_print(bsp_index);
+		if (!level.spans)
+			return 1;
+		platform_log("s1form: bsp %d in the pack, spans baked and dropped (s1formprint)", (int)bsp_index);
+	}
+	else if (hit)
 	{
 		/* the tables s1span_print would make, empty: nothing placed till the step */
 		level.spans = (char **)malloc(count * sizeof(char *));
@@ -3400,7 +3420,31 @@ static int s1form_bake(short bsp_index, unsigned int bake_start)
 	s1draw_counts.kept = count * sizeof(char *) + (unsigned int)level.chunk_count * sizeof(unsigned int) +
 		2 * count * sizeof(unsigned int);
 	if (hit)
+	{
+		unsigned int total = 0, held = 0;
+
+		/* s1span_print's write-back, which a hit skipped: the pass may be the
+		 * ME's replay, which reads level from memory */
+		sceKernelDcacheWritebackRange(&level, sizeof(level));
+		for (c = 0; c < count; c++)
+			total += s1step.span_at[2 * c + 1];
+		if (psp_keep("s1formwait"))
+		{
+			extern int sceKernelDelayThread(unsigned int us);
+
+			sceKernelDelayThread(total / 10);
+			platform_log("s1form: bsp %d waited us %u (s1formwait)", (int)bsp_index, total / 10);
+		}
+		if (psp_keep("s1formhold"))
+		{
+			/* (the step reads span_at, never these; s1draw_free frees them) */
+			for (c = 0; c < count; c++)
+				if (s1step.span_at[2 * c + 1] && (level.spans[c] = (char *)malloc(s1step.span_at[2 * c + 1] + 15)))
+					held += s1step.span_at[2 * c + 1] + 15;
+			platform_log("s1form: bsp %d holds KB %u (s1formhold)", (int)bsp_index, held / 1024);
+		}
 		platform_log("s1form: bsp %d from pack (%u clusters)", (int)bsp_index, count);
+	}
 	else
 		platform_log("s1form: bsp %d baked ms %u (spans ms %u) written KB %u, fog calls marked %lu", (int)bsp_index,
 			(sceKernelGetSystemTimeLow() - bake_start) / 1000, span_ms, written / 1024, s1span_fog_calls);
