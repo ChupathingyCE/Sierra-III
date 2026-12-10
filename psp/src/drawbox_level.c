@@ -4811,7 +4811,14 @@ static int s1form_bake(short bsp_index, unsigned int bake_start)
 	 * a slot of the other count is rebaked */
 	unsigned int extra = s1fetch_extra(bsp_index, level.cluster_count) ? 2 : 0;
 
-	if (!psp_s1form_on() || !psp_keep("s1draw") || !psp_keep("s1step") || level.cluster_count <= 0 ||
+	/* s1p-device: a pack that didn't open at map open (s1pack's "only" line
+	 * says why) leaves the form off, so every bsp is lacked */
+	if (psp_keep("s1packonly") && !psp_s1form_on())
+	{
+		s1packonly_lacks = 1;
+		return 1;
+	}
+	if (!psp_s1form_on() ||!psp_keep("s1draw") || !psp_keep("s1step") || level.cluster_count <= 0 ||
 		bsp >= S1PACK_BSPS)
 		return 0;
 	/* the pack's main-thread calls only while the reader is idle */
