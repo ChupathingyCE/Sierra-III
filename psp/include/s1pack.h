@@ -1,0 +1,42 @@
+/* s1pack.h - bspform S1's pack: the PSP's own bake of a map's bsps, one file
+beside the map's .pgeo (the same path with .s1p), keyed by S1PACK_VERSION and
+the map's crc (lead 2026-12-10 02:4x, writer B: baked at a bsp's first load,
+rebaked on a mismatch). All of it under the keep word "s1pack": without it
+nothing is opened and every call is a no-op.
+
+Form: a header {magic 'S1PK', S1PACK_VERSION, map_crc, 32 bsp slots}, padded
+to 64 bytes; then per written bsp a section: its table, cluster_count x
+{offset, bytes} (offsets from the file's start), then its spans, each span
+starting on 64 bytes. */
+#ifndef S1PACK_H
+#define S1PACK_H
+
+/* bumped by any change to the span form: a pack of another version is rebuilt */
+#define S1PACK_VERSION 1
+#define S1PACK_BSPS 32
+#define S1PACK_ALIGN 64
+
+/* open the map's pack, or make it; a bad magic, version or map crc truncates
+it to a fresh header ('s1pack: rebuilt: <why>'). 1 when open */
+int s1pack_open(const char *pgeo_path, unsigned int map_crc);
+/* the pack's path for a .pgeo path (the extension swapped for .s1p) */
+void s1pack_path(const char *pgeo_path, char *path, unsigned int size);
+/* bsp's slot is valid: written whole under this version and map crc */
+int s1pack_has(unsigned int bsp);
+/* write a bsp's spans at the pack's end, synchronously; its slot is written
+after them, so a bsp cut off mid-write stays invalid */
+int s1pack_write_bsp(unsigned int bsp, unsigned int cluster_count, void const *const *spans,
+	unsigned int const *bytes);
+/* the same write a span at a time, for a writer that builds the spans one
+after another in one buffer: begin, then put for clusters 0, 1, ... in order,
+then end (1 when the slot is written) */
+int s1pack_begin(unsigned int bsp, unsigned int cluster_count, unsigned int const *bytes);
+int s1pack_put(unsigned int cluster, const void *span);
+int s1pack_end(void);
+/* where cluster's span lies in the pack; 0 if the bsp or cluster has none */
+int s1pack_span(unsigned int bsp, unsigned int cluster, unsigned int *offset, unsigned int *bytes);
+void s1pack_close(void);
+/* the pack's open handle, or -1 (s1pack-emu3 round 3: beside the log's) */
+int s1pack_fd(void);
+
+#endif

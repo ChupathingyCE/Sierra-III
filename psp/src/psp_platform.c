@@ -203,6 +203,16 @@ static char *log_batch = log_batch_small, *log_copy = log_copy_small;
 static int log_batch_size = sizeof(log_batch_small);
 static int log_batch_length = 0, log_batch_dropped = 0;
 static volatile int log_batching = 0;
+static volatile int log_flush_open = -1, log_flush_fails = 0;
+
+/* the last batch write's open (a handle, or the error) and how many opens
+failed (s1pack's frame line) */
+int psp_log_flush_open(int *fails)
+{
+	if (fails)
+		*fails = log_flush_fails;
+	return log_flush_open;
+}
 /* a batch three quarters full wakes the heartbeat to write it, so the game
 thread never waits on the stick for the log: a write and a close can take
 over a second each on a busy stick, and the game's reads queue behind them.
@@ -320,6 +330,11 @@ static void log_flush_body(void)
 	if (!length && !dropped)
 		return;
 	file = sceIoOpen(LOG_PATH, PSP_O_WRONLY | PSP_O_CREAT | PSP_O_APPEND, 0777);
+	/* (s1pack-emu3 round 3: a batch whose open fails is lost without a word;
+	its handle or error, and the count, go on s1pack's frame line) */
+	log_flush_open = file;
+	if (file < 0)
+		log_flush_fails++;
 	if (file >= 0)
 	{
 		sceIoWrite(file, copy, length);
@@ -2835,6 +2850,13 @@ far the game got, whether it keeps up (150 ticks in 5 s is full speed at
 /* the heap's start: how far newlib's heap has grown since (sbrk(0)) is its
 high-water mark, since it never gives memory back */
 static char *heap_base = NULL;
+
+/* the heap's top in KB above its base, as the heartbeat says it (s1pack's
+frame line) */
+unsigned int psp_heap_top_kb(void)
+{
+	return heap_base ? (unsigned int)(((char *)sbrk(0) - heap_base) / 1024) : 0;
+}
 
 static volatile unsigned long tick_count, tick_total, tick_maximum;
 static volatile unsigned long frame_count, frame_total, frame_maximum;

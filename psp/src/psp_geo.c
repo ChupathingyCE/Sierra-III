@@ -33,6 +33,7 @@ psp_geo_generation(), which changes with every load into the block. */
 #include "psp_me.h" /* psp_on_me */
 #include "psp_paths.h"   /* ms0:/halo or ms0:/halomp, and the maps */
 #include "psp_metrics.h"
+#include "s1pack.h"      /* "s1pack": S1's pack, written and read back */
 
 void platform_log(const char *format, ...);
 int psp_keep(const char *name);
@@ -1251,8 +1252,615 @@ void psp_geo_cache_state(unsigned int *cap_kb, unsigned int *resident_kb, unsign
 	*evicted = evictions;
 }
 
+/* "stickprobe" (bspform S1's risk r1): how fast the Memory Stick reads while
+the game plays. Every 150 frames a thread of its own makes the worst portal
+step's reads, 38 of 64 KB spread across the pack, on its own handle, and
+psp_geo_frame_end prints how long the burst took. The bytes are thrown away:
+no game state is touched. Without the word nothing here is made */
+#define STICKPROBE_READS 38
+#define STICKPROBE_BYTES (64 * 1024)
+#define STICKPROBE_STRIDE (1600 * 1024)
+#define STICKPROBE_FRAMES 150
+
+static SceUID stickprobe_thread = -1, stickprobe_file = -1;
+static void *stickprobe_buffer = NULL;
+static unsigned int stickprobe_file_bytes = 0;
+static volatile int stickprobe_go = 0, stickprobe_stop = 0, stickprobe_done = 0;
+static volatile unsigned int stickprobe_frame, stickprobe_us, stickprobe_worst_us, stickprobe_read_bytes;
+
+static int stickprobe_run(SceSize size, void *argument)
+{
+	(void)size;
+	(void)argument;
+	while (!stickprobe_stop)
+	{
+		unsigned int started, worst = 0, bytes = 0;
+		int k;
+
+		if (!stickprobe_go)
+		{
+			sceKernelDelayThread(10 * 1000);
+			continue;
+		}
+		started = sceKernelGetSystemTimeLow();
+		for (k = 0; k < STICKPROBE_READS && !stickprobe_stop; k++)
+		{
+			unsigned int at = ((unsigned int)k * STICKPROBE_STRIDE % (stickprobe_file_bytes - STICKPROBE_BYTES)) &
+				~(STICKPROBE_BYTES - 1u);
+			unsigned int before = sceKernelGetSystemTimeLow(), took;
+			SceInt64 result = 0;
+
+			if (sceIoLseek32(stickprobe_file, at, PSP_SEEK_SET) >= 0 &&
+				sceIoReadAsync(stickprobe_file, stickprobe_buffer, STICKPROBE_BYTES) >= 0 &&
+				sceIoWaitAsync(stickprobe_file, &result) >= 0 && result > 0)
+				bytes += (unsigned int)result;
+			took = sceKernelGetSystemTimeLow() - before;
+			if (took > worst)
+				worst = took;
+		}
+		stickprobe_us = sceKernelGetSystemTimeLow() - started;
+		stickprobe_worst_us = worst;
+		stickprobe_read_bytes = bytes;
+		stickprobe_done = !stickprobe_stop;
+		stickprobe_go = 0;
+	}
+	return 0;
+}
+
+/* (these three out of line: their callers are placed by the text layout) */
+static __attribute__((noinline)) void stickprobe_close(void)
+{
+	if (stickprobe_thread >= 0)
+	{
+		stickprobe_stop = 1;
+		sceKernelWaitThreadEnd(stickprobe_thread, NULL);
+		sceKernelDeleteThread(stickprobe_thread);
+		stickprobe_thread = -1;
+		platform_log("stickprobe: stopped");
+	}
+	if (stickprobe_file >= 0)
+	{
+		sceIoClose(stickprobe_file);
+		stickprobe_file = -1;
+	}
+	/* (every map close comes here, word or no word, and the drawbox heap stops
+	on free(NULL)) */
+	if (stickprobe_buffer)
+		free(stickprobe_buffer);
+	stickprobe_buffer = NULL;
+	stickprobe_go = stickprobe_done = 0;
+}
+
+static __attribute__((noinline)) void stickprobe_open(const char *path)
+{
+	SceOff file_bytes = 0;
+
+	if (!psp_keep("stickprobe"))
+		return;
+	stickprobe_file = sceIoOpen(path, PSP_O_RDONLY, 0);
+	if (stickprobe_file >= 0)
+		file_bytes = sceIoLseek(stickprobe_file, 0, PSP_SEEK_END);
+	/* (aligned to a cache line, as the read writes past the cache) */
+	if (file_bytes > STICKPROBE_BYTES)
+		stickprobe_buffer = memalign(64, STICKPROBE_BYTES);
+	if (stickprobe_buffer)
+	{
+		stickprobe_file_bytes = (unsigned int)file_bytes;
+		sceIoChangeAsyncPriority(stickprobe_file, ASYNC_PRIORITY);
+		stickprobe_stop = 0;
+		/* (0x1f, above the game's 0x20: a finished read wakes the probe at once,
+		so its time is the stick's and not the game's CPU slices) */
+		stickprobe_thread = sceKernelCreateThread("stickprobe", stickprobe_run, 0x1f, 0x2000, 0, NULL);
+		if (stickprobe_thread >= 0 && sceKernelStartThread(stickprobe_thread, 0, NULL) < 0)
+		{
+			sceKernelDeleteThread(stickprobe_thread);
+			stickprobe_thread = -1;
+		}
+	}
+	if (stickprobe_thread < 0)
+	{
+		platform_log("stickprobe: not started (handle %d, %u KB, buffer %s)", (int)stickprobe_file,
+			(unsigned int)(file_bytes / 1024), stickprobe_buffer ? "made" : "none");
+		stickprobe_close();
+		return;
+	}
+	platform_log("stickprobe: on: %d reads of %d KB every %d frames from %u KB", STICKPROBE_READS,
+		STICKPROBE_BYTES / 1024, STICKPROBE_FRAMES, stickprobe_file_bytes / 1024);
+}
+
+static __attribute__((noinline)) void stickprobe_frame_end(void)
+{
+	if (stickprobe_thread < 0)
+		return;
+	if (stickprobe_done)
+	{
+		platform_log("stickprobe: frame %u: %d reads %u KB in %u ms (worst %u ms)", stickprobe_frame, STICKPROBE_READS,
+			stickprobe_read_bytes / 1024, stickprobe_us / 1000, stickprobe_worst_us / 1000);
+		stickprobe_done = 0;
+	}
+	/* (a burst still running is left to finish) */
+	if (!stickprobe_go && frame && frame % STICKPROBE_FRAMES == 0)
+	{
+		stickprobe_frame = (unsigned int)frame;
+		stickprobe_go = 1;
+	}
+}
+
+/* "s1reader" (bspform S1's pack reader): a thread with its own handle on the
+pack, as stickprobe's, serving a ring of requests the game thread fills with
+s1reader_ask. A request is read in 64 KB pieces, and between pieces the oldest
+ground request goes before any delta: at most 4 ground requests start a frame,
+and at most 6 while a delta is open. A done request's slot is reused once the
+ring comes round to it. dest must be aligned to a cache line. Without the word
+nothing here is made.
+
+The same word drives a probe of it: every 150 frames one delta of 38 pieces at
+stickprobe's offsets and 4 ground reads of 1 KB, each checked against a
+synchronous read of the same bytes once the thread is idle */
+#define S1READER_SLOTS 32
+#define S1READER_PIECE (64 * 1024)
+#define S1READER_GROUND 0
+#define S1READER_DELTA 1
+#define S1READER_GROUND_A_FRAME 4
+#define S1READER_GROUND_A_DELTA 6
+#define S1PROBE_GROUND 4
+#define S1PROBE_GROUND_BYTES 1024
+#define S1PROBE_DELTA_BYTES (STICKPROBE_READS * S1READER_PIECE)
+/* the delta, the ground reads, then a piece for the synchronous read */
+#define S1PROBE_BUFFER (S1PROBE_DELTA_BYTES + S1PROBE_GROUND * S1PROBE_GROUND_BYTES + S1READER_PIECE)
+
+struct s1reader_request
+{
+	unsigned int offset, bytes;
+	/* NULL: the bytes run on from offset. Else piece k is read from pieces[k] */
+	const unsigned int *pieces;
+	unsigned char *dest;
+	unsigned int asked, us; /* us: from the ask to the last piece */
+	unsigned int got;       /* bytes taken so far; short of `bytes` if a read failed */
+	unsigned char class;
+	volatile unsigned char waiting, done;
+};
+
+static SceUID s1reader_thread = -1, s1reader_file = -1;
+static struct s1reader_request *s1reader_ring = NULL;
+static unsigned char *s1probe_buffer = NULL;
+static unsigned int s1reader_file_bytes = 0;
+static volatile int s1reader_stop = 0;
+/* each written by one thread only: a delta is open while the asks are past the done */
+static volatile unsigned int s1reader_delta_asks;
+static volatile int s1reader_ground_this_frame = 0, s1reader_ground_this_delta = 0;
+static unsigned int s1reader_head = 0; /* the next slot to fill: the oldest */
+static unsigned int s1reader_asks, s1reader_full;
+static volatile unsigned int s1reader_done, s1reader_done_class[2], s1reader_read_bytes, s1reader_worst_us;
+static unsigned int s1probe_pieces[STICKPROBE_READS];
+static int s1probe_slot[1 + S1PROBE_GROUND], s1probe_slots = 0;
+static unsigned int s1probe_ground_k, s1probe_unequal;
+/* "s1pack" on at this map's open: its probe (below) takes the place of this one */
+static int s1pack_probe_on = 0;
+/* round 4 (s1pack-emu4: the log's batch open failed MFILE, pack and reader each
+held a handle all map): under s1pack the reader reads through the pack's own
+handle (s1pack_fd) and never closes it. The pack's main-thread file calls
+(s1pack_span's table read, a write) run only while the reader is idle: the
+probe asks one span at a time */
+static int s1reader_shared = 0;
+
+/* where piece k of a request starts in the pack */
+static unsigned int s1reader_piece_at(const struct s1reader_request *request, unsigned int k)
+{
+	return request->pieces ? request->pieces[k] : request->offset + k * S1READER_PIECE;
+}
+
+static int s1reader_delta_open(void)
+{
+	return s1reader_delta_asks != s1reader_done_class[S1READER_DELTA];
+}
+
+/* the request to read a piece of next: the oldest ground one the caps allow,
+else the oldest delta */
+static struct s1reader_request *s1reader_next(void)
+{
+	struct s1reader_request *delta = NULL;
+	unsigned int i;
+
+	for (i = 0; i < S1READER_SLOTS; i++)
+	{
+		struct s1reader_request *request = &s1reader_ring[(s1reader_head + i) % S1READER_SLOTS];
+
+		if (!request->waiting)
+			continue;
+		if (request->class == S1READER_DELTA)
+		{
+			if (!delta)
+				delta = request;
+		}
+		else if (request->got || (s1reader_ground_this_frame < S1READER_GROUND_A_FRAME &&
+			(!s1reader_delta_open() || s1reader_ground_this_delta < S1READER_GROUND_A_DELTA)))
+			return request;
+	}
+	return delta;
+}
+
+static int s1reader_run(SceSize size, void *argument)
+{
+	(void)size;
+	(void)argument;
+	while (!s1reader_stop)
+	{
+		struct s1reader_request *request = s1reader_next();
+		unsigned int want;
+		SceInt64 result = 0;
+		int failed;
+
+		if (!request)
+		{
+			/* (a wakeup sent before this sleep is kept, so none is lost) */
+			sceKernelSleepThread();
+			continue;
+		}
+		if (!request->got && request->class == S1READER_GROUND)
+		{
+			s1reader_ground_this_frame++;
+			if (s1reader_delta_open())
+				s1reader_ground_this_delta++;
+		}
+		want = request->bytes - request->got;
+		if (want > S1READER_PIECE)
+			want = S1READER_PIECE;
+		failed = sceIoLseek32(s1reader_file, s1reader_piece_at(request, request->got / S1READER_PIECE), PSP_SEEK_SET) < 0 ||
+			sceIoReadAsync(s1reader_file, request->dest + request->got, want) < 0 ||
+			sceIoWaitAsync(s1reader_file, &result) < 0 || result != (SceInt64)want;
+		if (!failed)
+		{
+			request->got += want;
+			s1reader_read_bytes += want;
+		}
+		if (failed || request->got >= request->bytes)
+		{
+			request->us = sceKernelGetSystemTimeLow() - request->asked;
+			if (request->us > s1reader_worst_us)
+				s1reader_worst_us = request->us;
+			if (request->class == S1READER_DELTA)
+			{
+				s1reader_ground_this_delta = 0;
+			}
+			s1reader_done_class[request->class]++;
+			s1reader_done++;
+			request->waiting = 0;
+			request->done = 1;
+		}
+	}
+	return 0;
+}
+
+/* the game thread's ask: the request's slot, or -1 with the ring full */
+static __attribute__((noinline)) int s1reader_ask(unsigned int offset, unsigned int bytes, void *dest, int class,
+	const unsigned int *pieces)
+{
+	int slot = (int)s1reader_head;
+	struct s1reader_request *request;
+
+	if (s1reader_thread < 0 || !bytes)
+		return -1;
+	request = &s1reader_ring[slot];
+	if (request->waiting)
+	{
+		s1reader_full++;
+		return -1;
+	}
+	request->offset = offset;
+	request->bytes = bytes;
+	request->pieces = pieces;
+	request->dest = dest;
+	request->class = (unsigned char)class;
+	request->got = request->us = 0;
+	request->done = 0;
+	request->asked = sceKernelGetSystemTimeLow();
+	s1reader_head = (s1reader_head + 1) % S1READER_SLOTS;
+	s1reader_asks++;
+	/* (the thread is above this one: it may run from the wakeup on, so the
+	request is whole before it's marked waiting) */
+	if (class == S1READER_DELTA)
+		s1reader_delta_asks++;
+	__asm__ volatile("" ::: "memory");
+	request->waiting = 1;
+	sceKernelWakeupThread(s1reader_thread);
+	return slot;
+}
+
+static void s1reader_report(const char *when)
+{
+	platform_log("s1reader: %s %d: asks %u done %u ground %u delta %u KB %u worst us %u queue-full %u unequal %u queued %u",
+		when, (int)frame, s1reader_asks, s1reader_done, s1reader_done_class[S1READER_GROUND],
+		s1reader_done_class[S1READER_DELTA], s1reader_read_bytes / 1024, s1reader_worst_us, s1reader_full,
+		s1probe_unequal, s1reader_asks - s1reader_done);
+}
+
+/* one probe request against a synchronous read on the same handle; only with
+the thread idle */
+static int s1probe_equal(const struct s1reader_request *request)
+{
+	unsigned char *scratch = s1probe_buffer + S1PROBE_BUFFER - S1READER_PIECE;
+	unsigned int at;
+
+	if (request->got != request->bytes)
+		return 0;
+	for (at = 0; at < request->bytes; at += S1READER_PIECE)
+	{
+		unsigned int want = request->bytes - at < S1READER_PIECE ? request->bytes - at : S1READER_PIECE;
+
+		if (sceIoLseek32(s1reader_file, s1reader_piece_at(request, at / S1READER_PIECE), PSP_SEEK_SET) < 0 ||
+			sceIoRead(s1reader_file, scratch, want) != (int)want || memcmp(scratch, request->dest + at, want))
+			return 0;
+	}
+	return 1;
+}
+
+static void s1probe_ask(void)
+{
+	int slot, k;
+
+	slot = s1reader_ask(s1probe_pieces[0], S1PROBE_DELTA_BYTES, s1probe_buffer, S1READER_DELTA, s1probe_pieces);
+	if (slot >= 0)
+		s1probe_slot[s1probe_slots++] = slot;
+	for (k = 0; k < S1PROBE_GROUND; k++, s1probe_ground_k++)
+	{
+		/* (k * 977 KB mod the pack, k running on; kept inside 32 bits) */
+		unsigned int at = (s1probe_ground_k % 4096) * (977u * 1024u) % (s1reader_file_bytes - S1PROBE_GROUND_BYTES);
+
+		slot = s1reader_ask(at, S1PROBE_GROUND_BYTES, s1probe_buffer + S1PROBE_DELTA_BYTES + k * S1PROBE_GROUND_BYTES,
+			S1READER_GROUND, NULL);
+		if (slot >= 0)
+			s1probe_slot[s1probe_slots++] = slot;
+	}
+}
+
+/* (these three out of line, as stickprobe's) */
+static __attribute__((noinline)) void s1reader_close(void)
+{
+	if (s1reader_thread >= 0)
+	{
+		s1reader_stop = 1;
+		sceKernelWakeupThread(s1reader_thread);
+		sceKernelWaitThreadEnd(s1reader_thread, NULL);
+		sceKernelDeleteThread(s1reader_thread);
+		s1reader_thread = -1;
+		s1reader_report("stopped at frame");
+	}
+	if (s1reader_file >= 0)
+	{
+		/* (a shared handle is s1pack_close's) */
+		if (!s1reader_shared)
+			sceIoClose(s1reader_file);
+		s1reader_file = -1;
+	}
+	s1reader_shared = 0;
+	/* (the drawbox heap stops on free(NULL)) */
+	if (s1reader_ring)
+		free(s1reader_ring);
+	s1reader_ring = NULL;
+	if (s1probe_buffer)
+		free(s1probe_buffer);
+	s1probe_buffer = NULL;
+	s1probe_slots = 0;
+}
+
+/* shared_fd >= 0: read through that handle, not a new one (s1pack's) */
+static __attribute__((noinline)) void s1reader_open(const char *path, int shared_fd)
+{
+	SceOff file_bytes = 0;
+	int k;
+
+	if (!psp_keep("s1reader"))
+		return;
+	s1reader_shared = shared_fd >= 0;
+	s1reader_file = s1reader_shared ? (SceUID)shared_fd : sceIoOpen(path, PSP_O_RDONLY, 0);
+	if (s1reader_file >= 0)
+		file_bytes = sceIoLseek(s1reader_file, 0, PSP_SEEK_END);
+	if (file_bytes > S1READER_PIECE)
+	{
+		s1reader_ring = calloc(S1READER_SLOTS, sizeof(*s1reader_ring));
+		if (!s1pack_probe_on)
+			s1probe_buffer = memalign(64, S1PROBE_BUFFER);
+	}
+	if (s1reader_ring && (s1probe_buffer || s1pack_probe_on))
+	{
+		s1reader_file_bytes = (unsigned int)file_bytes;
+		for (k = 0; k < STICKPROBE_READS; k++)
+			s1probe_pieces[k] = ((unsigned int)k * STICKPROBE_STRIDE % (s1reader_file_bytes - S1READER_PIECE)) &
+				~(S1READER_PIECE - 1u);
+		sceIoChangeAsyncPriority(s1reader_file, ASYNC_PRIORITY);
+		s1reader_stop = 0;
+		s1reader_ground_this_frame = s1reader_ground_this_delta = 0;
+		s1reader_delta_asks = 0;
+		s1reader_head = s1reader_asks = s1reader_full = 0;
+		s1reader_done = s1reader_done_class[0] = s1reader_done_class[1] = 0;
+		s1reader_read_bytes = s1reader_worst_us = 0;
+		s1probe_slots = 0;
+		s1probe_ground_k = s1probe_unequal = 0;
+		s1reader_thread = sceKernelCreateThread("s1reader", s1reader_run, 0x1f, 0x2000, 0, NULL);
+		if (s1reader_thread >= 0 && sceKernelStartThread(s1reader_thread, 0, NULL) < 0)
+		{
+			sceKernelDeleteThread(s1reader_thread);
+			s1reader_thread = -1;
+		}
+	}
+	if (s1reader_thread < 0)
+	{
+		platform_log("s1reader: not started (handle %d, %u KB, buffer %s)", (int)s1reader_file,
+			(unsigned int)(file_bytes / 1024), s1probe_buffer ? "made" : "none");
+		s1reader_close();
+		return;
+	}
+	platform_log("s1reader: on: %d slots, pieces of %d KB, pack %u KB", S1READER_SLOTS, S1READER_PIECE / 1024,
+		s1reader_file_bytes / 1024);
+}
+
+/* "s1pack"'s probe, in place of s1reader's: at map open bsp 0, if the pack
+hasn't it, is written as 24 made-up spans of 1, 7, 64, 130 and 497 KB in turn
+(497 KB is s1span_largest's), each built in turn in one 497 KB buffer; word w
+of span c is (w*4) ^ (c*0x9e3779b9) ^ map_crc. A second open of the same map
+finds it kept. Then every 150 frames one span, in turn, is asked through
+s1reader as a delta into the same buffer, and on done its words are checked.
+The counts run on across loads */
+#define S1PACKPROBE_SPANS 24
+#define S1PACKPROBE_LARGEST (497 * 1024)
+static const unsigned short s1packprobe_kb[5] = {1, 7, 64, 130, 497};
+/* (the buffer is held only while a write or a read is in hand: 497 KB held
+for the whole map stopped the 32 MB build, s1pack-emu2) */
+static unsigned int *s1packprobe_buffer = NULL;
+static int s1packprobe_live = 0;
+static unsigned int s1packprobe_crc, s1packprobe_next, s1packprobe_cluster;
+static int s1packprobe_slot = -1, s1packprobe_dry = 0;
+int psp_log_flush_open(int *fails);     /* psp_platform.c */
+unsigned int psp_heap_top_kb(void);     /* psp_platform.c */
+static unsigned int s1packprobe_read, s1packprobe_unequal, s1packprobe_written, s1packprobe_kept, s1packprobe_noroom;
+
+static __attribute__((noinline)) int s1packprobe_take(unsigned int bytes)
+{
+	s1packprobe_buffer = memalign(64, bytes);
+	if (s1packprobe_buffer)
+		return 1;
+	/* (logged the first time, then counted on the frame line) */
+	if (!s1packprobe_noroom++)
+		platform_log("s1pack: no room for the probe's %u KB", bytes / 1024);
+	return 0;
+}
+
+static void s1packprobe_drop(void)
+{
+	if (s1packprobe_buffer)
+		free(s1packprobe_buffer);
+	s1packprobe_buffer = NULL;
+}
+
+static unsigned int s1packprobe_word(unsigned int cluster, unsigned int w)
+{
+	return (w * 4) ^ (cluster * 0x9e3779b9u) ^ s1packprobe_crc;
+}
+
+static __attribute__((noinline)) void s1packprobe_close(void)
+{
+	/* (after s1reader_close: the thread reads into the buffer) */
+	s1packprobe_drop();
+	s1packprobe_slot = -1;
+	s1packprobe_live = 0;
+}
+
+static __attribute__((noinline)) void s1packprobe_open(unsigned int map_crc)
+{
+	unsigned int bytes[S1PACKPROBE_SPANS], c, w;
+
+	s1packprobe_close();
+	s1packprobe_crc = map_crc;
+	s1packprobe_next = 0;
+	s1packprobe_live = 1;
+	/* "s1packdry" (s1pack-emu3 round 3): the pack opened, but the probe neither
+	writes nor reads (its frame line stays) */
+	s1packprobe_dry = psp_keep("s1packdry") != 0;
+	if (s1packprobe_dry)
+	{
+		platform_log("s1pack: probe dry: no write, no reads");
+		return;
+	}
+	if (s1pack_has(0))
+	{
+		s1packprobe_kept++;
+		platform_log("s1pack: bsp 0 kept");
+		return;
+	}
+	if (!s1packprobe_take(S1PACKPROBE_LARGEST))
+		return;
+	for (c = 0; c < S1PACKPROBE_SPANS; c++)
+		bytes[c] = s1packprobe_kb[c % 5] * 1024u;
+	if (s1pack_begin(0, S1PACKPROBE_SPANS, bytes))
+		for (c = 0; c < S1PACKPROBE_SPANS; c++)
+		{
+			for (w = 0; w < bytes[c] / 4; w++)
+				s1packprobe_buffer[w] = s1packprobe_word(c, w);
+			if (!s1pack_put(c, s1packprobe_buffer))
+				break;
+		}
+	if (s1pack_end())
+		s1packprobe_written += S1PACKPROBE_SPANS;
+	s1packprobe_drop();
+}
+
+static __attribute__((noinline)) void s1packprobe_frame_end(void)
+{
+	if (!s1packprobe_live)
+		return;
+	if (s1packprobe_slot >= 0 && s1reader_ring[s1packprobe_slot].done)
+	{
+		const struct s1reader_request *request = &s1reader_ring[s1packprobe_slot];
+		unsigned int w, words = request->bytes / 4, same = request->got == request->bytes;
+
+		for (w = 0; same && w < words; w++)
+			same = s1packprobe_buffer[w] == s1packprobe_word(s1packprobe_cluster, w);
+		s1packprobe_read++;
+		s1packprobe_unequal += !same;
+		s1packprobe_slot = -1;
+		s1packprobe_drop();
+	}
+	if (frame && frame % 300 == 0)
+	{
+		/* (round 3: H1 the heap, H2 a file call on the log's handle) */
+		int log_fails, log_open = psp_log_flush_open(&log_fails);
+
+		platform_log("s1pack: frame %d: spans read %u unequal %u written %u kept %u no room %u; "
+			"free %d KB heap top %u KB; fd pack %d reader %d log %d (opens failed %d)", (int)frame,
+			s1packprobe_read, s1packprobe_unequal, s1packprobe_written, s1packprobe_kept, s1packprobe_noroom,
+			(int)(sceKernelTotalFreeMemSize() / 1024), psp_heap_top_kb(), s1pack_fd(), (int)s1reader_file,
+			log_open, log_fails);
+	}
+	if (!s1packprobe_dry && s1packprobe_slot < 0 && frame && frame % STICKPROBE_FRAMES == 0)
+	{
+		unsigned int cluster = s1packprobe_next % S1PACKPROBE_SPANS, offset, bytes;
+
+		if (s1pack_span(0, cluster, &offset, &bytes) && s1packprobe_take(bytes))
+		{
+			s1packprobe_slot = s1reader_ask(offset, bytes, s1packprobe_buffer, S1READER_DELTA, NULL);
+			if (s1packprobe_slot >= 0)
+			{
+				s1packprobe_cluster = cluster;
+				s1packprobe_next++;
+			}
+			else
+				s1packprobe_drop();
+		}
+	}
+}
+
+static __attribute__((noinline)) void s1reader_frame_end(void)
+{
+	int k;
+
+	if (s1reader_thread < 0)
+		return;
+	s1reader_ground_this_frame = 0;
+	/* (all done: the thread has nothing to read, so the handle is free) */
+	if (s1probe_slots && s1reader_done == s1reader_asks)
+	{
+		for (k = 0; k < s1probe_slots; k++)
+			if (!s1probe_equal(&s1reader_ring[s1probe_slot[k]]))
+				s1probe_unequal++;
+		s1probe_slots = 0;
+	}
+	if (frame && frame % 300 == 0)
+		s1reader_report("frame");
+	/* (a batch still being read is left to finish) */
+	if (s1pack_probe_on)
+		s1packprobe_frame_end();
+	else if (!s1probe_slots && frame && frame % STICKPROBE_FRAMES == 0)
+		s1probe_ask();
+	/* (a ground request held by the frame's cap can start now) */
+	if (s1reader_done != s1reader_asks)
+		sceKernelWakeupThread(s1reader_thread);
+}
+
 void psp_geo_frame_end(void)
 {
+	stickprobe_frame_end();
+	s1reader_frame_end();
 	if (me_unprotected[0] != me_unprotected_logged && frame % 300 == 0)
 	{
 		platform_log("geometry: the Media Engine's lookups refused %lu blocks that weren't protected (mechunk; %lu in all)",
@@ -1354,6 +1962,10 @@ static void forget_all(void)
 
 void psp_geo_close(void)
 {
+	stickprobe_close();
+	s1reader_close();
+	s1packprobe_close();
+	s1pack_close();
 	psp_anim_close();
 	if (pack >= 0)
 	{
@@ -1846,6 +2458,21 @@ pack that fits (Blood Gulch's) keeps the heap's, for the reason above */
 
 		psp_ge_stencils_open(name, map_crc);
 	}
+	stickprobe_open(path);
+	/* "s1pack": the pack beside the .pgeo is opened (made, or rebuilt on a
+	mismatch) and its probe writes bsp 0 before the reader opens it */
+	s1pack_probe_on = s1pack_open(path, map_crc);
+	if (s1pack_probe_on)
+	{
+		char s1p[128];
+
+		s1packprobe_open(map_crc);
+		s1pack_path(path, s1p, sizeof(s1p));
+		/* (one handle: s1pack-emu4's MFILE) */
+		s1reader_open(s1p, s1pack_fd());
+	}
+	else
+		s1reader_open(path, -1);
 }
 
 /* the PSP is about to sleep: the volatile partition goes back to the system
@@ -1864,6 +2491,11 @@ void psp_geo_settle(void)
 
 void psp_geo_suspend(void)
 {
+	/* (the probes stay off until the next map opens) */
+	stickprobe_close();
+	s1reader_close();
+	s1packprobe_close();
+	s1pack_close();
 	/* the arena is in the heap, which sleep keeps: only a read in flight is
 	finished first */
 	psp_geo_settle();
