@@ -30,6 +30,13 @@ int ground_pack_spans(int bsp_index, void const **index, unsigned int *index_byt
  * load line printed (1: the index is held). ground_free drops it */
 void *ground_fetch_begin(int bsp_index, unsigned int index_bytes);
 int ground_fetch_end(int read, unsigned int entries_at, unsigned int entries_bytes);
+/* s1f-fetch (3): 1 when the camera at x, y has left the held node and a new one
+ * is held, its entries *bytes at *at in the pack (a node's most: 9216 bytes);
+ * drop: ask it again; entries, has: over the held node once read into node */
+int ground_fetch_node(float x, float y, unsigned int *at, unsigned int *bytes);
+void ground_fetch_drop(void);
+void ground_fetch_entries(void const *node, void (*each)(unsigned char const *entry, int up));
+int ground_fetch_has(void const *node, unsigned int id);
 void ground_notup_begin(void);
 void ground_bake_normal(long k, float nz, int lit);
 void ground_notup(long k, int have, float nz);

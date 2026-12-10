@@ -895,6 +895,11 @@ static struct
 } s1step;
 static void s1step_line(void);
 static void s1step_frame(void);
+/* s1f-fetch (3), defined after the light cache it fills */
+static void s1fetch_free(void);
+static void s1fetch_frame(void);
+static void s1fetch_load(void);
+static int s1fetch_reading(void);
 
 /* s1-draw: the kept spans freed (every free under if: free(NULL) stops this
  * build, lesson free-null-any-close), from both the full free and the release
@@ -911,6 +916,8 @@ static void s1draw_free(void)
 		s1step.in_flight = 0;
 		s1step.form = 0;
 	}
+	/* s1f-fetch: its buffer too, no read left to land in it */
+	s1fetch_free();
 	DRAWBOX_FREE(s1step.span_at);
 	s1step.span_at = NULL;
 	/* s1-step (5): the line before the frees (a switch's release, the map's
@@ -3435,10 +3442,11 @@ static void s1step_frame(void)
 	s1step.open_state = -1;
 	if (s1step.in_flight)
 		s1form_poll();
+	s1fetch_frame();
 	s1step_frame_step();
 	s1form_settle();
 	/* (4): the handle let go once nothing is in flight or waiting */
-	if (!s1step.in_flight && !s1step.pending)
+	if (!s1step.in_flight && !s1step.pending && !s1fetch_reading())
 		psp_s1form_close();
 }
 
@@ -3602,7 +3610,7 @@ static int s1form_bake(short bsp_index, unsigned int bake_start)
 					&sizes[count + 1], &refused, &sum))
 					platform_log("s1fetch: bsp %d written index KB %u entries KB %u leaves %u refused %lu sum %08x",
 						(int)bsp_index, (sizes[count] + 1023) / 1024, (sizes[count + 1] + 1023) / 1024,
-						sizes[count] / 6, refused, sum);
+						(sizes[count] - 16) / 6, refused, sum); /* (16: the codes' frame) */
 				else
 					platform_log("s1fetch: bsp %d no cells", (int)bsp_index);
 			}
@@ -3668,7 +3676,9 @@ static int s1form_bake(short bsp_index, unsigned int bake_start)
 			!s1pack_span(bsp, count + 1, &entries_at, &entries_bytes))
 			index_bytes = 0;
 		index = ground_fetch_begin((int)bsp_index, index_bytes);
-		ground_fetch_end(index && s1pack_read(index_at, index_bytes, index), entries_at, entries_bytes);
+		/* (3): then the camera's node before frame 1 */
+		if (ground_fetch_end(index && s1pack_read(index_at, index_bytes, index), entries_at, entries_bytes))
+			s1fetch_load();
 	}
 	return 1;
 }
@@ -4735,13 +4745,178 @@ static void lightcache_count(void)
 	lightcache_window = frame;
 }
 
+static unsigned int lightcache_set(unsigned int address, unsigned int index)
+{
+	unsigned int hash = address ^ index * 2654435761u;
+
+	hash ^= hash >> 16;
+	hash *= 0x7FEB352Du;
+	hash ^= hash >> 15;
+	return hash % LIGHTCACHE_SETS;
+}
+
+/* s1f-fetch (3), keep word "s1fetch": the ground cells around the camera
+ * (drawbox_ground.c's node, at most 384 entries or one full-depth leaf) read
+ * off the game thread into buffer, then put into the light cache. An up entry
+ * fills a whole cache entry; a class entry has no uvs, so it's valid 2,
+ * lighting only: the texcoords reader takes it as a miss.
+ * The line's counts: every cache lookup is a hit, or a miss while the camera
+ * node isn't in yet (pending), of one of its vertices (miss-in) or of another
+ * (miss-out: units', piece 4b) */
+#define S1FETCH_BYTES 9216 /* 384 x 24; a full-depth leaf's 255 x 24 + 255 x 12 is less */
+static struct
+{
+	char *allocated, *buffer; /* buffer: 64-aligned */
+	int on, slot, filled;     /* slot: the read in flight, -1 none */
+	unsigned long window;
+	unsigned long lookups, hits, miss_in, miss_out, pending, reads, read_bytes;
+} s1fetch;
+
+/* (the camera's x, y: drawbox_level_held, psp_ge.c's held origin, ge_eye, so
+ * the camera to within a held cell) */
+static void s1fetch_put(unsigned char const *from, int up)
+{
+	struct lightcache_entry *set, entry;
+	unsigned int words[6], k, index, address;
+	int way;
+
+	memcpy(words, from, up ? 24 : 12);
+	k = words[0] >> 20;
+	index = words[0] & 0xfffffu;
+	if (k >= (unsigned int)level.material_count || index >= (unsigned int)level.materials[k].vertex_count)
+		return;
+	address = level.materials[k].vertex_address;
+	set = lightcache[lightcache_set(address, index)];
+	for (way = 0; way < LIGHTCACHE_WAYS; way++)
+		if (set[way].valid && set[way].vertex_address == address && set[way].vertex_index == index)
+			break;
+	if (way < LIGHTCACHE_WAYS && set[way].valid == 1 && !up)
+		entry = set[way]; /* held whole already: only made the most recent */
+	else
+	{
+		memset(&entry, 0, sizeof(entry));
+		entry.vertex_address = address;
+		entry.vertex_index = index;
+		entry.normal = words[1];
+		entry.radiosity = words[2];
+		if (up)
+		{
+			memcpy(entry.base_uv, &words[3], 8);
+			memcpy(entry.lightmap_uv, &words[5], 4);
+		}
+		entry.valid = up ? 1 : 2;
+		if (way == LIGHTCACHE_WAYS)
+			way--;
+	}
+	for (; way > 0; way--)
+		set[way] = set[way - 1];
+	set[0] = entry;
+	lightcache_used = 1;
+}
+
+/* the read in flight, once done, into the cache */
+static void s1fetch_land(void)
+{
+	int state;
+
+	if (s1fetch.slot < 0 || !(state = s1reader_slot_state(s1fetch.slot)))
+		return;
+	s1fetch.slot = -1;
+	if (state < 0)
+	{
+		ground_fetch_drop();
+		return;
+	}
+	ground_fetch_entries(s1fetch.buffer, s1fetch_put);
+	s1fetch.filled = 1;
+}
+
+/* one read when the camera has left the held node (and none is in flight) */
+static void s1fetch_ask(void)
+{
+	unsigned int at, bytes;
+
+	if (s1fetch.slot >= 0 || !ground_fetch_node(drawbox_level_held[0], drawbox_level_held[1], &at, &bytes))
+		return;
+	s1fetch.filled = !bytes; /* an empty node is in as it stands */
+	if (!bytes)
+		return;
+	if (s1step.open_state < 0)
+		s1step.open_state = psp_s1form_open();
+	if (s1step.open_state && bytes <= S1FETCH_BYTES)
+	{
+		sceKernelDcacheWritebackInvalidateRange(s1fetch.buffer, S1FETCH_BYTES);
+		s1fetch.slot = s1reader_ask(at, bytes, s1fetch.buffer, S1READER_GROUND, NULL);
+	}
+	if (s1fetch.slot < 0)
+	{
+		ground_fetch_drop(); /* asked again next frame */
+		return;
+	}
+	s1fetch.reads++;
+	s1fetch.read_bytes += bytes;
+}
+
+/* at the bsp's load, its index held: the camera's node read and put in before
+ * the first frame (the one place that waits for it) */
+static void s1fetch_load(void)
+{
+	s1fetch.allocated = (char *)malloc(S1FETCH_BYTES + 63);
+	if (!s1fetch.allocated)
+	{
+		platform_log("s1fetch: no memory for the node's buffer");
+		return;
+	}
+	s1fetch.buffer = (char *)(((unsigned int)s1fetch.allocated + 63u) & ~63u);
+	s1fetch.slot = -1;
+	s1fetch.on = 1;
+	s1fetch.window = pass_counts.frames;
+	s1step.open_state = -1;
+	s1fetch_ask();
+	if (s1fetch.slot >= 0)
+		psp_s1form_wait_idle();
+	s1fetch_land();
+}
+
+/* a frame, beside s1form_poll */
+static void s1fetch_frame(void)
+{
+	if (!s1fetch.on)
+		return;
+	s1fetch_land();
+	s1fetch_ask();
+	if (pass_counts.frames - s1fetch.window < 300)
+		return;
+	s1fetch.window = pass_counts.frames;
+	platform_log("s1fetch: frame %lu lookups %lu hits %lu miss-in %lu miss-out %lu pending %lu reads %lu bytes %lu",
+		(unsigned long)pass_counts.frames, s1fetch.lookups, s1fetch.hits, s1fetch.miss_in, s1fetch.miss_out,
+		s1fetch.pending, s1fetch.reads, s1fetch.read_bytes);
+	s1fetch.lookups = s1fetch.hits = s1fetch.miss_in = s1fetch.miss_out = 0;
+	s1fetch.pending = s1fetch.reads = s1fetch.read_bytes = 0;
+}
+
+static int s1fetch_reading(void)
+{
+	return s1fetch.on && s1fetch.slot >= 0;
+}
+
+static void s1fetch_free(void)
+{
+	if (s1fetch.allocated)
+	{
+		psp_s1form_wait_idle();
+		DRAWBOX_FREE(s1fetch.allocated);
+	}
+	memset(&s1fetch, 0, sizeof(s1fetch));
+}
+
 /* the vertex's entry, filled on a miss; NULL where there's no material or a
  * read failed. *material and *hit are set when it isn't NULL */
 static struct lightcache_entry const *lightcache_get(unsigned int key, int vertex_index,
-	struct drawbox_material const **material, int *hit)
+	struct drawbox_material const **material, int *hit, int uvs)
 {
 	struct lightcache_entry *set, entry;
-	unsigned int address, index = (unsigned int)vertex_index, hash;
+	unsigned int address, index = (unsigned int)vertex_index;
 	int way;
 
 	*material = material_of_key(key, vertex_index);
@@ -4751,15 +4926,25 @@ static struct lightcache_entry const *lightcache_get(unsigned int key, int verte
 		return NULL;
 	}
 	address = (*material)->vertex_address;
-	hash = address ^ index * 2654435761u;
-	hash ^= hash >> 16;
-	hash *= 0x7FEB352Du;
-	hash ^= hash >> 15;
-	set = lightcache[hash % LIGHTCACHE_SETS];
+	set = lightcache[lightcache_set(address, index)];
 	for (way = 0; way < LIGHTCACHE_WAYS; way++)
 		if (set[way].valid && set[way].vertex_address == address && set[way].vertex_index == index)
 			break;
-	*hit = way < LIGHTCACHE_WAYS;
+	/* s1f-fetch: a lighting-only entry (valid 2) has no uvs: a miss to the
+	 * texcoords reader, filled whole in its own way */
+	*hit = way < LIGHTCACHE_WAYS && !(uvs && set[way].valid == 2);
+	if (s1fetch.on)
+	{
+		s1fetch.lookups++;
+		if (*hit)
+			s1fetch.hits++;
+		else if (!s1fetch.filled)
+			s1fetch.pending++;
+		else if (ground_fetch_has(s1fetch.buffer, ((unsigned int)(*material - level.materials) << 20) | index))
+			s1fetch.miss_in++;
+		else
+			s1fetch.miss_out++;
+	}
 	if (*hit)
 	{
 		lightcache_counts.hits++;
@@ -4773,7 +4958,8 @@ static struct lightcache_entry const *lightcache_get(unsigned int key, int verte
 			return NULL;
 		lightcache_counts.fills++;
 		lightcache_used = 1;
-		way = LIGHTCACHE_WAYS - 1;
+		if (way == LIGHTCACHE_WAYS)
+			way--;
 	}
 	for (; way > 0; way--)
 		set[way] = set[way - 1];
@@ -4785,7 +4971,7 @@ int drawbox_level_get_texcoords(unsigned int key, int vertex_index, float *uv, f
 {
 	struct drawbox_material const *material;
 	int hit;
-	struct lightcache_entry const *entry = lightcache_get(key, vertex_index, &material, &hit);
+	struct lightcache_entry const *entry = lightcache_get(key, vertex_index, &material, &hit, 1);
 
 	if (entry && hit && lightcache_checking())
 	{
@@ -4817,7 +5003,7 @@ int drawbox_level_get_vertex_lighting(unsigned int key, int vertex_index, unsign
 {
 	struct drawbox_material const *material;
 	int hit;
-	struct lightcache_entry const *entry = lightcache_get(key, vertex_index, &material, &hit);
+	struct lightcache_entry const *entry = lightcache_get(key, vertex_index, &material, &hit, 0);
 
 	if (groundcount.block && material)
 		groundcount_ask((long)(material - level.materials), vertex_index);

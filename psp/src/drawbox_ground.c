@@ -46,6 +46,11 @@ void platform_contiguous_free(void *address);
 #define GROUND_UP_NZ 0.7f
 #define GROUND_CLASS_NZ (-0.3f)
 #define GROUND_INDEX_BYTES 5
+/* s1f-fetch: after the pack index's leaves, the codes' frame: low x, y and
+ * scale x, y (ground_code's), 4 floats; a load from the pack has no cells */
+#define GROUND_FRAME_BYTES 16
+/* s1f-fetch (3): the camera's node holds at most this many entries */
+#define GROUND_NODE_MOST 384
 /* a block ground_take took outside the heap goes back there; the rest to
  * free() (psp_memory.c's platform_contiguous_free does both) */
 #define GROUND_FREE(p) do { if (p) platform_contiguous_free(p); } while (0)
@@ -158,6 +163,12 @@ static struct
 	unsigned int *offset;
 	long leaves, refused;
 	unsigned int entries_at, entries_bytes;
+	/* (3): the codes' frame, and the held camera node: its leaves [from, to),
+	 * the codes whose bits above mask are key */
+	float low[2], scale[2];
+	int node_held;
+	unsigned int node_key, node_mask;
+	long node_from, node_to;
 } fetch;
 
 static void ground_fetch_free(void)
@@ -398,9 +409,9 @@ static void ground_notup_print(unsigned long frame)
 
 /* the point's full-depth Morton code: x and y over the up vertices' box to
  * 16 bits each, interleaved from the top level down, x the low bit a level */
-static unsigned int ground_code(float x, float y)
+static unsigned int ground_code_in(float const *low, float const *scale, float x, float y)
 {
-	float fx = (x - ground.low[0]) * ground.scale[0], fy = (y - ground.low[1]) * ground.scale[1];
+	float fx = (x - low[0]) * scale[0], fy = (y - low[1]) * scale[1];
 	unsigned int qx, qy, code = 0;
 	int b;
 
@@ -409,6 +420,11 @@ static unsigned int ground_code(float x, float y)
 	for (b = 15; b >= 0; b--)
 		code = (code << 2) | (((qy >> b) & 1u) << 1) | ((qx >> b) & 1u);
 	return code;
+}
+
+static unsigned int ground_code(float x, float y)
+{
+	return ground_code_in(ground.low, ground.scale, x, y);
 }
 
 static int ground_sort_compare(void const *a, void const *b)
@@ -633,7 +649,7 @@ int ground_pack_spans(int bsp_index, void const **index, unsigned int *index_byt
 	GROUND_FREE(ground.pack_entries);
 	ground.pack_index = NULL;
 	ground.pack_entries = NULL;
-	ground.pack_index = (unsigned char *)ground_take((unsigned int)ground.leaves * 6);
+	ground.pack_index = (unsigned char *)ground_take((unsigned int)ground.leaves * 6 + GROUND_FRAME_BYTES);
 	if (!ground.pack_index)
 		return 0;
 	for (l = 0; l < ground.leaves; l++)
@@ -671,11 +687,14 @@ int ground_pack_spans(int bsp_index, void const **index, unsigned int *index_byt
 		}
 	}
 	*index = ground.pack_index;
-	*index_bytes = (unsigned int)ground.leaves * 6;
+	memcpy(ground.pack_index + 6 * ground.leaves, ground.low, 8);
+	memcpy(ground.pack_index + 6 * ground.leaves + 8, ground.scale, 8);
+	*index_bytes = (unsigned int)ground.leaves * 6 + GROUND_FRAME_BYTES;
 	*entries = gone ? ground.pack_entries : ground.entries;
 	*entry_bytes = kept;
 	*refused = (unsigned long)gone;
-	for (x = ground.pack_index, b = 0; b < *index_bytes; b++)
+	/* (the leaves only, not the frame after them) */
+	for (x = ground.pack_index, b = 0; b < (unsigned int)ground.leaves * 6; b++)
 		h = (h ^ x[b]) * 16777619u;
 	for (x = (unsigned char *)*entries, b = 0; b < kept; b++)
 		h = (h ^ x[b]) * 16777619u;
@@ -690,11 +709,11 @@ void *ground_fetch_begin(int bsp_index, unsigned int index_bytes)
 {
 	ground_free();
 	fetch.bsp = bsp_index;
-	if (!index_bytes || index_bytes % 6)
+	if (index_bytes <= GROUND_FRAME_BYTES || (index_bytes - GROUND_FRAME_BYTES) % 6)
 		return NULL;
 	fetch.index = (unsigned char *)ground_take(index_bytes);
 	if (fetch.index)
-		fetch.leaves = (long)(index_bytes / 6);
+		fetch.leaves = (long)((index_bytes - GROUND_FRAME_BYTES) / 6);
 	return fetch.index;
 }
 
@@ -725,6 +744,8 @@ int ground_fetch_end(int read, unsigned int entries_at, unsigned int entries_byt
 		fetch.refused += !x[4] && !x[5];
 	}
 	fetch.offset[fetch.leaves] = at;
+	memcpy(fetch.low, fetch.index + 6 * fetch.leaves, 8);
+	memcpy(fetch.scale, fetch.index + 6 * fetch.leaves + 8, 8);
 	fetch.entries_at = entries_at;
 	fetch.entries_bytes = entries_bytes;
 	if (at != entries_bytes)
@@ -736,6 +757,109 @@ int ground_fetch_end(int read, unsigned int entries_at, unsigned int entries_byt
 	platform_log("s1fetch: bsp %d index KB %u leaves %ld refused %ld", fetch.bsp,
 		(unsigned int)(fetch.leaves * 6 + 1023) / 1024, fetch.leaves, fetch.refused);
 	return 1;
+}
+
+/* the first leaf whose key is at or above code (leaves: none) */
+static long ground_fetch_first(unsigned int code)
+{
+	long lo = 0, hi = fetch.leaves;
+
+	while (lo < hi)
+	{
+		long mid = (lo + hi) / 2;
+		unsigned int key;
+
+		memcpy(&key, fetch.index + 6 * mid, 4);
+		if (key < code)
+			lo = mid + 1;
+		else
+			hi = mid;
+	}
+	return lo;
+}
+
+/* s1f-fetch (3): the camera at x, y. 0: no index, or still in the held node.
+ * 1: a new node is held, the largest around the camera with at most
+ * GROUND_NODE_MOST entries (the full-depth node whatever it holds); its
+ * leaves are one key range, so its entries are *bytes (0 when empty) at *at in
+ * the pack */
+int ground_fetch_node(float x, float y, unsigned int *at, unsigned int *bytes)
+{
+	unsigned int code;
+	int depth;
+
+	if (!fetch.offset)
+		return 0;
+	code = ground_code_in(fetch.low, fetch.scale, x, y);
+	if (fetch.node_held && (code & ~fetch.node_mask) == fetch.node_key)
+		return 0;
+	/* from the full depth up, while the node's entries stay under the most */
+	for (depth = GROUND_DEPTH_MOST; depth >= 0; depth--)
+	{
+		unsigned int mask = depth ? (1u << (32 - 2 * depth)) - 1u : 0xffffffffu;
+		unsigned int key = code & ~mask;
+		long from = ground_fetch_first(key), l, n = 0;
+		long to = (key | mask) == 0xffffffffu ? fetch.leaves : ground_fetch_first((key | mask) + 1u);
+
+		for (l = from; l < to && n <= GROUND_NODE_MOST; l++)
+			n += fetch.index[6 * l + 4] + fetch.index[6 * l + 5];
+		if (n > GROUND_NODE_MOST && depth < GROUND_DEPTH_MOST)
+			break;
+		fetch.node_key = key;
+		fetch.node_mask = mask;
+		fetch.node_from = from;
+		fetch.node_to = to;
+	}
+	fetch.node_held = 1;
+	*at = fetch.entries_at + fetch.offset[fetch.node_from];
+	*bytes = fetch.offset[fetch.node_to] - fetch.offset[fetch.node_from];
+	return 1;
+}
+
+/* the held node let go (its read not asked, or failed): asked again */
+void ground_fetch_drop(void)
+{
+	fetch.node_held = 0;
+}
+
+/* the held node's entries, read whole into node, in order: each one given to
+ * each (when not NULL); 1 when one of them is vertex id's */
+static int ground_fetch_walk(void const *node, unsigned int id, void (*each)(unsigned char const *entry, int up))
+{
+	unsigned char const *entry = (unsigned char const *)node;
+	long l;
+	int e;
+
+	for (l = fetch.node_from; fetch.node_held && l < fetch.node_to; l++)
+	{
+		int up = fetch.index[6 * l + 4], n = up + fetch.index[6 * l + 5];
+
+		for (e = 0; e < n; e++)
+		{
+			if (each)
+				each(entry, e < up);
+			else
+			{
+				unsigned int word;
+
+				memcpy(&word, entry, 4);
+				if (word == id)
+					return 1;
+			}
+			entry += e < up ? GROUND_UP_BYTES : GROUND_CLASS_BYTES;
+		}
+	}
+	return 0;
+}
+
+void ground_fetch_entries(void const *node, void (*each)(unsigned char const *entry, int up))
+{
+	ground_fetch_walk(node, 0u, each);
+}
+
+int ground_fetch_has(void const *node, unsigned int id)
+{
+	return ground_fetch_walk(node, id, NULL);
 }
 
 /* the light lookup asks pool k's vertex: found in the leaf the walk ends
