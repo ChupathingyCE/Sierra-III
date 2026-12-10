@@ -100,6 +100,9 @@ static void *drawbox_fill_malloc(size_t bytes)
 		memset(block, fill, bytes);
 	return block;
 }
+/* (the engine's headers make malloc a macro, debug_malloc: the call above
+ * went through it, so free still finds its header) */
+#undef malloc
 #define malloc(bytes) drawbox_fill_malloc(bytes)
 
 /* d1-heapB: LEVEL's normal, 2 B a vertex: the pack's 11:11:10 word unpacked
