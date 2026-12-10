@@ -2513,6 +2513,15 @@ static unsigned int s1span_number(struct drawbox_chunk const *chunk, struct draw
 	return distinct;
 }
 
+/* s1form-emu4: a CALL to the fog slot is kept as this mark, not an offset:
+ * level.fog_slot is 64-aligned by its address (drawbox_level_bake), so its
+ * offset in the block moves with the block's address mod 64 (a10's reload:
+ * 08e986a0 then 0925ecd0, 32 then 16), and the offset CALL landed 16 bytes off
+ * the slot. Above any block's size; s1span_place sends it to this load's slot.
+ * "s1fogold" keeps the offset (the bug, for the batch's own side) */
+#define S1SPAN_FOG_MARK 0x0ffffff0u
+static unsigned long s1span_fog_calls;
+
 /* the chunk's list in the span (words, already copied from the block): each
  * address into the chunk's own parts rewritten as its offset in the span */
 static void s1span_list(unsigned int *words, struct drawbox_chunk const *chunk, struct drawbox_material const *pool,
@@ -2520,7 +2529,12 @@ static void s1span_list(unsigned int *words, struct drawbox_chunk const *chunk, 
 {
 	unsigned int block = (unsigned int)level.block;
 	unsigned int list_from = (block + chunk->list_at) & 0x0fffffffu;
+	unsigned int fog = (unsigned int)level.fog_slot & 0x0fffffffu;
 	unsigned int i;
+	static int fog_old = -1;
+
+	if (fog_old < 0)
+		fog_old = psp_keep("s1fogold") ? 1 : 0;
 
 	for (i = 0; i + 1 < chunk->list_words; i++)
 	{
@@ -2537,9 +2551,14 @@ static void s1span_list(unsigned int *words, struct drawbox_chunk const *chunk, 
 				lightmap_at : vertex_at;
 		else if (op == GE_JUMP)
 			to = list_at + (address - list_from);
+		else if (op == GE_CALL && address == fog && !fog_old)
+		{
+			to = S1SPAN_FOG_MARK;
+			s1span_fog_calls++;
+		}
 		else if (op == GE_CALL)
-			/* s1form-emu2: the bsp's own slots (matrix, base, lightmap, fog),
-			 * all in the block, kept as offsets into it: a reload may put the
+			/* s1form-emu2: the bsp's own slots (matrix, base, lightmap), all
+			 * in the block, kept as offsets into it: a reload may put the
 			 * block elsewhere (a10: 08e984a0 then 0925ead0) */
 			to = address - (block & 0x0fffffffu);
 		else
@@ -2597,9 +2616,13 @@ static unsigned int s1span_place(char *span, unsigned int base, unsigned int *sp
 				op = words[i + 1] >> 24;
 				if (op == GE_IADDR || op == GE_VADDR || op == GE_JUMP || op == GE_CALL)
 				{
-					/* a CALL's offset is into this load's block, the rest into the span */
-					emit_address(words + i, op, (void const *)((op == GE_CALL ? (unsigned int)level.block : base) +
-						(((words[i] & 0x0f0000u) << 8) | (words[i + 1] & 0xffffffu))));
+					/* a CALL's offset is into this load's block, the rest into the
+					 * span; the fog mark is this load's fog slot */
+					unsigned int offset = ((words[i] & 0x0f0000u) << 8) | (words[i + 1] & 0xffffffu);
+
+					emit_address(words + i, op, op == GE_CALL && offset == S1SPAN_FOG_MARK ?
+						(void const *)level.fog_slot :
+						(void const *)((op == GE_CALL ? (unsigned int)level.block : base) + offset));
 					i++;
 				}
 			}
@@ -3379,8 +3402,8 @@ static int s1form_bake(short bsp_index, unsigned int bake_start)
 	if (hit)
 		platform_log("s1form: bsp %d from pack (%u clusters)", (int)bsp_index, count);
 	else
-		platform_log("s1form: bsp %d baked ms %u (spans ms %u) written KB %u", (int)bsp_index,
-			(sceKernelGetSystemTimeLow() - bake_start) / 1000, span_ms, written / 1024);
+		platform_log("s1form: bsp %d baked ms %u (spans ms %u) written KB %u, fog calls marked %lu", (int)bsp_index,
+			(sceKernelGetSystemTimeLow() - bake_start) / 1000, span_ms, written / 1024, s1span_fog_calls);
 	return 1;
 }
 
