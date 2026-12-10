@@ -59193,6 +59193,7 @@ static boolean model_rigid_render_radius(
 #include <string.h>
 #include "units/biped_definitions.h"
 #include "physics/collision_model_definitions.h"
+#include "physics/collision_bsp_definitions.h"
 void platform_psp_log(const char *format, ...);
 void *psp_vertex_lock_raw(const struct vertex_buffer *buffer);
 
@@ -59333,6 +59334,29 @@ static void census_one(long p, long definition_index)
 				(long)collision_model_definition_get(definition->object.collision_model.index)->nodes.count);
 		else
 			platform_psp_log("ncensus: pal=%ld coll_nodes=none", p);
+		/* collbsp: each collision node, and whether the collision tests take
+		it: its region is one of an object's (collision_node_region_valid,
+		static in collision_models.c, copied here) and it has a bsp. A live
+		object's tests also skip a region whose permutation is NONE */
+		if (definition->object.collision_model.index != NONE)
+		{
+			struct collision_model *collision = collision_model_definition_get(definition->object.collision_model.index);
+			long c, taken_count = 0;
+
+			for (c = 0; c < collision->nodes.count; c++)
+			{
+				struct collision_node const *node = TAG_BLOCK_GET_ELEMENT(&collision->nodes, c, struct collision_node);
+				int taken = node->region_index != NONE && node->region_index >= 0 &&
+					node->region_index < MAXIMUM_REGIONS_PER_OBJECT && node->bsps.count > 0;
+
+				taken_count += taken;
+				platform_psp_log("ncensus: pal=%ld def=%ld cnode=%ld name=%.31s parent=%d region=%d bsps=%ld taken=%d",
+					p, definition_index, c, node->name, (int)node->parent_node_index, (int)node->region_index,
+					(long)node->bsps.count, taken);
+			}
+			platform_psp_log("ncensus: pal=%ld def=%ld coll_taken=%ld of=%ld", p, definition_index, taken_count,
+				(long)collision->nodes.count);
+		}
 }
 
 void psp_nodecensus_run(void)
