@@ -3797,9 +3797,12 @@ struct litkeep
 _Static_assert(sizeof(void *) != 4 || sizeof(struct litkeep) == 64 + 16384, "the keep's head and table");
 /* the block for whichever side lights, and that side plus 1 (0: none yet):
 written and read only through the uncached view, on a line of their own */
-static struct { struct litkeep *block; int side; } __attribute__((aligned(64))) litkeep_published;
+static struct { struct litkeep *block; int side; unsigned int ring; } __attribute__((aligned(64))) litkeep_published;
 #define LITKEEP_BLOCK (*(struct litkeep *volatile *)(0x40000000u | (unsigned int)&litkeep_published.block))
 #define LITKEEP_SIDE (*(volatile int *)(0x40000000u | (unsigned int)&litkeep_published.side))
+/* the ring's bytes, for item 6's test of a pointer from either side without
+reading the block's head (only the keep's side caches the block) */
+#define LITKEEP_RING_BYTES (*(volatile unsigned int *)(0x40000000u | (unsigned int)&litkeep_published.ring))
 static int litkeep_tried = 0; /* the main CPU's: the first frame's take done */
 
 /* item 1: on the main CPU, once: the block taken, its head and table zeroed,
@@ -3829,6 +3832,7 @@ static void __attribute__((noinline)) litkeep_take_block(void)
 	keep->head.ring = ring;
 	keep->head.generation = drawbox_level_bake_count();
 	sceKernelDcacheWritebackInvalidateRange(keep, bytes);
+	LITKEEP_RING_BYTES = ring;
 	LITKEEP_BLOCK = keep;
 	platform_log("GE: litkeep on: %u bytes (table %u, ring %u)", (unsigned int)bytes,
 		(unsigned int)sizeof(keep->table), ring);
@@ -27257,6 +27261,110 @@ static struct litkeep_entry *litkeep_claim(struct litkeep *keep, const void *mat
 	return pick;
 }
 
+/* d1-lightfix-keep item 5: a light call's vertices and normals from the keep:
+a hit as they are, a miss decoded into its ring entry first (drawbox_see_fill's
+loop and the normals loop, timed as they are), then served as a hit. *served 0:
+today's path (an entry larger than the ring); served with NULL: no list room or
+a vertex past the material, as today's path returns */
+static struct level_stream *litkeep_stream(struct litkeep *keep, struct drawbox_material const *material,
+	unsigned int lowest, unsigned int highest, int *served)
+{
+	struct litkeep_entry *entry;
+	struct level_stream *copy;
+	float origin[3];
+
+	*served = 0;
+	litkeep_generation(keep); /* item 9 counts a clear */
+	drawbox_level_origin(origin);
+	entry = litkeep_find(keep, material, lowest, highest, origin);
+	if (!entry)
+	{
+		struct ge_vertex *room;
+		unsigned int *normals, i, why_at;
+		int evicted, wrapped; /* item 9 counts them */
+
+		entry = litkeep_claim(keep, material, lowest, highest, origin, &evicted, &wrapped);
+		if (!entry)
+			return NULL;
+		room = litkeep_vertices(keep, entry);
+		normals = litkeep_normals(keep, entry);
+		why_at = lightwhy_clock();
+		for (i = lowest; i <= highest; i++)
+		{
+			float v[5];
+
+			if (!drawbox_level_decode(material, (int)i, v))
+			{
+				entry->material = NULL; /* never a hit half decoded */
+				drawbox_light_past++;
+				*served = 1;
+				return NULL;
+			}
+			room[i - lowest].u = v[0];
+			room[i - lowest].v = v[1];
+			room[i - lowest].x = v[2];
+			room[i - lowest].y = v[3];
+			room[i - lowest].z = v[4];
+		}
+		lightwhy_add(LW_SEE_FILL, why_at);
+		why_at = lightwhy_clock();
+		for (i = lowest; i <= highest; i++)
+			normals[i - lowest] = drawbox_level_normal(material, (int)i);
+		lightwhy_add(LW_NORMALS, why_at);
+	}
+	*served = 1;
+	copy = (struct level_stream *)list_take((int)(sizeof(struct level_stream) + 15) & ~15);
+	if (!copy)
+	{
+		drawbox_light_no_room++;
+		return NULL;
+	}
+	memset(copy, 0, sizeof(*copy));
+	copy->source = material;
+	copy->base = litkeep_vertices(keep, entry) - lowest;
+	copy->normals = litkeep_normals(keep, entry) - lowest;
+	copy->count = (int)highest + 1;
+	copy->origin[0] = entry->origin[0];
+	copy->origin[1] = entry->origin[1];
+	copy->origin[2] = entry->origin[2];
+	return copy;
+}
+
+/* d1-lightfix-keep item 6: mode 1's unheld fallback, the light body's one GE
+read of a stream's base. A base in the keep's ring is copied, lowest..highest
+of the whole triangles, into list room first, so the GE never reads the keep
+(item 9 counts the copies); no room, no draw. Either side may call it: the
+ring's place is read from the published words, not the block */
+static void litkeep_draw_array(const struct level_stream *stream, const unsigned short *whole, long whole_count)
+{
+	const unsigned char *ring = (const unsigned char *)LITKEEP_BLOCK;
+	const struct ge_vertex *base = stream->base;
+	unsigned int lowest, highest;
+
+	drawbox_see_range(whole, whole_count, &lowest, &highest);
+	if (ring && highest >= lowest)
+	{
+		const unsigned char *at = (const unsigned char *)&base[lowest];
+
+		ring += sizeof(struct litkeep);
+		if (at >= ring && at < ring + LITKEEP_RING_BYTES)
+		{
+			unsigned int bytes = (highest - lowest + 1) * sizeof(struct ge_vertex);
+			struct ge_vertex *room = (struct ge_vertex *)list_take((int)((bytes + 15) & ~15u));
+
+			if (!room)
+			{
+				drawbox_light_no_room++;
+				return;
+			}
+			memcpy(room, &base[lowest], bytes);
+			base = room - lowest;
+		}
+	}
+	sceGumDrawArray(GU_TRIANGLES, GU_TEXTURE_32BITF | GU_VERTEX_32BITF | GU_INDEX_16BIT | GU_TRANSFORM_3D,
+		(int)whole_count * 3, whole, base);
+}
+
 static struct level_stream *drawbox_light_stream(const void *vertices, const unsigned short **indices,
 	long *triangle_count, int *vertex_count)
 {
@@ -27293,7 +27401,27 @@ static struct level_stream *drawbox_light_stream(const void *vertices, const uns
 	drawbox_see_range(*indices, *triangle_count, &lowest, &highest);
 	if (highest < lowest)
 		return NULL;
-	copy = (struct level_stream *)list_take((int)(sizeof(struct level_stream) + 15) & ~15);
+	{
+		/* d1-lightfix-keep items 5 and 7: the keep's side takes the cluster
+		from the keep; no keep, the other side, or an entry over the ring, today's */
+		struct litkeep *keep = litkeep_for_side();
+		int served = 0;
+
+		if (keep)
+			copy = litkeep_stream(keep, material, lowest, highest, &served);
+		if (served)
+		{
+			if (!copy)
+				return NULL;
+			psp_ge_layer_count(LTC_WHY_VERTICES, highest - lowest + 1);
+			if (drawboxcmp_on < 0)
+				drawboxcmp_on = psp_keep("drawboxcmp") != 0;
+			if (drawboxcmp_on)
+				drawbox_light_compare(vertices, copy, lowest, highest);
+			return copy;
+		}
+	}
+	copy =(struct level_stream *)list_take((int)(sizeof(struct level_stream) + 15) & ~15);
 	room = copy ? (struct ge_vertex *)list_take((int)((highest - lowest + 1) * sizeof(struct ge_vertex))) : NULL;
 	normals = room ? (unsigned int *)list_take((int)((highest - lowest + 1) * sizeof(unsigned int))) : NULL;
 	if (!normals)
@@ -27939,8 +28067,7 @@ static void psp_ge_light_draw_body(const void *vertices, int vertex_count, const
 					sceGuSetMatrix(GU_TEXTURE, &cone_projection);
 			}
 			else
-				sceGumDrawArray(GU_TRIANGLES, GU_TEXTURE_32BITF | GU_VERTEX_32BITF | GU_INDEX_16BIT | GU_TRANSFORM_3D,
-					(int)whole_count * 3, whole, stream->base);
+				litkeep_draw_array(stream, whole, whole_count); /* d1-lightfix-keep item 6 */
 		}
 #else
 		sceGumDrawArray(GU_TRIANGLES, GU_TEXTURE_32BITF | GU_VERTEX_32BITF | GU_INDEX_16BIT | GU_TRANSFORM_3D,
