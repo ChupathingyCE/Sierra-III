@@ -837,6 +837,12 @@ static void material_state(struct structure_bsp const *bsp, struct structure_lig
 		out->lightmap_key = (unsigned int)bitmap_group_try_and_get_bitmap(bsp->lightmap_group.index, lightmap->bitmap_index);
 }
 
+/* d1-stepahead, under "heldset": each cluster's portal neighbours, kept from
+ * the bake in one block: cluster a's are stepahead_next[stepahead_first[a]] up
+ * to stepahead_first[a + 1] */
+static unsigned int *stepahead_first;
+static unsigned short *stepahead_next;
+
 void drawbox_level_free(void)
 {
 	/* bakesteps: each free, from the bake or an engine unload site (d1bake-boot
@@ -851,6 +857,8 @@ void drawbox_level_free(void)
 			(unsigned int)&level, (unsigned int)sizeof(level));
 	DRAWBOX_FREE(level.allocated);
 	DRAWBOX_FREE(level.runs);
+	DRAWBOX_FREE(stepahead_first);
+	stepahead_first = NULL;
 	if (steps)
 		platform_log("bakesteps: free returned");
 	memset(&level, 0, sizeof(level));
@@ -876,6 +884,8 @@ void drawbox_level_release(void)
 	if (psp_keep("bakesteps"))
 		platform_log("bakesteps: release, allocated %08x, capacity %u", (unsigned int)allocated, capacity);
 	DRAWBOX_FREE(level.runs);
+	DRAWBOX_FREE(stepahead_first);
+	stepahead_first = NULL;
 	memset(&level, 0, sizeof(level));
 	level.allocated = allocated;
 	level.block = block;
@@ -925,6 +935,13 @@ static unsigned int heldset_records[DRAWBOX_HELDSET_CLUSTERS];
 static long stepunion_camera;
 static unsigned long stepunion_since;
 extern long psp_stepunion_cluster(void); /* render.c: render.cluster_index */
+extern void psp_stepahead_camera(float *point); /* render.c: render.camera.position */
+extern int psp_stepahead_mirror(void); /* render.c: its mirror window being drawn */
+extern unsigned char cinematic_in_progress(void); /* the engine's boolean */
+/* d1-stepahead: last frame's camera point, and the camera cluster of each of
+ * the 3 frames before */
+static float stepahead_at[3];
+static long stepahead_was[3];
 
 /* the F2 piece bytes of every cluster either a or n sees (n == a: a's PVS),
  * their records' bytes in *records */
@@ -941,6 +958,23 @@ static unsigned int stepunion_bytes(long a, long n, unsigned int *records)
 			*records += heldset_records[b];
 		}
 	return bytes;
+}
+
+/* d1-stepahead: how many portals from cluster a to b, by the bake's lists */
+static char const *stepahead_hops(long a, long b)
+{
+	unsigned int i, j;
+
+	if (!stepahead_first)
+		return "?";
+	for (i = stepahead_first[a]; i < stepahead_first[a + 1]; i++)
+		if (stepahead_next[i] == b)
+			return "1";
+	for (i = stepahead_first[a]; i < stepahead_first[a + 1]; i++)
+		for (j = stepahead_first[stepahead_next[i]]; j < stepahead_first[stepahead_next[i] + 1]; j++)
+			if (stepahead_next[j] == b)
+				return "2";
+	return ">2";
 }
 
 /* a bind slot (its offset into the block) brought up to date, once a frame:
@@ -1528,7 +1562,13 @@ void drawbox_level_pass_prepare(short const *clusters, long cluster_count)
 		 * block holding both PVSs would hold */
 		{
 			long camera = psp_stepunion_cluster();
+			float at[3], moved;
 
+			/* d1-stepahead: the camera's move since last frame */
+			psp_stepahead_camera(at);
+			moved = sqrtf((at[0] - stepahead_at[0]) * (at[0] - stepahead_at[0]) +
+				(at[1] - stepahead_at[1]) * (at[1] - stepahead_at[1]) + (at[2] - stepahead_at[2]) * (at[2] - stepahead_at[2]));
+			memcpy(stepahead_at, at, sizeof(at));
 			if (camera >= 0 && camera < level.cluster_count && camera != stepunion_camera)
 			{
 				if (stepunion_camera >= 0)
@@ -1538,10 +1578,19 @@ void drawbox_level_pass_prepare(short const *clusters, long cluster_count)
 
 					platform_log("stepunion: bsp %d frame %lu: %ld->%ld after %lu frames, union %u KB F2", (int)level.bsp_index,
 						pass_counts.frames, stepunion_camera, camera, pass_counts.frames - stepunion_since, bytes / 1024);
+					platform_log("stepahead: bsp %d frame %lu: %ld->%ld hops %s, pvs %c, cut %c, mirror %c, moved %.3f, "
+						"3 frames before %ld %ld %ld", (int)level.bsp_index, pass_counts.frames, stepunion_camera, camera,
+						stepahead_hops(stepunion_camera, camera),
+						scenario_test_pvs((short)stepunion_camera, (short)camera) ? 'Y' : 'N',
+						cinematic_in_progress() ? 'Y' : 'N', psp_stepahead_mirror() ? 'Y' : 'N', moved,
+						stepahead_was[0], stepahead_was[1], stepahead_was[2]);
 				}
 				stepunion_camera = camera;
 				stepunion_since = pass_counts.frames;
 			}
+			stepahead_was[2] = stepahead_was[1];
+			stepahead_was[1] = stepahead_was[0];
+			stepahead_was[0] = camera;
 		}
 	}
 }
@@ -2280,9 +2329,154 @@ static void pool_dump(long k, struct drawbox_material const *pool, char const *r
 		unsigned_error[0], unsigned_error[1]);
 }
 
+/* d1-stepahead (bspform S1's counts), under "heldset", prints only: each
+ * cluster's portal neighbours from the same walk as stepunion's (C), kept for
+ * the pass's step line, and per cluster a what a block holding pvs(a) would
+ * have to bring in (F2 piece bytes and records, spans = clusters) to reach one
+ * neighbour (delta), every neighbour at once (n1) and every cluster within two
+ * portal hops (n2) */
+static void stepahead_add(long a, long h, unsigned char *take, unsigned int *bytes, unsigned int *spans)
+{
+	long b;
+
+	for (b = 0; b < level.cluster_count; b++)
+		if (!take[b] && scenario_test_pvs((short)h, (short)b) && !scenario_test_pvs((short)a, (short)b))
+		{
+			take[b] = 1;
+			*bytes += heldset_f2[b] + heldset_records[b];
+			(*spans)++;
+		}
+}
+
+static void stepahead_bake(struct structure_bsp *bsp, short bsp_index)
+{
+	struct drawbox_vis_cluster const *vis = (struct drawbox_vis_cluster const *)bsp->clusters.address;
+	struct drawbox_vis_portal const *portals = (struct drawbox_vis_portal const *)bsp->cluster_portals.address;
+	unsigned char *within, *take;
+	unsigned int refs = 0, at = 0, size;
+	unsigned int most_delta = 0, most_spans = 0, most_n1 = 0, most_n1_pvs = 0, most_n2 = 0, most_n2_pvs = 0;
+	long a, p, from = -1, to = -1, n1_at = -1, n2_at = -1;
+
+	stepahead_was[0] = stepahead_was[1] = stepahead_was[2] = -1;
+	if (!vis || !portals || level.cluster_count <= 0)
+	{
+		platform_log("stepahead: bsp %d: no portals, skipped", (int)bsp_index);
+		return;
+	}
+	for (a = 0; a < level.cluster_count && a < bsp->clusters.count; a++)
+		if (vis[a].portal_indices.address && vis[a].portal_indices.count > 0)
+			refs += vis[a].portal_indices.count;
+	size = (level.cluster_count + 1) * sizeof(unsigned int) + refs * sizeof(unsigned short);
+	stepahead_first = (unsigned int *)malloc(size);
+	within = (unsigned char *)malloc(level.cluster_count);
+	take = (unsigned char *)malloc(level.cluster_count);
+	if (!stepahead_first || !within || !take)
+	{
+		platform_log("stepahead: bsp %d: no memory for %u bytes of neighbours, skipped", (int)bsp_index, size);
+		DRAWBOX_FREE(stepahead_first);
+		stepahead_first = NULL;
+		DRAWBOX_FREE(within);
+		DRAWBOX_FREE(take);
+		return;
+	}
+	stepahead_next = (unsigned short *)(stepahead_first + level.cluster_count + 1);
+	for (a = 0; a < level.cluster_count; a++)
+	{
+		stepahead_first[a] = at;
+		if (a >= bsp->clusters.count || !vis[a].portal_indices.address)
+			continue;
+		for (p = 0; p < vis[a].portal_indices.count; p++)
+		{
+			short portal_index = ((short const *)vis[a].portal_indices.address)[p];
+			struct drawbox_vis_portal const *portal;
+			long n;
+
+			if (portal_index < 0 || portal_index >= bsp->cluster_portals.count)
+				continue;
+			portal = &portals[portal_index];
+			n = portal->cluster_indices[0] == a ? portal->cluster_indices[1] : portal->cluster_indices[0];
+			if (n >= 0 && n < level.cluster_count)
+				stepahead_next[at++] = (unsigned short)n;
+		}
+	}
+	stepahead_first[level.cluster_count] = at;
+	for (a = 0; a < level.cluster_count; a++)
+	{
+		unsigned int delta = 0, delta_spans = 0, n1 = 0, n1_spans = 0, n2, n2_spans, pvs, records, i, j;
+		long delta_to = -1, b;
+
+		pvs = stepunion_bytes(a, a, &records);
+		pvs += records;
+		for (i = stepahead_first[a]; i < stepahead_first[a + 1]; i++)
+		{
+			unsigned int bytes = 0, spans = 0;
+
+			memset(take, 0, level.cluster_count);
+			stepahead_add(a, stepahead_next[i], take, &bytes, &spans);
+			if (delta_to < 0 || bytes > delta)
+			{
+				delta = bytes;
+				delta_spans = spans;
+				delta_to = stepahead_next[i];
+			}
+		}
+		memset(take, 0, level.cluster_count);
+		memset(within, 0, level.cluster_count);
+		for (i = stepahead_first[a]; i < stepahead_first[a + 1]; i++)
+		{
+			b = stepahead_next[i];
+			if (!within[b])
+			{
+				within[b] = 1;
+				stepahead_add(a, b, take, &n1, &n1_spans);
+			}
+		}
+		n2 = n1;
+		n2_spans = n1_spans;
+		for (i = stepahead_first[a]; i < stepahead_first[a + 1]; i++)
+			for (j = stepahead_first[stepahead_next[i]]; j < stepahead_first[stepahead_next[i] + 1]; j++)
+			{
+				b = stepahead_next[j];
+				if (!within[b])
+				{
+					within[b] = 1;
+					stepahead_add(a, b, take, &n2, &n2_spans);
+				}
+			}
+		platform_log("stepahead: bsp %d cluster %ld: pvs %u KB, worst delta %u KB (%u spans) to %ld, n1 %u KB (%u clusters), "
+			"n2 %u KB (%u clusters)", (int)bsp_index, a, pvs / 1024, delta / 1024, delta_spans, delta_to, n1 / 1024,
+			n1_spans, n2 / 1024, n2_spans);
+		if (delta_to >= 0 && (from < 0 || delta > most_delta))
+		{
+			most_delta = delta;
+			most_spans = delta_spans;
+			from = a;
+			to = delta_to;
+		}
+		if (n1_at < 0 || n1 > most_n1)
+		{
+			most_n1 = n1;
+			most_n1_pvs = pvs;
+			n1_at = a;
+		}
+		if (n2_at < 0 || n2 > most_n2)
+		{
+			most_n2 = n2;
+			most_n2_pvs = pvs;
+			n2_at = a;
+		}
+	}
+	platform_log("stepahead: bsp %d: worst delta %u KB (%u spans) at %ld->%ld; worst n1 %u KB at %ld, pvs(%ld)+n1 %u KB; "
+		"worst n2 %u KB at %ld, pvs(%ld)+n2 %u KB", (int)bsp_index, most_delta / 1024, most_spans, from, to,
+		most_n1 / 1024, n1_at, n1_at, (most_n1_pvs + most_n1) / 1024, most_n2 / 1024, n2_at, n2_at,
+		(most_n2_pvs + most_n2) / 1024);
+	DRAWBOX_FREE(within);
+	DRAWBOX_FREE(take);
+}
+
 void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 {
-	struct structure_lightmap *lightmap;
+struct structure_lightmap *lightmap;
 	struct structure_material *material, **material_of = NULL;
 	long lightmap_index, material_index, k, materials = 0, pooled = 0, wide = 0, unpacked = 0, most = 0, sorted = 1, drawn;
 	long most_all = 0, bake_walls = 0, bake_vertices = 0, bake_unpooled = 0;
@@ -3066,6 +3260,7 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 						records_sum / 1024);
 					stepunion_camera = -1;
 				}
+				stepahead_bake(bsp, bsp_index);
 			}
 		}
 	}

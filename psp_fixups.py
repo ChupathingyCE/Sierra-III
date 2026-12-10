@@ -57755,11 +57755,21 @@ def tag_memo_forgets(tree):
     return count
 
 # d1-stepunion (the lab's briefs/d1_bspform.md), PSP_DRAWBOX=1 only: the camera's
-# cluster for drawbox_level.c's step lines (keep word "heldset")
+# cluster for drawbox_level.c's step lines (keep word "heldset"), and for
+# d1-stepahead the camera's point and whether the mirror window's swap of the
+# cluster is on (build 108 compiles that window out on the PSP, so it reads 0)
 FIXES_STEPUNION = {
 "source/render/render.c": [
 ("struct render_globals render;\n",
- "struct render_globals render;\n\n#ifdef HALO_PSP\nlong psp_stepunion_cluster(void)\n{\n\treturn render.cluster_index;\n}\n#endif\n"),
+ "struct render_globals render;\n\n#ifdef HALO_PSP\nstatic int psp_stepahead_mirroring;\n\n"
+ "long psp_stepunion_cluster(void)\n{\n\treturn render.cluster_index;\n}\n\n"
+ "void psp_stepahead_camera(float *point)\n{\n\tpoint[0] = render.camera.position.x;\n"
+ "\tpoint[1] = render.camera.position.y;\n\tpoint[2] = render.camera.position.z;\n}\n\n"
+ "int psp_stepahead_mirror(void)\n{\n\treturn psp_stepahead_mirroring;\n}\n#endif\n"),
+("\t\t\trender.cluster_index = mirror.cluster_index;\n",
+ "\t\t\trender.cluster_index = mirror.cluster_index;\n#ifdef HALO_PSP\n\t\t\tpsp_stepahead_mirroring = 1;\n#endif\n"),
+("\t\t\trender.cluster_index = saved_cluster_index;\n",
+ "\t\t\trender.cluster_index = saved_cluster_index;\n#ifdef HALO_PSP\n\t\t\tpsp_stepahead_mirroring = 0;\n#endif\n"),
 ],
 }
 
