@@ -3458,6 +3458,9 @@ enum { LTC_BASE, LTC_DETAIL, LTC_DETAIL_CHUNKS, LTC_GLOW, LTC_LIGHTS, LTC_SEE_LE
 	be added a wrapped negative), and litkeepcmp's vertices compared and wrong */
 	LTC_KEEP_HITS, LTC_KEEP_MISSES, LTC_KEEP_DECODED, LTC_KEEP_WRAPS, LTC_KEEP_CLEARS, LTC_KEEP_EVICTIONS,
 	LTC_KEEP_OTHER_SIDE, LTC_KEEP_UNHELD, LTC_KEEP_SET, LTC_KEEP_CMP, LTC_KEEP_CMP_BAD,
+	/* d1-lighttouch: the distinct chunks the lights touch a frame, their
+	vertices (a chunk's first touch only), and keys the frame's table had no room for */
+	LTC_TOUCH_CHUNKS, LTC_TOUCH_VERTICES, LTC_TOUCH_OVER,
 	LTC_COUNTS };
 _Static_assert(LTC_BASE_MATERIALS == 15, "drawbox_level.c's LTC_BASE_MATERIALS");
 /* d1-lightwhy: the lights layer's time by part, in the side's clock (setup is
@@ -3474,6 +3477,10 @@ struct layertrace_side
 	/* d1-lightwhy: parts summed; this light call's stamps (0 for none) */
 	unsigned long long why[LW_PARTS];
 	unsigned int why_fetch, why_loop, why_loop_end;
+	/* d1-lighttouch: this frame's number and touched totals, and the report
+	window's frame with the most touched vertices */
+	unsigned int touch_frame, touch_chunks, touch_vertices;
+	unsigned int most_window, most_chunks, most_vertices, most_frame;
 } __attribute__((aligned(64)));
 static struct layertrace_side layertrace_sides[2];
 static int layertrace_on = -1;
@@ -3481,6 +3488,12 @@ static int layertrace_on = -1;
 (keys, 0 empty; cleared at a frame's job start), side 1's after side 0's: on the
 heap, taken as layertrace turns on, so no build without it pays; NULL, none counted */
 static unsigned int *layertrace_seen = NULL;
+/* d1-lighttouch: a side's frame table of (material, lowest, highest) keys,
+3 words each, material 0 empty; side 1's after side 0's, each whole cache
+lines; on the heap as layertrace_seen, in PSP_DRAWBOX builds only */
+#define LT_TOUCH 256
+#define LT_TOUCH_WORDS (3 * LT_TOUCH)
+static unsigned int *layertrace_touched = NULL;
 
 /* the layer running from here on, -1 for none; returns the one before */
 int psp_ge_layer_kind(int layer)
@@ -3564,8 +3577,61 @@ struct layertrace_job
 } __attribute__((aligned(64)));
 static struct layertrace_job layertrace_jobs[2];
 /* the main CPU writes it, both sides read it, uncached only, on its own line */
-static struct { unsigned int number; } __attribute__((aligned(64))) layertrace_window;
+static struct { unsigned int number, frame; } __attribute__((aligned(64))) layertrace_window;
 #define LAYERTRACE_WINDOW (*(volatile unsigned int *)(0x40000000u | (unsigned int)&layertrace_window.number))
+/* d1-lighttouch: the main CPU's frame number, read at a frame's job start */
+#define LAYERTRACE_FRAME (*(volatile unsigned int *)(0x40000000u | (unsigned int)&layertrace_window.frame))
+
+#ifdef PSP_DRAWBOX
+/* d1-lighttouch (lead 12-10, count (a)): a light call's chunk, counted the
+first time this frame's job meets its (material, lowest, highest) */
+static void layertrace_touch(const void *material, unsigned int lowest, unsigned int highest)
+{
+	struct layertrace_side *side;
+	unsigned int *table, *entry = NULL, i, k, window, key = (unsigned int)material;
+	int me;
+
+	if (__builtin_expect(layertrace_on <= 0, 1) || !layertrace_touched)
+		return;
+	me = psp_on_me();
+	side = &layertrace_sides[me];
+	table = layertrace_touched + me * LT_TOUCH_WORDS;
+	i = ((key >> 4) ^ lowest ^ (lowest >> 8) ^ (highest << 3)) & (LT_TOUCH - 1);
+	for (k = 0; k < LT_TOUCH; k++, i = (i + 1) & (LT_TOUCH - 1))
+	{
+		entry = table + 3 * i;
+		if (!entry[0])
+			break;
+		if (entry[0] == key && entry[1] == lowest && entry[2] == highest)
+			return;
+	}
+	if (k == LT_TOUCH)
+	{
+		psp_ge_layer_count(LTC_TOUCH_OVER, 1);
+		return;
+	}
+	entry[0] = key;
+	entry[1] = lowest;
+	entry[2] = highest;
+	psp_ge_layer_count(LTC_TOUCH_CHUNKS, 1);
+	psp_ge_layer_count(LTC_TOUCH_VERTICES, highest - lowest + 1);
+	side->touch_chunks++;
+	side->touch_vertices += highest - lowest + 1;
+	window = LAYERTRACE_WINDOW;
+	if (side->most_window != window)
+	{
+		side->most_window = window;
+		side->most_chunks = side->most_vertices = side->most_frame = 0;
+	}
+	/* a frame's totals only grow, so the worst frame ends with its whole totals */
+	if (side->touch_vertices > side->most_vertices)
+	{
+		side->most_chunks = side->touch_chunks;
+		side->most_vertices = side->touch_vertices;
+		side->most_frame = side->touch_frame;
+	}
+}
+#endif
 
 /* the open layer's time so far added to it; it stays open */
 static void layertrace_close(struct layertrace_side *side, int me)
@@ -3592,6 +3658,12 @@ static void __attribute__((noinline)) layertrace_job_begin(int frame_start)
 	job->entry = layertrace_sides[me].mark;
 	if (frame_start && layertrace_seen) /* d1-lightwhy: the frame's lights and materials start over */
 		memset(layertrace_seen + me * LW_SEEN_WORDS, 0, LW_SEEN_WORDS * sizeof(unsigned int));
+	if (frame_start && layertrace_touched) /* d1-lighttouch: so does the touched table */
+	{
+		memset(layertrace_touched + me * LT_TOUCH_WORDS, 0, LT_TOUCH_WORDS * sizeof(unsigned int));
+		layertrace_sides[me].touch_frame = LAYERTRACE_FRAME;
+		layertrace_sides[me].touch_chunks = layertrace_sides[me].touch_vertices = 0;
+	}
 }
 
 static void __attribute__((noinline)) layertrace_job_end(void)
@@ -3766,6 +3838,26 @@ static void layertrace_report(unsigned int frames)
 			n[LTC_KEEP_EVICTIONS], n[LTC_KEEP_OTHER_SIDE], n[LTC_KEEP_UNHELD], n[LTC_KEEP_SET] * (float)frames / 1024.0f,
 			n[LTC_KEEP_CMP], n[LTC_KEEP_CMP_BAD]);
 	}
+	{
+		/* d1-lighttouch: a line of its own, as the one above nears the log's
+		512; read before layertrace_job_report moves the window on */
+		unsigned int window = LAYERTRACE_WINDOW, chunks = 0, vertices = 0, frame = 0;
+
+		for (me = 0; me < 2; me++)
+		{
+			const volatile struct layertrace_side *side = me ?
+				(const volatile struct layertrace_side *)(0x40000000u | (unsigned int)&layertrace_sides[1]) : &layertrace_sides[0];
+
+			if (side->most_window == window && side->most_vertices > vertices)
+			{
+				chunks = side->most_chunks;
+				vertices = side->most_vertices;
+				frame = side->most_frame;
+			}
+		}
+		platform_log("GE: layerwhy: touch: chunks %.1f vertices %.0f over %.1f a frame; touch most: chunks %u vertices %u at frame %u",
+			n[LTC_TOUCH_CHUNKS], n[LTC_TOUCH_VERTICES], n[LTC_TOUCH_OVER], chunks, vertices, frame);
+	}
 	layertrace_job_report(rate);
 }
 
@@ -3909,8 +4001,31 @@ static void ge_kinds_frame_begin(void)
 			else
 				platform_log("GE: layerwhy: no memory for the seen sets (%u bytes); lights and materials uncounted",
 					(unsigned int)bytes);
+#ifdef PSP_DRAWBOX
+			{
+				/* d1-lighttouch: both sides' touched tables, as the seen sets */
+				size_t touch_bytes = 2 * LT_TOUCH_WORDS * sizeof(unsigned int);
+				unsigned int *touched = psp_heap_try_memalign(64, touch_bytes);
+
+				if (touched)
+				{
+					memset(touched, 0, touch_bytes);
+					sceKernelDcacheWritebackInvalidateRange(touched, touch_bytes);
+					layertrace_touched = touched;
+				}
+				else
+					platform_log("GE: layerwhy: no memory for the touched tables (%u bytes); touched chunks uncounted",
+						(unsigned int)touch_bytes);
+			}
+#endif
 			platform_log("GE: layertrace on (a layertrace: line every 300 frames; gebusy2 times level detail, glow and fog apart)");
 		}
+	}
+	if (layertrace_on > 0)
+	{
+		static unsigned int frame_number;
+
+		LAYERTRACE_FRAME = ++frame_number; /* d1-lighttouch */
 	}
 }
 
@@ -27496,6 +27611,7 @@ static struct level_stream *drawbox_light_stream(const void *vertices, const uns
 			if (!copy)
 				return NULL;
 			psp_ge_layer_count(LTC_WHY_VERTICES, highest - lowest + 1);
+			layertrace_touch(material, lowest, highest); /* d1-lighttouch */
 			if (drawboxcmp_on < 0)
 				drawboxcmp_on = psp_keep("drawboxcmp") != 0;
 			if (drawboxcmp_on)
@@ -27519,6 +27635,7 @@ static struct level_stream *drawbox_light_stream(const void *vertices, const uns
 	lightwhy_add(LW_SEE_FILL, why_at);
 	if (!copy)
 		return NULL;
+	layertrace_touch(material, lowest, highest); /* d1-lighttouch */
 	why_at = lightwhy_clock();
 	for (i = lowest; i <= highest; i++)
 		normals[i - lowest] = drawbox_level_normal(material, (int)i);
