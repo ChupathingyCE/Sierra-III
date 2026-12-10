@@ -577,6 +577,7 @@ int psp_display_release(void);
 extern volatile int psp_ge_enqueued;
 int sceGuFinishId(unsigned int id); /* pspgu: sceGuFinish with the FINISH's id */
 static PSP_MAIN_SIDE void *shot_buffer = NULL; /* the buffer screenshot() reads (the shown frame's) */
+static PSP_MAIN_SIDE int shot_buffer_set; /* shot_buffer holds an ask: buffer 0 is offset 0, the same value as NULL */
 static PSP_MAIN_SIDE int stall_force; /* (defined with the stall wrapper) */
 static int inflight_finish_left = 0; /* geinflight: the list's finish waits for the main CPU */
 /* set by the frame's job itself (its args), so the ME never reads the main
@@ -26139,7 +26140,7 @@ int psp_build_number(void);
 static void screenshot(void)
 {
 	static unsigned char rows[4 * SCREEN_WIDTH * 3];
-	const unsigned short *frame = (const unsigned short *)(0x44000000 + (unsigned int)(shot_buffer ? shot_buffer : draw_buffer));
+	const unsigned short *frame = (const unsigned short *)(0x44000000 + (unsigned int)(shot_buffer_set ? shot_buffer : draw_buffer));
 	unsigned char header[54];
 	unsigned int image = SCREEN_WIDTH * 3 * SCREEN_HEIGHT, size = 54 + image;
 	char path[64], text[48];
@@ -26513,8 +26514,10 @@ static void show_picture(int show3)
 		{
 			show_shot = 0;
 			shot_buffer = buffer;
+			shot_buffer_set = 1;
 			screenshot();
 			shot_buffer = NULL;
+			shot_buffer_set = 0;
 		}
 		if (!menu_shot)
 			psp_debug_draw((void *)(0x44000000 + (unsigned int)buffer));
