@@ -546,6 +546,14 @@ static struct
 	/* s1-block (1): under "s1block", beside span_list, two words a chunk: its
 	 * span's vertex part and indices (absolute addresses; 0 for none) */
 	unsigned int *span_parts;
+	/* s1-block (3): the records (materials, clusters, chunks, boxes, matrices,
+	 * slot keys and slots, detail keys and slots, the fog slot, order). Under
+	 * "s1block" their own area (records_bytes of it, held across bsps as the
+	 * block is); without the word records is block and records_bytes 0. Every
+	 * matrix_at and slot offset, and a span's CALLs, are into records */
+	char *records;
+	void *records_allocated;
+	unsigned int records_bytes, records_capacity;
 } level ={NULL, NULL, 0, NULL, 0, -1, NULL, 0, NULL, 0, NULL, 0, NULL, {0.0f, 0.0f, 0.0f},
 	NULL, NULL, 0, 0, NULL, NULL, 0, 0, NULL, 0, 0, NULL, NULL, 0};
 /* s1-draw: level.span_list's low bit says the list's indices are 8-bit (its
@@ -647,7 +655,7 @@ static unsigned int list_words_exact(int lit, unsigned int count)
 		(lit ? LIST_PASS2_WORDS + prim_words(count) : 0);
 }
 
-/* the bind slot of (key, kind), its offset into the block; a slot is taken
+/* the bind slot of (key, kind), its offset into the records; a slot is taken
  * the first time a key is asked for, baked unbound (see DRAWBOX_SLOT_WORDS) */
 static unsigned int slot_at(unsigned int key, unsigned int kind)
 {
@@ -656,7 +664,7 @@ static unsigned int slot_at(unsigned int key, unsigned int kind)
 
 	for (k = 0; k < level.slot_count; k++)
 		if (level.slot_keys[DRAWBOX_SLOT_KEY_WORDS * k] == key && level.slot_keys[DRAWBOX_SLOT_KEY_WORDS * k + 1] == kind)
-			return (unsigned int)((char *)(level.slots + DRAWBOX_SLOT_WORDS * k) - level.block);
+			return (unsigned int)((char *)(level.slots + DRAWBOX_SLOT_WORDS * k) - level.records);
 	if (level.slot_count == level.slot_room)
 		return DRAWBOX_NONE; /* not reached: the room is the distinct keys counted before */
 	k = level.slot_count++;
@@ -673,10 +681,10 @@ static unsigned int slot_at(unsigned int key, unsigned int kind)
 		w[0] = GE_CMD(GE_TEXTURE, 0);
 		w[1] = GE_CMD(GE_RET, 0);
 	}
-	return (unsigned int)((char *)w - level.block);
+	return (unsigned int)((char *)w - level.records);
 }
 
-/* the detail slot of (key, u, v), its offset into the block; taken the first
+/* the detail slot of (key, u, v), its offset into the records; taken the first
  * time it is asked for, baked as RET (d1-detail (a)). DRAWBOX_NONE for key 0 */
 static unsigned int detail_slot_at(unsigned int key, float u, float v)
 {
@@ -691,7 +699,7 @@ static unsigned int detail_slot_at(unsigned int key, float u, float v)
 	{
 		r = level.detail_keys + DRAWBOX_DETAIL_KEY_WORDS * k;
 		if (r[0] == key && r[1] == ubits && r[2] == vbits)
-			return (unsigned int)((char *)(level.detail_slots + DRAWBOX_DETAIL_SLOT_WORDS * k) - level.block);
+			return (unsigned int)((char *)(level.detail_slots + DRAWBOX_DETAIL_SLOT_WORDS * k) - level.records);
 	}
 	if (level.detail_count == level.detail_room)
 		return DRAWBOX_NONE; /* not reached: the room is the distinct triples counted before */
@@ -703,7 +711,7 @@ static unsigned int detail_slot_at(unsigned int key, float u, float v)
 	r[3] = r[4] = r[5] = 0;
 	memset(level.detail_slots + DRAWBOX_DETAIL_SLOT_WORDS * k, 0, DRAWBOX_DETAIL_SLOT_WORDS * 4);
 	level.detail_slots[DRAWBOX_DETAIL_SLOT_WORDS * k] = GE_CMD(GE_RET, 0);
-	return (unsigned int)((char *)(level.detail_slots + DRAWBOX_DETAIL_SLOT_WORDS * k) - level.block);
+	return (unsigned int)((char *)(level.detail_slots + DRAWBOX_DETAIL_SLOT_WORDS * k) - level.records);
 }
 
 /* the lists' words by spec 3b's requirements, for the bake's log line (the
@@ -869,14 +877,14 @@ static unsigned int bake_list(struct drawbox_chunk *chunk, unsigned int *w, unsi
 	*w++ = GE_CMD(GE_AMBIENT_ALPHA, chunk->color >> 24);
 	list_parts.r1 += 3; /* LIGHTING, AMBIENT_COLOR, AMBIENT_ALPHA */
 	list_parts.r3_calls += 2; /* the base slot's CALL, below */
-	w = emit_address(w, GE_CALL, level.block + material->matrix_at);
+	w = emit_address(w, GE_CALL, level.records + material->matrix_at);
 	/* pass 1: the base map; the slot comes after the alpha test so a bound
 	 * texture without alpha can turn it off */
 	*w++ = GE_CMD(GE_TEX_FUNC, ((chunk->alpha_tested ? GE_TCC_RGBA : GE_TCC_RGB) << 8) | GE_TFX_REPLACE);
 	*w++ = GE_CMD(GE_TEX_WRAP, (GE_REPEAT << 8) | GE_REPEAT);
 	*w++ = GE_CMD(GE_ALPHA_FUNC, GE_GREATER | (0x7f << 8) | (0xff << 16));
 	*w++ = GE_CMD(GE_ALPHA_TEST, chunk->alpha_tested && !bake_noalpha ? 1 : 0);
-	w = emit_address(w, GE_CALL, level.block + material->base_slot_at);
+	w = emit_address(w, GE_CALL, level.records + material->base_slot_at);
 	*w++ = GE_CMD(GE_TEX_SCALE_U, ge_float(material->uv_scale[0]));
 	*w++ = GE_CMD(GE_TEX_SCALE_V, ge_float(material->uv_scale[1]));
 	chunk_uv_offset(chunk, material, uv_offset);
@@ -893,7 +901,7 @@ static unsigned int bake_list(struct drawbox_chunk *chunk, unsigned int *w, unsi
 		chunk->lightmap_switch = (unsigned short)(w - start);
 		jump = w;
 		w += 2;
-		w = emit_address(w, GE_CALL, level.block + material->lightmap_slot_at);
+		w = emit_address(w, GE_CALL, level.records + material->lightmap_slot_at);
 		*w++ = GE_CMD(GE_TEX_FUNC, (GE_TCC_RGB << 8) | GE_TFX_REPLACE);
 		*w++ = GE_CMD(GE_TEX_WRAP, (GE_CLAMP << 8) | GE_CLAMP);
 		*w++ = GE_CMD(GE_TEX_SCALE_U, ge_float(32768.0f / 32767.0f));
@@ -1049,6 +1057,7 @@ static struct
 	unsigned long asked, read_failed, ring_full, settled; /* settled: s1form_settle's waits */
 } s1step;
 static void s1step_line(void);
+static void s1block_line(void);
 static void s1step_frame(void);
 /* s1f-fetch (3), defined after the light cache it fills */
 static void s1fetch_free(void);
@@ -1157,6 +1166,7 @@ void drawbox_level_free(void)
 	memset(&s1step, 0, sizeof(s1step));
 	groundcount_end();
 	ground_free();
+	DRAWBOX_FREE(level.records_allocated);
 	DRAWBOX_FREE(level.allocated);
 	DRAWBOX_FREE(level.runs);
 	if (steps)
@@ -1180,6 +1190,8 @@ void drawbox_level_release(void)
 	void *allocated = level.allocated;
 	char *block = level.block;
 	unsigned int capacity = level.capacity;
+	void *records_allocated = level.records_allocated;
+	unsigned int records_capacity = level.records_capacity;
 
 	if (psp_keep("bakesteps"))
 		platform_log("bakesteps: release, allocated %08x, capacity %u", (unsigned int)allocated, capacity);
@@ -1191,6 +1203,8 @@ void drawbox_level_release(void)
 	level.allocated = allocated;
 	level.block = block;
 	level.capacity = capacity;
+	level.records_allocated = records_allocated;
+	level.records_capacity = records_capacity;
 	level.bsp_index = -1;
 }
 
@@ -1449,7 +1463,7 @@ static void slot_refresh(unsigned int slot_offset)
 
 	if (slot_offset == DRAWBOX_NONE)
 		return;
-	k = (long)((slot_offset - (unsigned int)((char *)level.slots - level.block)) / (DRAWBOX_SLOT_WORDS * 4));
+	k = (long)((slot_offset - (unsigned int)((char *)level.slots - level.records)) / (DRAWBOX_SLOT_WORDS * 4));
 	keys = level.slot_keys + DRAWBOX_SLOT_KEY_WORDS * k;
 	if (keys[3] == (unsigned int)prepares)
 		return;
@@ -1529,7 +1543,7 @@ static void lightmap_switch_set(struct drawbox_chunk const *chunk, unsigned int 
 
 	if (chunk->lightmap_switch == 0 || slot_offset == DRAWBOX_NONE)
 		return;
-	k = (long)((slot_offset - (unsigned int)((char *)level.slots - level.block)) / (DRAWBOX_SLOT_WORDS * 4));
+	k = (long)((slot_offset - (unsigned int)((char *)level.slots - level.records)) / (DRAWBOX_SLOT_WORDS * 4));
 	keys = level.slot_keys + DRAWBOX_SLOT_KEY_WORDS * k;
 	on = keys[2] != 0;
 	if (level.span_list && level.span_list[chunk - level.chunks])
@@ -1611,7 +1625,7 @@ static void fog_words(unsigned int *w, float near_d, float far_d)
 	w[1] = GE_CMD(GE_FOG2, ge_float(distance));
 }
 
-/* d1-detail (a): a detail slot (its offset into the block) brought up to date,
+/* d1-detail (a): a detail slot (its offset into the records) brought up to date,
  * once a frame. Its words are a detail pass's state, as psp_ge.c's passes 3
  * and 4 set it (psp_ge.c:11960-11993): the map's texture on, the replace
  * function, repeat, the tiling, offset 0, depth EQUAL and masked, the fog faded
@@ -1632,7 +1646,7 @@ static void detail_slot_refresh(unsigned int slot_offset)
 
 	if (slot_offset == DRAWBOX_NONE)
 		return;
-	k = (long)((slot_offset - (unsigned int)((char *)level.detail_slots - level.block)) / (DRAWBOX_DETAIL_SLOT_WORDS * 4));
+	k = (long)((slot_offset - (unsigned int)((char *)level.detail_slots - level.records)) / (DRAWBOX_DETAIL_SLOT_WORDS * 4));
 	r = level.detail_keys + DRAWBOX_DETAIL_KEY_WORDS * k;
 	if (r[4] == (unsigned int)prepares)
 		return;
@@ -2177,13 +2191,13 @@ static int detail_chunk(struct drawbox_chunk const *chunk, struct drawbox_materi
 		if (slot == DRAWBOX_NONE)
 			continue;
 		r = (unsigned int const *)((unsigned int)(level.detail_keys + DRAWBOX_DETAIL_KEY_WORDS *
-			((slot - (unsigned int)((char *)level.detail_slots - level.block)) / (DRAWBOX_DETAIL_SLOT_WORDS * 4))) | 0x40000000u);
+			((slot - (unsigned int)((char *)level.detail_slots - level.records)) / (DRAWBOX_DETAIL_SLOT_WORDS * 4))) | 0x40000000u);
 		if (!r[3])
 			continue;
 		memcpy(&scale_u, &r[1], 4);
 		memcpy(&scale_v, &r[2], 4);
 		size = r[5];
-		send_address(GE_CALL, level.block + slot);
+		send_address(GE_CALL, level.records + slot);
 		/* the chunk's base offset is left over (the list's, or its lightmap
 		 * pass jumped) */
 		sceGuSendCommandi(GE_TEX_OFFSET_U, 0);
@@ -2444,14 +2458,16 @@ void drawbox_level_pass_counts(unsigned long counts[13])
 	counts[6] = pass_counts.switches;
 }
 
-/* d1-delete: 1 when an address (uncached bit cleared) lies in LEVEL's block,
- * for gereads' GR_LEVEL in the old copies' arena's place (drawbox_d1.list's
- * gr_place row) */
+/* d1-delete: 1 when an address (uncached bit cleared) lies in LEVEL's block or
+ * its records, for gereads' GR_LEVEL in the old copies' arena's place
+ * (drawbox_d1.list's gr_place row) */
 int drawbox_level_holds(unsigned int address)
 {
 	unsigned int start = (unsigned int)level.block & ~0x40000000u;
+	unsigned int records = (unsigned int)level.records & ~0x40000000u;
 
-	return level.block && address >= start && address < start + level.bytes;
+	return level.block && ((address >= start && address < start + level.bytes) ||
+		(address >= records && address < records + level.records_bytes));
 }
 
 /* d1-pass step 4b: 1 when the level pass draws the material whose vertex
@@ -2959,9 +2975,9 @@ static unsigned int s1span_number(struct drawbox_chunk const *chunk, struct draw
 
 /* s1form-emu4: a CALL to the fog slot is kept as this mark, not an offset:
  * level.fog_slot is 64-aligned by its address (drawbox_level_bake), so its
- * offset in the block moves with the block's address mod 64 (a10's reload:
+ * offset in the records moves with their address mod 64 (a10's reload:
  * 08e986a0 then 0925ecd0, 32 then 16), and the offset CALL landed 16 bytes off
- * the slot. Above any block's size; s1span_place sends it to this load's slot.
+ * the slot. Above any records' size; s1span_place sends it to this load's slot.
  * "s1fogold" keeps the offset (the bug, for the batch's own side) */
 #define S1SPAN_FOG_MARK 0x0ffffff0u
 static unsigned long s1span_fog_calls;
@@ -3002,9 +3018,9 @@ static void s1span_list(unsigned int *words, struct drawbox_chunk const *chunk, 
 		}
 		else if (op == GE_CALL)
 			/* s1form-emu2: the bsp's own slots (matrix, base, lightmap), all
-			 * in the block, kept as offsets into it: a reload may put the
-			 * block elsewhere (a10: 08e984a0 then 0925ead0) */
-			to = address - (block & 0x0fffffffu);
+			 * in the records, kept as offsets into them: a reload may put
+			 * them elsewhere (a10's block: 08e984a0 then 0925ead0) */
+			to = address - ((unsigned int)level.records & 0x0fffffffu);
 		else
 			continue;
 		emit_address(words + i, op, (void const *)to);
@@ -3014,8 +3030,8 @@ static void s1span_list(unsigned int *words, struct drawbox_chunk const *chunk, 
 
 /* s1-draw (2): a span placed at base (its address, on a 16-byte step): the
  * inverse of s1span_list, record by record. Each list's IADDR, VADDR and JUMP
- * (offsets into the span) get base added; its CALLs (offsets into the block,
- * the bsp's own slots) get this load's level.block added. A chunk whose vertices are 256 or fewer gets its VTYPE word at
+ * (offsets into the span) get base added; its CALLs (offsets into the records,
+ * the bsp's own slots) get this load's level.records added. A chunk whose vertices are 256 or fewer gets its VTYPE word at
  * 8-bit indices: the span alone says which, as ALIGN(distinct x COMPACT_BYTES)
  * (its vertex part, halved when lit) is no more than 256 x COMPACT_BYTES
  * exactly when distinct is 256 or fewer, and the next record follows its
@@ -3061,13 +3077,13 @@ static unsigned int s1span_place(char *span, unsigned int base, unsigned int *sp
 				op = words[i + 1] >> 24;
 				if (op == GE_IADDR || op == GE_VADDR || op == GE_JUMP || op == GE_CALL)
 				{
-					/* a CALL's offset is into this load's block, the rest into the
-					 * span; the fog mark is this load's fog slot */
+					/* a CALL's offset is into this load's records, the rest into
+					 * the span; the fog mark is this load's fog slot */
 					unsigned int offset = ((words[i] & 0x0f0000u) << 8) | (words[i + 1] & 0xffffffu);
 
 					emit_address(words + i, op, op == GE_CALL && offset == S1SPAN_FOG_MARK ?
 						(void const *)level.fog_slot :
-						(void const *)((op == GE_CALL ? (unsigned int)level.block : base) + offset));
+						(void const *)((op == GE_CALL ? (unsigned int)level.records : base) + offset));
 					i++;
 				}
 			}
@@ -3754,10 +3770,22 @@ static void s1step_frame_step(void)
 		}
 }
 
+/* s1-block (3): the records' KB, the pool's most held (the map's so far) and
+ * the block's KB; after a bsp's bake and with each s1step line, the last of them
+ * before the bsp's frees */
+static void s1block_line(void)
+{
+	if (level.records_bytes)
+		platform_log("s1block: bsp %d records KB %u pool most KB %lu block KB %u", (int)level.bsp_index,
+			(level.records_bytes + 1023u) / 1024, s1step.most * (S1STEP_PAGE / 1024), (level.bytes + 1023u) / 1024);
+}
+
 /* s1-step (5): the line, every 300 pass frames and before the frees */
 static void s1step_line(void)
 {
 	unsigned int at, run = 0, largest = 0;
+
+	s1block_line();
 
 	for (at = 0; at < S1STEP_PAGES; at++)
 	{
@@ -4183,6 +4211,7 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 	long lightmap_index, material_index, k, materials = 0, pooled = 0, wide = 0, unpacked = 0, most = 0, sorted = 1, drawn;
 	long most_all = 0, bake_walls = 0, bake_vertices = 0, bake_unpooled = 0;
 	unsigned int stride, bytes, at, vertex_bytes = 0, normal_bytes = 0, bake_bytes = 0, record_bytes, list_room = 0;
+	unsigned int records_apart, records_at = 0, *record_at;
 	unsigned int *keys = NULL, cull, front, *dkeys = NULL;
 	long key_count = 0, slots = 0, listed = 0, dkey_count = 0;
 	float *scratch = NULL;
@@ -4349,7 +4378,11 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 	 * counting walk; a chunk whose material won't pool (not in the pack, or
 	 * too wide) is counted and writes none */
 	list_room = walk.list_words;
-	bytes = record_bytes + DRAWBOX_ALIGN(walk.indices * sizeof(unsigned short)) + DRAWBOX_ALIGN(list_room * 4);
+	/* s1-block (3): under "s1block" the records are their own area, not in
+	 * the block's bytes */
+	records_apart = psp_keep("s1block") ? record_bytes : 0;
+	bytes = record_bytes - records_apart + DRAWBOX_ALIGN(walk.indices * sizeof(unsigned short)) +
+		DRAWBOX_ALIGN(list_room * 4);
 	FOR_EACH_MATERIAL(bsp, k, material)
 	{
 		unsigned int address = material_address(material, &lit);
@@ -4399,6 +4432,15 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 		}
 		if (level.allocated || s1step.pool_raw)
 			waited = psp_ge_level_quiet();
+		/* s1-block (3): the records are held as the block is; they go before
+		 * a block is made or grown, so the two free as one hole */
+		if (level.records_allocated && (!level.allocated || bytes + 15u > level.capacity ||
+			records_apart + 15u > level.records_capacity))
+		{
+			DRAWBOX_FREE(level.records_allocated);
+			level.records_allocated = NULL;
+			level.records_capacity = 0;
+		}
 		if (level.allocated)
 		{
 			if (bytes + 15u <= level.capacity)
@@ -4436,8 +4478,15 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 		platform_log("drawbox level: bsp %d: block %s %u of %u%s", (int)bsp_index, how, bytes + 15u, level.capacity,
 			waited ? " (GE waited)" : "");
 		if (step_on)
-		{
 			s1step_pool_take(bsp_index);
+		/* after the pool, which stays straight after the block */
+		if (records_apart && !level.records_allocated)
+		{
+			level.records_allocated = malloc(records_apart + 15);
+			level.records_capacity = level.records_allocated ? records_apart + 15u : 0;
+		}
+		if (step_on)
+		{
 			material_of = materials > 0 ? (struct structure_material **)malloc(materials * sizeof(*material_of)) : NULL;
 			bits = (unsigned char *)malloc(bsp->surfaces.count / 8 + 1);
 			if (material_of)
@@ -4458,10 +4507,14 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 	if (steps)
 		platform_log("bakesteps: block %u bytes at %08x, scratch %ld vertices at %08x, pack bytes %08x", bytes,
 			(unsigned int)level.block, most_all, (unsigned int)scratch, (unsigned int)pack_bytes);
-	if (!level.block || (most > 0 && (!scratch || !pack_bytes)) || (step_on && ((materials > 0 && !material_of) || !bits)))
+	level.records = !records_apart ? level.block :
+		level.records_allocated ? (char *)(((unsigned int)level.records_allocated + 15u) & ~15u) : NULL;
+	if (!level.block || !level.records || (most > 0 && (!scratch || !pack_bytes)) ||
+		(step_on && ((materials > 0 && !material_of) || !bits)))
 	{
-		platform_log("drawbox level: bsp %d: no memory for %u bytes (block %s, scratch %s, pack %s)", (int)bsp_index, bytes,
-			level.block ? "ok" : "FAILED", most > 0 && !scratch ? "FAILED" : "ok", most > 0 && !pack_bytes ? "FAILED" : "ok");
+		platform_log("drawbox level: bsp %d: no memory for %u bytes (block %s, records %u %s, scratch %s, pack %s)",
+			(int)bsp_index, bytes, level.block ? "ok" : "FAILED", records_apart, level.records ? "ok" : "FAILED",
+			most > 0 && !scratch ? "FAILED" : "ok", most > 0 && !pack_bytes ? "FAILED" : "ok");
 		DRAWBOX_FREE(pack_bytes);
 		DRAWBOX_FREE(scratch);
 		DRAWBOX_FREE(material_of);
@@ -4471,41 +4524,46 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 	}
 	level.bytes = bytes;
 	level.bsp_index = bsp_index;
-	level.materials = (struct drawbox_material *)level.block;
+	level.records_bytes = records_apart;
+	/* the records' cursor: their own area's, or the block's (the old layout,
+	 * the indices between the boxes and the matrices) */
+	at = 0;
+	record_at = records_apart ? &records_at : &at;
+	level.materials = (struct drawbox_material *)level.records;
 	level.material_count = materials;
-	at = DRAWBOX_ALIGN(materials * sizeof(struct drawbox_material));
-	level.clusters = (struct drawbox_cluster *)(level.block + at);
+	*record_at = DRAWBOX_ALIGN(materials * sizeof(struct drawbox_material));
+	level.clusters = (struct drawbox_cluster *)(level.records + *record_at);
 	level.cluster_count = bsp->clusters.count;
-	at += DRAWBOX_ALIGN(bsp->clusters.count * sizeof(struct drawbox_cluster));
-	level.chunks = (struct drawbox_chunk *)(level.block + at);
+	*record_at += DRAWBOX_ALIGN(bsp->clusters.count * sizeof(struct drawbox_cluster));
+	level.chunks = (struct drawbox_chunk *)(level.records + *record_at);
 	level.chunk_count = walk.chunks;
-	at += DRAWBOX_ALIGN(walk.chunks * sizeof(struct drawbox_chunk));
-	level.boxes = (short *)(level.block + at);
-	at += DRAWBOX_ALIGN(walk.chunks * DRAWBOX_BOX_SHORTS * sizeof(short));
+	*record_at += DRAWBOX_ALIGN(walk.chunks * sizeof(struct drawbox_chunk));
+	level.boxes = (short *)(level.records + *record_at);
+	*record_at += DRAWBOX_ALIGN(walk.chunks * DRAWBOX_BOX_SHORTS * sizeof(short));
 	level.indices = (unsigned short *)(level.block + at);
 	level.index_count = walk.indices;
 	at += DRAWBOX_ALIGN(walk.indices * sizeof(unsigned short));
-	level.matrices = (unsigned int *)(level.block + at);
-	at += materials * DRAWBOX_MATRIX_WORDS * 4;
-	level.slot_keys = (unsigned int *)(level.block + at);
-	at += DRAWBOX_ALIGN(slots * DRAWBOX_SLOT_KEY_WORDS * 4);
-	level.slots = (unsigned int *)(level.block + at);
+	level.matrices = (unsigned int *)(level.records + *record_at);
+	*record_at += materials * DRAWBOX_MATRIX_WORDS * 4;
+	level.slot_keys = (unsigned int *)(level.records + *record_at);
+	*record_at += DRAWBOX_ALIGN(slots * DRAWBOX_SLOT_KEY_WORDS * 4);
+	level.slots = (unsigned int *)(level.records + *record_at);
 	level.slot_room = slots;
-	at += slots * DRAWBOX_SLOT_WORDS * 4;
-	level.detail_keys = (unsigned int *)(level.block + at);
-	at += DRAWBOX_ALIGN(dkey_count * DRAWBOX_DETAIL_KEY_WORDS * 4);
-	level.detail_slots = (unsigned int *)(level.block + at);
+	*record_at += slots * DRAWBOX_SLOT_WORDS * 4;
+	level.detail_keys = (unsigned int *)(level.records + *record_at);
+	*record_at += DRAWBOX_ALIGN(dkey_count * DRAWBOX_DETAIL_KEY_WORDS * 4);
+	level.detail_slots = (unsigned int *)(level.records + *record_at);
 	level.detail_room = dkey_count;
-	at += dkey_count * DRAWBOX_DETAIL_SLOT_WORDS * 4;
+	*record_at += dkey_count * DRAWBOX_DETAIL_SLOT_WORDS * 4;
 	/* the fog slot's own line: written here, then out of this CPU's cache
 	 * (written back and dropped), so only the uncached view touches it after */
-	level.fog_slot = (unsigned int *)(((unsigned int)(level.block + at) + 63u) & ~63u);
+	level.fog_slot = (unsigned int *)(((unsigned int)(level.records + *record_at) + 63u) & ~63u);
 	level.fog_slot[0] = GE_CMD(GE_RET, 0);
 	level.fog_slot[1] = level.fog_slot[2] = level.fog_slot[3] = 0;
 	sceKernelDcacheWritebackInvalidateRange(level.fog_slot, 64);
-	at += DRAWBOX_FOG_ROOM;
-	level.order = (unsigned short *)(level.block + at);
-	at += DRAWBOX_ALIGN(materials * sizeof(unsigned short));
+	*record_at += DRAWBOX_FOG_ROOM;
+	level.order = (unsigned short *)(level.records + *record_at);
+	*record_at += DRAWBOX_ALIGN(materials * sizeof(unsigned short));
 	level.lists = (unsigned int *)(level.block + at);
 	level.list_room = list_room;
 	at += DRAWBOX_ALIGN(list_room * 4);
@@ -4539,7 +4597,7 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 		lightmap_uv = scratch + all * 5;
 		memset(pool, 0, sizeof(*pool));
 		pool->base_at = pool->lightmap_at = pool->normals_at = DRAWBOX_NONE;
-		pool->matrix_at = (unsigned int)((char *)(level.matrices + DRAWBOX_MATRIX_WORDS * k) - level.block);
+		pool->matrix_at = (unsigned int)((char *)(level.matrices + DRAWBOX_MATRIX_WORDS * k) - level.records);
 		pool->vertex_address = address;
 		pool->vertex_count = address ? count : 0;
 		pool->vertex_lit = address && lit;
@@ -5073,8 +5131,11 @@ void drawbox_level_bake(struct structure_bsp *bsp, short bsp_index)
 		platform_log("bakesteps: drawn by the pass %ld of %ld materials, %ld runs", drawn, level.material_count,
 			level.run_count);
 	sceKernelDcacheWritebackRange(level.block, level.bytes);
+	if (level.records_bytes)
+		sceKernelDcacheWritebackRange(level.records, level.records_bytes);
 	if (steps)
 		platform_log("bakesteps: written back");
+	s1block_line();
 	{
 		/* the port's <malloc.h> has no struct mallinfo (build 3 of sierra-batch 47930004046 failed on it);
 		psp_libc.c's room helper reads it there, as psp_ge.c's heap figure does */
@@ -5718,7 +5779,7 @@ int drawbox_level_draw_words(struct drawbox_material const *material, const void
 	*pool = level.block + material->base_at;
 	uv_scale[0] = material->uv_scale[0];
 	uv_scale[1] = material->uv_scale[1];
-	*matrix_words = (const unsigned int *)(level.block + material->matrix_at);
+	*matrix_words = (const unsigned int *)(level.records + material->matrix_at);
 	return (int)material->count;
 }
 

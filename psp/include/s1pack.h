@@ -19,6 +19,10 @@ starting on 64 bytes. */
 bsp's section holds two more spans after its clusters, the ground index and
 entries (cluster_count + 2) */
 #define S1PACK_VERSION 5
+/* s1-block (3): or'd into the version under "s1block", where a list's CALLs are
+offsets into the records' own area: a pack of either form is rebuilt by the
+other */
+#define S1PACK_RECORDS_APART 0x100
 #define S1PACK_BSPS 32
 #define S1PACK_ALIGN 64
 

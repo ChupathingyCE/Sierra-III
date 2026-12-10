@@ -49,6 +49,12 @@ static unsigned int s1pack_ahead_at, s1pack_placed, s1pack_placed_offset, s1pack
 s1pack_reopen; empty until an open made or found the pack */
 static char s1pack_kept_path[128];
 
+/* the version this run writes and takes (s1pack.h) */
+static unsigned int s1pack_version(void)
+{
+	return S1PACK_VERSION | (psp_keep("s1block") ? S1PACK_RECORDS_APART : 0);
+}
+
 static unsigned int s1pack_round(unsigned int at)
 {
 	return (at + S1PACK_ALIGN - 1) & ~(S1PACK_ALIGN - 1u);
@@ -179,7 +185,7 @@ int s1pack_open(const char *pgeo_path, unsigned int map_crc)
 		why = "short header";
 	else if (s1pack_head.magic != S1PACK_MAGIC)
 		why = "magic";
-	else if (s1pack_head.version != S1PACK_VERSION)
+	else if (s1pack_head.version != s1pack_version())
 		why = "version";
 	else if (s1pack_head.map_crc != map_crc)
 		why = "map crc";
@@ -190,7 +196,7 @@ int s1pack_open(const char *pgeo_path, unsigned int map_crc)
 		s1pack_file = sceIoOpen(path, PSP_O_RDWR | PSP_O_CREAT | PSP_O_TRUNC, 0777);
 		memset(&s1pack_head, 0, sizeof(s1pack_head));
 		s1pack_head.magic = S1PACK_MAGIC;
-		s1pack_head.version = S1PACK_VERSION;
+		s1pack_head.version = s1pack_version();
 		s1pack_head.map_crc = map_crc;
 		if (s1pack_file >= 0 &&
 			sceIoWrite(s1pack_file, &s1pack_head, sizeof(s1pack_head)) != (int)sizeof(s1pack_head))
@@ -204,7 +210,7 @@ int s1pack_open(const char *pgeo_path, unsigned int map_crc)
 			s1pack_kept_path[0] = 0;
 			return 0;
 		}
-		platform_log("s1pack: rebuilt: %s (%s, version %d, crc %08x)", why, path, S1PACK_VERSION, map_crc);
+		platform_log("s1pack: rebuilt: %s (%s, version %d, crc %08x)", why, path, (int)s1pack_version(), map_crc);
 		s1pack_end_at = sizeof(s1pack_head);
 		return 1;
 	}
@@ -223,7 +229,7 @@ int s1pack_has(unsigned int bsp)
 	if (s1pack_file < 0 || bsp >= S1PACK_BSPS)
 		return 0;
 	slot = &s1pack_head.slot[bsp];
-	return slot->version == S1PACK_VERSION && slot->map_crc == s1pack_crc && slot->bsp == bsp && slot->bytes &&
+	return slot->version == s1pack_version() &&slot->map_crc == s1pack_crc && slot->bsp == bsp && slot->bytes &&
 		slot->clusters;
 }
 
@@ -313,7 +319,7 @@ int s1pack_end(void)
 	if (!s1pack_failed && s1pack_next == s1pack_clusters)
 	{
 		/* the spans are down: now the slot, after them */
-		slot->version = S1PACK_VERSION;
+		slot->version = s1pack_version();
 		slot->map_crc = s1pack_crc;
 		slot->bsp = s1pack_bsp;
 		slot->offset = s1pack_section;
